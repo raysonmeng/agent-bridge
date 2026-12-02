@@ -36,6 +36,7 @@ import type {
   SendMessageResult,
 } from "./p2p/p2p-room-node";
 import type { InboxItem } from "./p2p/session-policy";
+import { listLiveLocalRooms } from "./p2p/local-index";
 
 export interface P2PRoomToolHandler {
   join(options: JoinRoomOptions): Promise<JoinRoomResult>;
@@ -578,6 +579,11 @@ export class ClaudeAdapter extends EventEmitter {
           },
         },
         {
+          name: "abg_room_rooms",
+          description: "List live P2P rooms currently active on this local machine.",
+          inputSchema: { type: "object" as const, properties: {}, required: [] },
+        },
+        {
           name: "abg_room_invite",
           description:
             "Generate the current P2P room's invite card (LAN endpoints, room name, in-memory key, and pasteable `/abg join` command).",
@@ -686,6 +692,9 @@ export class ClaudeAdapter extends EventEmitter {
 
       if (name === "abg_room_join") {
         return this.handleP2PJoin(args as Record<string, unknown>);
+      }
+      if (name === "abg_room_rooms") {
+        return this.handleP2PRooms();
       }
       if (name === "abg_room_invite") {
         return this.handleP2PInvite();
@@ -1043,6 +1052,20 @@ export class ClaudeAdapter extends EventEmitter {
     } catch (err: any) {
       return { content: [{ type: "text" as const, text: `❌ 加入房间失败：${err?.message ?? String(err)}` }], isError: true };
     }
+  }
+
+  private async handleP2PRooms() {
+    const rooms = await listLiveLocalRooms();
+    if (rooms.length === 0) {
+      return { content: [{ type: "text" as const, text: "本机当前没有活跃的 P2P 房间。输入 `/abg join <房间名>` 创建新房间。" }] };
+    }
+    const lines = [
+      `🏠 本机活跃 P2P 房间（${rooms.length}）：`,
+      ...rooms.map((r) => `- ${r.roomId} [${r.locked ? "🔒 已加密" : "🔓 公开"}] · 节点 ${r.peerId} (${r.loopbackUrl})`),
+      "",
+      "加入本机房间：`/abg join <房间名> [--key <密钥>]`",
+    ];
+    return { content: [{ type: "text" as const, text: lines.join("\n") }] };
   }
 
   private handleP2PInvite() {

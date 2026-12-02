@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("5e31a64", "source"),
+  commit: defineString("1a9c151", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("d37bead4b07a", "source")
+  codeHash: defineString("90efa113776a", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7679,7 +7679,7 @@ function formatModeSummary(policy) {
 
 // src/p2p/local-index.ts
 import { createHash as createHash3 } from "crypto";
-import { chmodSync as chmodSync3, closeSync as closeSync4, existsSync as existsSync8, mkdirSync as mkdirSync6, openSync as openSync4, readFileSync as readFileSync10, unlinkSync as unlinkSync5, writeSync } from "fs";
+import { chmodSync as chmodSync3, closeSync as closeSync4, existsSync as existsSync8, mkdirSync as mkdirSync6, openSync as openSync4, readdirSync as readdirSync3, readFileSync as readFileSync10, unlinkSync as unlinkSync5, writeSync } from "fs";
 import { join as join12 } from "path";
 function defaultIndexDir() {
   return join12(StateDirResolver.platformBaseDir(), "p2p-local-rooms");

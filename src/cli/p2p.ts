@@ -8,6 +8,7 @@ import {
   type P2PDaemonRecord,
 } from "../p2p/p2p-daemon";
 import type { InviteInfo, JoinRoomResult, RoomStatusSnapshot } from "../p2p/p2p-room-node";
+import { listLiveLocalRooms } from "../p2p/local-index";
 import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
 import { fetchDaemonStatus } from "../daemon-status";
 import { localChatIdentity, localChatUrl } from "../local-chat-client";
@@ -258,6 +259,7 @@ async function dispatchControl(
 function printP2PUsage(): void {
   console.log(`用法（Session 级无房主 P2P 房间）：
   abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <ws://ip:port,...>] [--name <昵称>]
+  abg p2p rooms
   abg p2p invite
   abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
@@ -345,6 +347,25 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
         command: r.inviteCommand,
       }),
     );
+    return;
+  }
+
+  if (sub === "rooms" || sub === "list") {
+    const rooms = await listLiveLocalRooms();
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { rooms } }));
+      return;
+    }
+    if (rooms.length === 0) {
+      console.log("本机当前没有活跃的 P2P 房间。使用 `/abg join <房间名>` 创建新房间。");
+      return;
+    }
+    console.log(`🏠 本机活跃 P2P 房间（${rooms.length}）：`);
+    for (const r of rooms) {
+      const lockIcon = r.locked ? "🔒 已加密" : "🔓 公开";
+      console.log(`  - ${r.roomId} [${lockIcon}] · 节点 ${r.peerId} (${r.loopbackUrl})`);
+    }
+    console.log("\n加入本机房间：/abg join <房间名> [--key <密钥>]");
     return;
   }
 

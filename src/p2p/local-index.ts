@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { StateDirResolver } from "../state-dir";
 import { P2P_PROTO_VERSION, normalizeRoomName } from "./protocol";
@@ -208,6 +208,57 @@ export function writeLocalRoomEntry(entry: LocalRoomEntry, indexDir = defaultInd
       }
     }
   }
+}
+
+/**
+ * List all live local rooms on this machine by probing every index file in parallel.
+ * Dead/stale entries are automatically pruned.
+ */
+export async function listLiveLocalRooms(
+  opts: { indexDir?: string; timeoutMs?: number } = {},
+): Promise<LocalRoomEntry[]> {
+  const dir = opts.indexDir ?? defaultIndexDir();
+  if (!existsSync(dir)) return [];
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const results = await Promise.all(
+    files.map(async (f) => {
+      try {
+        const parsed = JSON.parse(readFileSync(join(dir, f), "utf-8")) as Partial<LocalRoomEntry>;
+        if (
+          typeof parsed.roomId !== "string" ||
+          typeof parsed.peerId !== "string" ||
+          typeof parsed.loopbackUrl !== "string" ||
+          typeof parsed.pid !== "number"
+        ) {
+          return null;
+        }
+        const entry: LocalRoomEntry = {
+          roomId: parsed.roomId,
+          peerId: parsed.peerId,
+          pid: parsed.pid,
+          loopbackUrl: parsed.loopbackUrl,
+          locked: Boolean(parsed.locked),
+          updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+        };
+        const probe = await probeLocalRoomEntry(entry, opts.timeoutMs ?? 600);
+        if (probe.alive) {
+          return { ...entry, locked: probe.locked };
+        }
+        removeLocalRoomEntry(entry.roomId, entry.peerId, dir);
+        return null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return results
+    .filter((r): r is LocalRoomEntry => r !== null)
+    .sort((a, b) => a.roomId.localeCompare(b.roomId));
 }
 
 /** Remove the local room index file only if it still points to `ownerPeerId`. */

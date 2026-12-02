@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("5e31a64", "source"),
+    commit: defineString("1a9c151", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("d37bead4b07a", "source")
+    codeHash: defineString("90efa113776a", "source")
   });
 });
 
@@ -7287,7 +7287,7 @@ var init_session_policy = __esm(() => {
 
 // src/p2p/local-index.ts
 import { createHash as createHash2 } from "crypto";
-import { chmodSync as chmodSync2, closeSync as closeSync4, existsSync as existsSync18, mkdirSync as mkdirSync8, openSync as openSync4, readFileSync as readFileSync17, unlinkSync as unlinkSync8, writeSync as writeSync2 } from "fs";
+import { chmodSync as chmodSync2, closeSync as closeSync4, existsSync as existsSync18, mkdirSync as mkdirSync8, openSync as openSync4, readdirSync as readdirSync7, readFileSync as readFileSync17, unlinkSync as unlinkSync8, writeSync as writeSync2 } from "fs";
 import { join as join20 } from "path";
 function defaultIndexDir() {
   return join20(StateDirResolver.platformBaseDir(), "p2p-local-rooms");
@@ -7438,6 +7438,42 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
       } catch {}
     }
   }
+}
+async function listLiveLocalRooms(opts = {}) {
+  const dir = opts.indexDir ?? defaultIndexDir();
+  if (!existsSync18(dir))
+    return [];
+  let files;
+  try {
+    files = readdirSync7(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const results = await Promise.all(files.map(async (f) => {
+    try {
+      const parsed = JSON.parse(readFileSync17(join20(dir, f), "utf-8"));
+      if (typeof parsed.roomId !== "string" || typeof parsed.peerId !== "string" || typeof parsed.loopbackUrl !== "string" || typeof parsed.pid !== "number") {
+        return null;
+      }
+      const entry = {
+        roomId: parsed.roomId,
+        peerId: parsed.peerId,
+        pid: parsed.pid,
+        loopbackUrl: parsed.loopbackUrl,
+        locked: Boolean(parsed.locked),
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0
+      };
+      const probe = await probeLocalRoomEntry(entry, opts.timeoutMs ?? 600);
+      if (probe.alive) {
+        return { ...entry, locked: probe.locked };
+      }
+      removeLocalRoomEntry(entry.roomId, entry.peerId, dir);
+      return null;
+    } catch {
+      return null;
+    }
+  }));
+  return results.filter((r) => r !== null).sort((a, b) => a.roomId.localeCompare(b.roomId));
 }
 function removeLocalRoomEntry(roomName, ownerPeerId, indexDir = defaultIndexDir()) {
   try {
@@ -9150,6 +9186,7 @@ async function dispatchControl(pairFlag, sessionFlag, action, opts = {}) {
 function printP2PUsage() {
   console.log(`\u7528\u6CD5\uFF08Session \u7EA7\u65E0\u623F\u4E3B P2P \u623F\u95F4\uFF09\uFF1A
   abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <ws://ip:port,...>] [--name <\u6635\u79F0>]
+  abg p2p rooms
   abg p2p invite
   abg p2p say <\u5185\u5BB9> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
@@ -9234,6 +9271,25 @@ async function runP2P(rawArgs) {
       endpoints: r.endpoints,
       command: r.inviteCommand
     }));
+    return;
+  }
+  if (sub === "rooms" || sub === "list") {
+    const rooms = await listLiveLocalRooms();
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { rooms } }));
+      return;
+    }
+    if (rooms.length === 0) {
+      console.log("\u672C\u673A\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u7684 P2P \u623F\u95F4\u3002\u4F7F\u7528 `/abg join <\u623F\u95F4\u540D>` \u521B\u5EFA\u65B0\u623F\u95F4\u3002");
+      return;
+    }
+    console.log(`\uD83C\uDFE0 \u672C\u673A\u6D3B\u8DC3 P2P \u623F\u95F4\uFF08${rooms.length}\uFF09\uFF1A`);
+    for (const r of rooms) {
+      const lockIcon = r.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00";
+      console.log(`  - ${r.roomId} [${lockIcon}] \xB7 \u8282\u70B9 ${r.peerId} (${r.loopbackUrl})`);
+    }
+    console.log(`
+\u52A0\u5165\u672C\u673A\u623F\u95F4\uFF1A/abg join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5>]`);
     return;
   }
   if (sub === "invite") {
@@ -9478,6 +9534,7 @@ async function runSkill(args) {
 }
 var init_p2p = __esm(() => {
   init_p2p_daemon();
+  init_local_index();
   init_pair_resolver();
   init_local_chat_client();
 });
@@ -9598,6 +9655,9 @@ async function main(command, restArgs) {
       break;
     case "invite":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["invite", ...restArgs]);
+      break;
+    case "rooms":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["rooms", ...restArgs]);
       break;
     case "--help":
     case "-h":

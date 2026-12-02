@@ -45,6 +45,7 @@ describe("ack_resume MCP tool — registration", () => {
       "get_budget",
       "ack_resume",
       "abg_room_join",
+      "abg_room_rooms",
       "abg_room_invite",
       "abg_room_say",
       "abg_room_status",

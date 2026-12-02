@@ -163,6 +163,9 @@ async function main(command: string | undefined, restArgs: string[]) {
     case "invite":
       await (await import("./cli/p2p")).runP2P(["invite", ...restArgs]);
       break;
+    case "rooms":
+      await (await import("./cli/p2p")).runP2P(["rooms", ...restArgs]);
+      break;
     case "--help":
     case "-h":
     case undefined:
