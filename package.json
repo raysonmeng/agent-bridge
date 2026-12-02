@@ -14,6 +14,7 @@
   "files": [
     "dist/",
     "plugins/",
+    "skills/",
     ".claude-plugin/",
     "scripts/postinstall.cjs",
     "scripts/install-safety.cjs",
@@ -24,6 +25,8 @@
     "start": "bun run src/bridge.ts",
     "build:cli": "node scripts/build-bundles.mjs cli daemon",
     "build:plugin": "node scripts/build-bundles.mjs bridge-plugin daemon-plugin",
+    "build:skill": "node scripts/build-bundles.mjs skill && cp plugins/agentbridge/scripts/run-with-bun.mjs skills/abg/scripts/run-with-bun.mjs",
+    "install:skill": "bun run build:skill && node skills/abg/scripts/install.mjs",
     "smoke:built": "bun scripts/smoke-built-cli.mjs",
     "smoke:pack": "bun scripts/smoke-pack.mjs",
     "verify:plugin-sync": "node scripts/verify-plugin-sync.cjs",

@@ -14804,10 +14804,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("e48618b", "source"),
+  commit: defineString("0adc76f", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("4db425166063", "source")
+  codeHash: defineString("e34b59968df5", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -17524,7 +17524,6 @@ class P2PRoomNode extends EventEmitter3 {
     return await new Promise((resolve, reject) => {
       let settled = false;
       let remaining = urls.length;
-      const errors = [];
       const aborters = [];
       const timers = [];
       const cleanupOthers = (winnerIdx) => {
@@ -17535,6 +17534,7 @@ class P2PRoomNode extends EventEmitter3 {
             aborters[i]();
         }
       };
+      const settledErrors = [];
       urls.forEach((url, idx) => {
         const launch = () => {
           if (settled)
@@ -17550,12 +17550,20 @@ class P2PRoomNode extends EventEmitter3 {
             cleanupOthers(idx);
             resolve();
           }, (err) => {
-            errors.push(`${url}: ${err.message}`);
+            const msg = err.message;
+            const isFatalAuth = msg.includes("\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25") || msg.includes("\u623F\u95F4\u540D\u4E0D\u5339\u914D") || msg.includes("\u5DF2\u52A0\u5BC6") || msg.includes("\u65E0\u9700\u5BC6\u94A5") || msg.includes("\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A");
+            if (isFatalAuth && !settled) {
+              settled = true;
+              cleanupOthers(idx);
+              reject(new Error(`\u65E0\u6CD5\u52A0\u5165\u623F\u95F4\u300C${this.roomId}\u300D\uFF1A${msg}`));
+              return;
+            }
+            settledErrors.push(`${url}: ${msg}`);
             remaining--;
             if (!settled && remaining === 0) {
               settled = true;
               cleanupOthers(-1);
-              reject(new Error(`\u65E0\u6CD5\u52A0\u5165\u623F\u95F4\u300C${this.roomId}\u300D\uFF1A${errors[0] ?? "\u6240\u6709\u5019\u9009\u5730\u5740\u5747\u8FDE\u63A5\u5931\u8D25"}`));
+              reject(new Error(`\u65E0\u6CD5\u52A0\u5165\u623F\u95F4\u300C${this.roomId}\u300D\uFF1A${settledErrors[0] ?? "\u6240\u6709\u5019\u9009\u5730\u5740\u5747\u8FDE\u63A5\u5931\u8D25"}`));
             }
           });
         };

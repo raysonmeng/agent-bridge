@@ -566,3 +566,30 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
   }
   console.log(`✅ 授权模式已更新：${(resp.data as { summary?: string })?.summary ?? sub}`);
 }
+
+/**
+ * `abg skill install [--dry-run]` — install the self-contained `abg` P2P skill
+ * into ~/.agents/skills/abg, ~/.claude/skills/abg, ~/.codex/skills/abg, and ~/.gemini/config/skills/abg.
+ */
+export async function runSkill(args: string[]): Promise<void> {
+  const sub = args[0];
+  if (!sub || sub === "--help" || sub === "-h") {
+    console.log("用法：abg skill install [--dry-run]");
+    return;
+  }
+  if (sub !== "install") {
+    console.error(`未知 skill 子命令：${sub}（支持 install）`);
+    process.exitCode = 1;
+    return;
+  }
+  const { execFileSync } = await import("node:child_process");
+  const { existsSync } = await import("node:fs");
+  const { findPackageRoot } = await import("./pkg-root");
+  const pkgRoot = findPackageRoot();
+  const installer = resolvePath(pkgRoot, "skills", "abg", "scripts", "install.mjs");
+  if (!existsSync(installer)) {
+    throw new Error(`找不到技能安装脚本：${installer}`);
+  }
+  const extra = args.includes("--dry-run") ? ["--dry-run"] : [];
+  execFileSync("node", [installer, ...extra], { stdio: "inherit" });
+}

@@ -151,6 +151,9 @@ async function main(command: string | undefined, restArgs: string[]) {
     case "p2p-daemon":
       await (await import("./p2p/p2p-daemon")).runP2PMicroDaemon(restArgs);
       break;
+    case "skill":
+      await (await import("./cli/p2p")).runSkill(restArgs);
+      break;
     case "join":
       await (await import("./cli/p2p")).runP2P(["join", ...restArgs]);
       break;

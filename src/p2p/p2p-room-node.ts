@@ -667,7 +667,6 @@ export class P2PRoomNode extends EventEmitter {
     return await new Promise<void>((resolve, reject) => {
       let settled = false;
       let remaining = urls.length;
-      const errors: string[] = [];
       const aborters: Array<() => void> = [];
       const timers: Array<ReturnType<typeof setTimeout>> = [];
 
@@ -678,6 +677,7 @@ export class P2PRoomNode extends EventEmitter {
         }
       };
 
+      const settledErrors: string[] = [];
       urls.forEach((url, idx) => {
         const launch = () => {
           if (settled) return;
@@ -694,12 +694,25 @@ export class P2PRoomNode extends EventEmitter {
               resolve();
             },
             (err: Error) => {
-              errors.push(`${url}: ${err.message}`);
+              const msg = err.message;
+              const isFatalAuth =
+                msg.includes("密钥校验失败") ||
+                msg.includes("房间名不匹配") ||
+                msg.includes("已加密") ||
+                msg.includes("无需密钥") ||
+                msg.includes("尝试次数过多");
+              if (isFatalAuth && !settled) {
+                settled = true;
+                cleanupOthers(idx);
+                reject(new Error(`无法加入房间「${this.roomId}」：${msg}`));
+                return;
+              }
+              settledErrors.push(`${url}: ${msg}`);
               remaining--;
               if (!settled && remaining === 0) {
                 settled = true;
                 cleanupOthers(-1);
-                reject(new Error(`无法加入房间「${this.roomId}」：${errors[0] ?? "所有候选地址均连接失败"}`));
+                reject(new Error(`无法加入房间「${this.roomId}」：${settledErrors[0] ?? "所有候选地址均连接失败"}`));
               }
             },
           );
