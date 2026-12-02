@@ -32,6 +32,7 @@ export type P2PControlAction =
   | { action: "mode_observe" }
   | { action: "mode_receive"; receive: SafeReceiveModeAction }
   | { action: "mode_grant"; grant: "trust" | "untrust" | "full-trust"; peerId?: string }
+  | { action: "unpin_peer"; peerId: string }
   | { action: "shutdown" };
 
 export interface P2PControlResponse {

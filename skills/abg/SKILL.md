@@ -19,7 +19,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg inbox [条数]                                                                 # 查看房间收件箱消息
 /abg mode [observe | watch <id> | unwatch <id> | mention | silent]                # 接收模式（只看不干，默认 observe）
 /abg mode [trust <id> | untrust <id> | full-trust]                                # 执行授权（仅人类确认可提权）
-/abg gateway [status | start | stop]                                              # 查看/启停本机单端口常驻网关（默认端口 18765）
+/abg gateway [status | start | stop | install | uninstall]                        # 管理本机单端口常驻网关（默认 18765，支持系统自启守护）
 /abg leave                                                                        # 退出当前房间并清除持久化快照
 ```
 

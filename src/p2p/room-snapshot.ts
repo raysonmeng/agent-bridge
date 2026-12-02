@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { join } from "node:path";
 import { atomicWriteJson } from "../atomic-json";
 import { StateDirResolver } from "../state-dir";
-import type { P2PAgentType, PeerInfo } from "./protocol";
+import type { P2PAgentType, PeerIdentityKeypair, PeerInfo } from "./protocol";
 import type { InboxItem, SessionAuthMode } from "./session-policy";
 
 export interface P2PRoomSnapshot {
@@ -16,6 +16,12 @@ export interface P2PRoomSnapshot {
   peerId: string;
   displayName: string;
   agentType: P2PAgentType;
+  /** Ed25519 identity keypair for anti-spoofing peerId verification across restarts. */
+  identity?: PeerIdentityKeypair;
+  /** TOFU pinned Ed25519 public keys keyed by peerId (`peerId -> spkiBase64`). */
+  peerPublicKeys?: Record<string, string>;
+  /** Per-session isolated gateway control token (prevents cross-session control/grant tampering). */
+  sessionToken?: string;
   /** Optional legacy port hint (unused when routed through the shared single-port P2P gateway). */
   preferredPort?: number;
   knownPeers: PeerInfo[];
@@ -26,6 +32,8 @@ export interface P2PRoomSnapshot {
   };
   inbox: InboxItem[];
   savedAt: number;
+  /** Timestamp of last user/session control activity (used for idle session TTL, immune to incoming chatter). */
+  lastControlActivityAt?: number;
 }
 
 const DEFAULT_SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -84,6 +92,26 @@ function parseSnapshotRaw(
       ? raw.policy.mode
       : "observe";
 
+  const identity =
+    raw.identity &&
+    typeof raw.identity.publicKey === "string" &&
+    raw.identity.publicKey.length > 0 &&
+    typeof raw.identity.privateKey === "string" &&
+    raw.identity.privateKey.length > 0
+      ? { publicKey: raw.identity.publicKey, privateKey: raw.identity.privateKey }
+      : undefined;
+
+  let peerPublicKeys: Record<string, string> | undefined;
+  if (raw.peerPublicKeys && typeof raw.peerPublicKeys === "object" && !Array.isArray(raw.peerPublicKeys)) {
+    const cleaned: Record<string, string> = {};
+    for (const [pid, pub] of Object.entries(raw.peerPublicKeys)) {
+      if (typeof pid === "string" && pid && typeof pub === "string" && pub) {
+        cleaned[pid] = pub;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) peerPublicKeys = cleaned;
+  }
+
   return {
     version: 2,
     snapshotKey: raw.snapshotKey,
@@ -96,6 +124,9 @@ function parseSnapshotRaw(
       raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli"
         ? raw.agentType
         : "cli",
+    ...(identity ? { identity } : {}),
+    ...(peerPublicKeys ? { peerPublicKeys } : {}),
+    ...(typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {}),
     ...(typeof raw.preferredPort === "number" && raw.preferredPort > 0 ? { preferredPort: raw.preferredPort } : {}),
     knownPeers: Array.isArray(raw.knownPeers) ? (raw.knownPeers as PeerInfo[]) : [],
     policy: {
@@ -109,6 +140,9 @@ function parseSnapshotRaw(
     },
     inbox: Array.isArray(raw.inbox) ? (raw.inbox as InboxItem[]).slice(-100) : [],
     savedAt,
+    ...(typeof raw.lastControlActivityAt === "number" && Number.isFinite(raw.lastControlActivityAt)
+      ? { lastControlActivityAt: raw.lastControlActivityAt }
+      : {}),
   };
 }
 

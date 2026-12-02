@@ -19,16 +19,22 @@ import {
   computeHandshakeProof,
   defaultDisplayName,
   formatInviteCommand,
+  generateIdentityKeypair,
   generateNonce,
   generatePeerId,
   generateRoomKey,
   normalizeRoomName,
   parsePeerUrls,
   sanitizeInline,
+  signChatPayload,
+  signIdentityProof,
+  verifyChatPayload,
   verifyHandshakeProof,
+  verifyIdentityProof,
   type ChatPayload,
   type P2PAgentType,
   type P2PFrame,
+  type PeerIdentityKeypair,
   type PeerInfo,
 } from "./protocol";
 import { SessionPolicy, type InboxItem, type PolicyEvaluation } from "./session-policy";
@@ -154,6 +160,7 @@ interface InboundSocketData {
   clientNonce?: string;
   serverNonce?: string;
   peer?: PeerInfo;
+  peerIdentityPubKey?: string;
   lastPongAt: number;
 }
 
@@ -226,6 +233,13 @@ export class P2PRoomNode extends EventEmitter {
   private roomKey: string | null = null; // In-memory only; wiped on leave
   private locked = false;
   private selfPeer: PeerInfo | null = null;
+  private identity: PeerIdentityKeypair | null = null;
+  /** TOFU pinned Ed25519 public keys keyed by peerId (`peerId -> spkiBase64`). */
+  private readonly peerPublicKeys = new Map<string, string>();
+  /** Optional per-session isolated gateway control token (persisted in snapshot). */
+  private sessionToken: string | undefined;
+  /** Timestamp of last explicit control activity (persisted for idle TTL, immune to passive room chatter). */
+  private lastControlActivityAt = Date.now();
   private localIndexRegistered = false;
   private opChain: Promise<unknown> = Promise.resolve();
   private nextConnId = 0;
@@ -274,6 +288,38 @@ export class P2PRoomNode extends EventEmitter {
 
   get currentPeerId(): string | null {
     return this.selfPeer?.peerId ?? null;
+  }
+
+  get currentIdentityPublicKey(): string | null {
+    return this.identity?.publicKey ?? null;
+  }
+
+  getSessionToken(): string | undefined {
+    return this.sessionToken;
+  }
+
+  setSessionToken(token: string): void {
+    this.sessionToken = token;
+    if (this.active) {
+      this.persistSnapshotNow();
+    }
+  }
+
+  getLastControlActivityAt(): number {
+    return this.lastControlActivityAt;
+  }
+
+  touchControlActivity(now = Date.now()): void {
+    this.lastControlActivityAt = now;
+  }
+
+  /** Manually unpin a peerId's Ed25519 public key (human recovery after intentional key reset). */
+  unpinPeerIdentity(peerId: string): boolean {
+    const removed = this.peerPublicKeys.delete(peerId);
+    if (removed && this.active) {
+      this.persistSnapshotNow();
+    }
+    return removed;
   }
 
   /**
@@ -336,6 +382,10 @@ export class P2PRoomNode extends EventEmitter {
   persistSnapshotNow(opts: { throwOnError?: boolean } = {}): void {
     if (!this.opts.snapshotKey || !this.active || !this.roomId || !this.selfPeer) return;
     const snap = this.policy.snapshot();
+    const peerPubRecord: Record<string, string> = {};
+    for (const [pid, pub] of this.peerPublicKeys) {
+      peerPubRecord[pid] = pub;
+    }
     const record: P2PRoomSnapshot = {
       version: 2,
       snapshotKey: this.opts.snapshotKey,
@@ -345,6 +395,9 @@ export class P2PRoomNode extends EventEmitter {
       peerId: this.selfPeer.peerId,
       displayName: this.selfPeer.displayName,
       agentType: this.selfPeer.agentType,
+      ...(this.identity ? { identity: this.identity } : {}),
+      ...(Object.keys(peerPubRecord).length > 0 ? { peerPublicKeys: peerPubRecord } : {}),
+      ...(this.sessionToken ? { sessionToken: this.sessionToken } : {}),
       ...(this.server?.port && !this.opts.portRouter && !this.externalProxyRegistered
         ? { preferredPort: this.server.port }
         : {}),
@@ -356,6 +409,7 @@ export class P2PRoomNode extends EventEmitter {
       },
       inbox: this.policy.getInbox(100),
       savedAt: Date.now(),
+      lastControlActivityAt: this.lastControlActivityAt,
     };
     try {
       saveRoomSnapshot(record, this.opts.snapshotDir);
@@ -477,12 +531,22 @@ export class P2PRoomNode extends EventEmitter {
     this.roomId = snap.roomId;
     this.roomKey = snap.key;
     this.locked = snap.locked;
+    this.identity = snap.identity ?? generateIdentityKeypair();
+    if (snap.sessionToken) this.sessionToken = snap.sessionToken;
+    this.lastControlActivityAt = snap.lastControlActivityAt ?? snap.savedAt ?? Date.now();
+    this.peerPublicKeys.clear();
+    if (snap.peerPublicKeys) {
+      for (const [pid, pub] of Object.entries(snap.peerPublicKeys)) {
+        this.peerPublicKeys.set(pid, pub);
+      }
+    }
     this.selfPeer = {
       peerId: snap.peerId,
       displayName: snap.displayName,
       agentType: this.opts.agentType,
       endpoints,
       seq: Date.now(),
+      identityPubKey: this.identity.publicKey,
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -651,12 +715,16 @@ export class P2PRoomNode extends EventEmitter {
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
+    this.identity = generateIdentityKeypair();
+    this.lastControlActivityAt = Date.now();
+    this.peerPublicKeys.clear();
     this.selfPeer = {
       peerId,
       displayName,
       agentType: this.opts.agentType,
       endpoints,
       seq: 1,
+      identityPubKey: this.identity.publicKey,
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -791,6 +859,9 @@ export class P2PRoomNode extends EventEmitter {
     this.roomKey = null;
     this.locked = false;
     this.selfPeer = null;
+    this.identity = null;
+    this.peerPublicKeys.clear();
+    if (opts.explicit) this.sessionToken = undefined;
     this.knownPeers.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -1009,7 +1080,24 @@ export class P2PRoomNode extends EventEmitter {
       sess.data.clientNonce = frame.clientNonce;
       sess.data.serverNonce = serverNonce;
       sess.data.peer = peer;
+      sess.data.peerIdentityPubKey =
+        typeof frame.identityPubKey === "string" && frame.identityPubKey.length > 0 && frame.identityPubKey.length <= 256
+          ? frame.identityPubKey
+          : undefined;
       sess.data.state = "await_auth";
+
+      // Anti-spoofing TOFU check: if we already pinned an Ed25519 public key for this peerId,
+      // reject any mismatch OR downgrade to an unsigned/unkeyed handshake immediately.
+      const pinnedPub = this.peerPublicKeys.get(peer.peerId);
+      if (pinnedPub && sess.data.peerIdentityPubKey !== pinnedPub) {
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "identity_mismatch",
+          reason: `节点身份公钥不匹配（拒绝冒充 ${peer.peerId}）`,
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
 
       const serverProof = computeHandshakeProof({
         key: this.roomKey ?? "",
@@ -1020,6 +1108,17 @@ export class P2PRoomNode extends EventEmitter {
         peerId: this.selfPeer.peerId,
       });
 
+      const serverIdentitySig = this.identity
+        ? signIdentityProof({
+            privateKeyBase64: this.identity.privateKey,
+            role: "server",
+            roomId: this.roomId,
+            clientNonce: frame.clientNonce,
+            serverNonce,
+            peerId: this.selfPeer.peerId,
+          })
+        : undefined;
+
       this.sendInboundSession(sess, {
         type: "challenge",
         proto: P2P_PROTO_VERSION,
@@ -1028,6 +1127,7 @@ export class P2PRoomNode extends EventEmitter {
         serverNonce,
         serverProof,
         peer: this.selfPeer,
+        ...(this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {}),
       });
       return;
     }
@@ -1053,6 +1153,43 @@ export class P2PRoomNode extends EventEmitter {
         this.sendInboundSession(sess, { type: "auth_error", code: "bad_key", reason: "房间密钥校验失败" });
         sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
+      }
+
+      // Verify Ed25519 identity signature when client presented identityPubKey (or when TOFU key is pinned)
+      const pinnedPub = this.peerPublicKeys.get(sess.data.peer.peerId);
+      const presentedPub = sess.data.peerIdentityPubKey;
+      if (pinnedPub && presentedPub !== pinnedPub) {
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "identity_mismatch",
+          reason: `节点身份公钥不匹配（拒绝冒充 ${sess.data.peer.peerId}）`,
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+      if (presentedPub) {
+        const sigOk =
+          typeof frame.clientIdentitySig === "string" &&
+          verifyIdentityProof({
+            publicKeyBase64: presentedPub,
+            signatureBase64: frame.clientIdentitySig,
+            role: "client",
+            roomId: this.roomId,
+            clientNonce: sess.data.clientNonce,
+            serverNonce: sess.data.serverNonce,
+            peerId: sess.data.peer.peerId,
+          });
+        if (!sigOk) {
+          this.sendInboundSession(sess, {
+            type: "auth_error",
+            code: "identity_mismatch",
+            reason: `节点身份签名校验失败（${sess.data.peer.peerId}）`,
+          });
+          sess.close(CLOSE_CODE_AUTH_FAILED);
+          return;
+        }
+        // TOFU pin this peerId's verified Ed25519 public key
+        this.peerPublicKeys.set(sess.data.peer.peerId, presentedPub);
       }
 
       if (sess.handshakeTimer) {
@@ -1153,6 +1290,8 @@ export class P2PRoomNode extends EventEmitter {
               const isRoomMismatch = msg.includes("房间名不匹配") || msg.includes("目标房间") || msg.includes("目标本机节点");
               const isFatalAuth =
                 msg.includes("密钥校验失败") ||
+                msg.includes("身份公钥不匹配") ||
+                msg.includes("身份签名校验失败") ||
                 (!opts.ignoreRoomMismatchAsFatal && isRoomMismatch) ||
                 msg.includes("已加密") ||
                 msg.includes("无需密钥") ||
@@ -1230,6 +1369,7 @@ export class P2PRoomNode extends EventEmitter {
 
     const roomId = this.roomId;
     const selfPeer = this.selfPeer;
+    const selfIdentity = this.identity;
     const roomKey = this.roomKey ?? "";
     const locked = this.locked;
     const clientNonce = generateNonce();
@@ -1258,6 +1398,7 @@ export class P2PRoomNode extends EventEmitter {
         locked,
         clientNonce,
         peer: selfPeer,
+        ...(selfIdentity ? { identityPubKey: selfIdentity.publicKey } : {}),
       };
       try {
         socket.send(JSON.stringify(hello));
@@ -1308,6 +1449,35 @@ export class P2PRoomNode extends EventEmitter {
             return;
           }
 
+          // Anti-spoofing Ed25519 TOFU verification for server peerId
+          const pinnedServerPub = this.peerPublicKeys.get(serverPeer.peerId);
+          const presentedServerPub =
+            typeof frame.identityPubKey === "string" && frame.identityPubKey.length > 0 && frame.identityPubKey.length <= 256
+              ? frame.identityPubKey
+              : undefined;
+          if (pinnedServerPub && presentedServerPub !== pinnedServerPub) {
+            fail(`对端节点身份公钥不匹配（拒绝冒充 ${serverPeer.peerId}）`);
+            return;
+          }
+          if (presentedServerPub) {
+            const sigOk =
+              typeof frame.serverIdentitySig === "string" &&
+              verifyIdentityProof({
+                publicKeyBase64: presentedServerPub,
+                signatureBase64: frame.serverIdentitySig,
+                role: "server",
+                roomId,
+                clientNonce,
+                serverNonce: frame.serverNonce,
+                peerId: serverPeer.peerId,
+              });
+            if (!sigOk) {
+              fail(`对端节点身份签名校验失败（${serverPeer.peerId}）`);
+              return;
+            }
+            this.peerPublicKeys.set(serverPeer.peerId, presentedServerPub);
+          }
+
           remotePeer = serverPeer;
           const clientProof = computeHandshakeProof({
             key: roomKey,
@@ -1317,7 +1487,23 @@ export class P2PRoomNode extends EventEmitter {
             serverNonce: frame.serverNonce,
             peerId: selfPeer.peerId,
           });
-          socket.send(JSON.stringify({ type: "auth", clientProof }));
+          const clientIdentitySig = selfIdentity
+            ? signIdentityProof({
+                privateKeyBase64: selfIdentity.privateKey,
+                role: "client",
+                roomId,
+                clientNonce,
+                serverNonce: frame.serverNonce,
+                peerId: selfPeer.peerId,
+              })
+            : undefined;
+          socket.send(
+            JSON.stringify({
+              type: "auth",
+              clientProof,
+              ...(clientIdentitySig ? { clientIdentitySig } : {}),
+            }),
+          );
           return;
         }
         if (frame.type === "welcome" && remotePeer) {
@@ -1435,6 +1621,11 @@ export class P2PRoomNode extends EventEmitter {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
+      // Propagate Ed25519 identityPubKey over authenticated peer_list / welcome (TOFU pre-pinning
+      // prevents a room-key holder from racing the real owner during gossip mesh dial).
+      if (p.identityPubKey && !this.peerPublicKeys.has(p.peerId)) {
+        this.peerPublicKeys.set(p.peerId, p.identityPubKey);
+      }
       // Contract #6: only the lexicographically smaller peerId initiates gossip mesh dial
       if (
         this.selfPeer.peerId < p.peerId &&
@@ -1534,8 +1725,31 @@ export class P2PRoomNode extends EventEmitter {
       return;
     }
 
+    // Cryptographic origin verification (closes 1-hop relay originPeerId spoofing):
+    //  - If we have a pinned Ed25519 public key for `originPeerId`, verify `payload.originSig`.
+    //    Invalid or missing signature on a pinned origin -> drop forged message immediately.
+    //  - If `originPeerId !== ingressPeerId` (relayed message) and there is NO verified originSig,
+    //    NEVER grant execution trust (`allowExecutionTrust: false`) so a room-key holder cannot
+    //    impersonate a trusted peer via relay frames.
+    const pinnedOriginPub = this.peerPublicKeys.get(payload.originPeerId);
+    let originCryptographicallyVerified = false;
+    if (pinnedOriginPub) {
+      if (!payload.originSig || !verifyChatPayload(pinnedOriginPub, payload)) {
+        this.log(
+          `dropped spoofed chat claiming origin=${payload.originPeerId} via ingress=${ingressPeerId} (invalid/missing Ed25519 originSig)`,
+        );
+        return;
+      }
+      originCryptographicallyVerified = true;
+    }
+
+    const allowExecutionTrust =
+      originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
+
     // Deliver locally through SessionPolicy
-    const evaluation = this.policy.evaluateIncoming(payload, this.selfPeer.peerId);
+    const evaluation = this.policy.evaluateIncoming(payload, this.selfPeer.peerId, Date.now(), {
+      allowExecutionTrust,
+    });
     this.persistSnapshotNow();
     this.emit("message", evaluation);
 
@@ -1606,6 +1820,9 @@ export class P2PRoomNode extends EventEmitter {
       hop: DEFAULT_CHAT_HOP,
       ts: Date.now(),
     };
+    if (this.identity) {
+      payload.originSig = signChatPayload(this.identity.privateKey, payload);
+    }
 
     this.rememberMessageId(payload.messageId);
 
@@ -1940,7 +2157,11 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     ? parsePeerUrls(r.endpoints.filter((e): e is string => typeof e === "string")).slice(0, 8)
     : [];
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
-  return { peerId, displayName, agentType, endpoints, seq };
+  const identityPubKey =
+    typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256
+      ? r.identityPubKey
+      : undefined;
+  return { peerId, displayName, agentType, endpoints, seq, ...(identityPubKey ? { identityPubKey } : {}) };
 }
 
 export type P2PMessageEvent = PolicyEvaluation;

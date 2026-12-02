@@ -154,12 +154,32 @@ claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
 // host, invite, chat, and leave P2P rooms even without Codex or a running daemon.
 // Routes through the machine's single-port P2P gateway (loopback proxy) so Claude
 // never opens a per-session external LAN port.
+// When an explicit Claude session ID is available in env, persist & auto-restore
+// room membership + exact authorization across restarts without leaking across sessions.
+const explicitClaudeSessionId =
+  process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || "";
+const claudeSnapshotKey = explicitClaudeSessionId ? `claude:${explicitClaudeSessionId}` : undefined;
+
 const p2pNode = new P2PRoomNode({
   agentType: "claude",
   displayName: process.env.AGENTBRIDGE_CLAUDE_NAME || undefined,
   useExternalGatewayProxy: true,
+  snapshotKey: claudeSnapshotKey,
   log: (msg) => log(`[P2P] ${msg}`),
 });
+
+if (claudeSnapshotKey) {
+  void p2pNode
+    .restore({ timeoutMs: 2_500 })
+    .then((restored) => {
+      if (restored) {
+        log(`[P2P] Auto-restored Claude session ${claudeSnapshotKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()})`);
+      }
+    })
+    .catch((err) => {
+      log(`[P2P] Claude session restore skipped: ${String(err)}`);
+    });
+}
 
 function applyPendingHumanModeGrant(): void {
   const grant = consumeHumanModeGrant(process.cwd());
@@ -764,9 +784,11 @@ function shutdown(reason: string) {
     process.exit(0);
   }, 3000);
 
-  // Contract #3: leave P2P room promptly (broadcasts peer_leaving + closes listener)
+  // Contract #3: when bound to an explicit Claude session ID, suspend (preserve snapshot & auth);
+  // otherwise leave promptly so ephemeral sessions never linger.
+  const p2pShutdown = claudeSnapshotKey ? p2pNode.suspend() : p2pNode.leave();
   void Promise.allSettled([
-    Promise.race([p2pNode.leave(), new Promise<void>((r) => setTimeout(r, 500))]),
+    Promise.race([p2pShutdown, new Promise<void>((r) => setTimeout(r, 500))]),
     daemonClient.disconnect(),
   ]).finally(() => {
     clearTimeout(hardExit);

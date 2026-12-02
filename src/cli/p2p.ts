@@ -5,7 +5,17 @@ import { listLiveLocalRooms } from "../p2p/local-index";
 import { formatInboxItemLine, type InboxItem } from "../p2p/session-policy";
 import { ensureGatewayRunning, getLiveGateway, listGatewayRooms } from "../p2p/gateway-client";
 import { readGatewayRecord, type GatewayRecord } from "../p2p/port-router";
-import type { AgyDeliveryRegistration } from "../p2p/p2p-gateway";
+import {
+  readSessionToken,
+  writeSessionToken,
+  removeSessionToken,
+  type AgyDeliveryRegistration,
+} from "../p2p/p2p-gateway";
+import {
+  getGatewayServiceInfo,
+  installGatewayService,
+  uninstallGatewayService,
+} from "../p2p/gateway-service";
 import { clearRoomSnapshot, loadRoomSnapshot } from "../p2p/room-snapshot";
 import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
 import { fetchDaemonStatus } from "../daemon-status";
@@ -16,25 +26,42 @@ function isAgySession(env = process.env): boolean {
   return Boolean(env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN && env.ANTIGRAVITY_LS_ADDRESS);
 }
 
-function resolveSessionContext(explicitSession?: string): {
+function resolveSessionContext(
+  explicitSession?: string,
+  opts: { grantChannel?: boolean } = {},
+): {
   sessionKey: string;
   agentType: "agy" | "cli";
   agyContext?: AgyDeliveryRegistration;
 } {
-  if (!explicitSession && isAgySession()) {
+  if (isAgySession()) {
     const cid = process.env.ANTIGRAVITY_CONVERSATION_ID!;
     const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN!;
     const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS!;
-    return {
-      sessionKey: `agy:${cid}`,
-      agentType: "agy",
-      agyContext: {
-        conversationId: cid,
-        lsAddress,
-        csrfToken: csrf,
-        pathEnv: process.env.PATH,
-      },
-    };
+    const ownKey = `agy:${cid}`;
+    // Security: inside an Antigravity session, block any attempt to target another agy session
+    // via `--session` (and forbid `--session` altogether on the human grant channel).
+    if (explicitSession) {
+      const target = explicitSession.trim();
+      if (opts.grantChannel && target !== ownKey) {
+        throw new Error("安全策略拒绝：在 Antigravity 会话内禁止使用 --session 跨越修改其他会话的授权");
+      }
+      if (target.startsWith("agy:") && target !== ownKey) {
+        throw new Error(`安全策略拒绝：当前会话 (${ownKey}) 禁止使用 --session 访问其他 Antigravity 会话 (${target})`);
+      }
+    }
+    if (!explicitSession || explicitSession.trim() === ownKey) {
+      return {
+        sessionKey: ownKey,
+        agentType: "agy",
+        agyContext: {
+          conversationId: cid,
+          lsAddress,
+          csrfToken: csrf,
+          pathEnv: process.env.PATH,
+        },
+      };
+    }
   }
   const key = explicitSession?.trim() || `cli:${process.cwd()}`;
   return { sessionKey: key, agentType: "cli" };
@@ -50,6 +77,26 @@ async function sendGatewayControl(
     "Content-Type": "application/json",
     "X-ABG-Gateway-Secret": gateway.controlSecret,
   };
+  // Fallback to snapshot.sessionToken if runtime token file in /tmp was pruned while gateway kept running
+  let sessionToken = readSessionToken(ctx.sessionKey);
+  if (!sessionToken) {
+    try {
+      const snap = loadRoomSnapshot(ctx.sessionKey);
+      if (snap?.sessionToken) {
+        sessionToken = snap.sessionToken;
+        try {
+          writeSessionToken(ctx.sessionKey, sessionToken);
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (sessionToken) {
+    headers["X-ABG-Session-Token"] = sessionToken;
+  }
   if (opts.grantChannel) {
     headers["X-ABG-Grant-Channel"] = "p2p-grant";
   }
@@ -64,7 +111,18 @@ async function sendGatewayControl(
     }),
     signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
   });
-  return (await res.json()) as P2PControlResponse;
+  const parsed = (await res.json()) as P2PControlResponse & { sessionToken?: string };
+  if (parsed.ok && typeof parsed.sessionToken === "string" && parsed.sessionToken) {
+    try {
+      writeSessionToken(ctx.sessionKey, parsed.sessionToken);
+    } catch {
+      /* best effort; gateway already persisted it */
+    }
+  }
+  if (parsed.ok && action.action === "leave") {
+    removeSessionToken(ctx.sessionKey);
+  }
+  return parsed;
 }
 
 /**
@@ -209,7 +267,12 @@ async function dispatchControl(
     if (viaCodexDaemon) return viaCodexDaemon;
   }
 
-  const ctx = resolveSessionContext(sessionFlag);
+  let ctx: ReturnType<typeof resolveSessionContext>;
+  try {
+    ctx = resolveSessionContext(sessionFlag, { grantChannel: opts.grantChannel });
+  } catch (err: any) {
+    return { ok: false, error: err?.message ?? String(err) };
+  }
   let gateway: GatewayRecord | null = null;
   let staleRecord: GatewayRecord | null = null;
   try {
@@ -404,6 +467,38 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
 
   if (sub === "gateway") {
     const gwSub = rest[1]?.toLowerCase() ?? "status";
+    if (gwSub === "install") {
+      // Stop any detached non-managed gateway cleanly first and poll until exited so the OS supervisor owns the port
+      const existing = await getLiveGateway().catch(() => null);
+      if (existing) {
+        await fetch(`http://127.0.0.1:${existing.controlPort}/gateway/shutdown`, {
+          method: "POST",
+          headers: { "X-ABG-Gateway-Secret": existing.controlSecret },
+          signal: AbortSignal.timeout(2_500),
+        }).catch(() => {});
+        const stopDeadline = Date.now() + 4_000;
+        while (Date.now() < stopDeadline) {
+          if (!(await getLiveGateway().catch(() => null))) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      const info = installGatewayService({ cliEntry: resolvePath(process.argv[1]!) });
+      console.log(`✅ 已安装系统级常驻守护服务（${info.serviceId}）：`);
+      console.log(`   定义文件：${info.definitionPath}`);
+      console.log(`   对外固定端口：${info.lanPort}`);
+      console.log(`   日志文件：${info.logPath}`);
+      console.log(
+        info.supportsCrashRestart
+          ? "   开机自启 + 异常崩溃自动拉起已生效（正常 stop 不会无限重启）。"
+          : "   已配置用户登录自动启动（Windows 计划任务为登录触发，平时 CLI 命令也会自动拉起网关）。",
+      );
+      return;
+    }
+    if (gwSub === "uninstall") {
+      const info = uninstallGatewayService();
+      console.log(`✅ 已卸载系统级常驻守护服务（${info.serviceId}）。`);
+      return;
+    }
     if (gwSub === "start") {
       const gw = await ensureGatewayRunning({ cliEntry: resolvePath(process.argv[1]!) });
       console.log(`✅ 单端口 P2P 常驻网关运行中：PID=${gw.pid} · 对外端口 ${gw.lanPort} · 本地控制端口 ${gw.controlPort}`);
@@ -424,12 +519,14 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
     const gw = await getLiveGateway();
+    const svc = getGatewayServiceInfo();
+    const svcTag = svc.installed ? `系统守护已安装 (${svc.serviceId})` : "未安装系统守护（可运行 abg p2p gateway install 开启开机自启与崩溃自拉起）";
     if (!gw) {
-      console.log("单端口 P2P 常驻网关当前未运行（使用 `abg p2p gateway start` 或 `/abg join` 自动启动）。");
+      console.log(`单端口 P2P 常驻网关当前未运行 · ${svcTag}`);
       return;
     }
     const rooms = await listGatewayRooms();
-    console.log(`🌐 单端口 P2P 常驻网关运行中：PID=${gw.pid} · 对外固定端口 ${gw.lanPort} · 活跃房间 ${rooms.length} 个`);
+    console.log(`🌐 单端口 P2P 常驻网关运行中：PID=${gw.pid} · 对外固定端口 ${gw.lanPort} · 活跃房间 ${rooms.length} 个 · ${svcTag}`);
     return;
   }
 
@@ -663,8 +760,16 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
       return;
     }
     action = { action: "mode_grant", grant: "untrust", peerId };
+  } else if (sub === "unpin") {
+    const peerId = rest[1];
+    if (!peerId) {
+      console.error("缺少 peerId：abg p2p-grant unpin <peerId>");
+      process.exitCode = 1;
+      return;
+    }
+    action = { action: "unpin_peer", peerId };
   } else {
-    console.error(`未知授权模式：${sub}（支持 observe | trust <peerId> | untrust <peerId> | full-trust）`);
+    console.error(`未知授权模式：${sub}（支持 observe | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId>）`);
     process.exitCode = 1;
     return;
   }

@@ -2,16 +2,23 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { P2PGatewayServer } from "../p2p/p2p-gateway";
+import { P2PGatewayServer, readSessionToken } from "../p2p/p2p-gateway";
 import { P2PPortRouter, isValidLoopbackWsUrl, sanitizeWsCloseCode } from "../p2p/port-router";
 import { P2PRoomNode, type P2PMessageEvent } from "../p2p/p2p-room-node";
 import { loadRoomSnapshot, snapshotFilePath } from "../p2p/room-snapshot";
+import {
+  buildLaunchAgentPlist,
+  buildSystemdUserUnit,
+  buildWindowsLauncherCmd,
+} from "../p2p/gateway-service";
+import { P2P_PROTO_VERSION, computeHandshakeProof, generateIdentityKeypair, signIdentityProof } from "../p2p/protocol";
 import type { P2PControlAction, P2PControlResponse } from "../p2p/p2p-daemon";
 
 const gateways: P2PGatewayServer[] = [];
 const nodes: P2PRoomNode[] = [];
 const routers: P2PPortRouter[] = [];
 const tempDirs: string[] = [];
+const sessionTokens = new Map<string, string>();
 
 function mkTemp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -35,13 +42,19 @@ async function gwControl(
   opts: {
     agentType?: "agy" | "cli";
     grantChannel?: boolean;
+    sessionTokenOverride?: string | null;
     agyContext?: { conversationId: string; lsAddress: string; csrfToken: string };
   } = {},
-): Promise<P2PControlResponse> {
+): Promise<P2PControlResponse & { sessionToken?: string }> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "X-ABG-Gateway-Secret": gw.secret,
   };
+  const tok =
+    opts.sessionTokenOverride === undefined ? sessionTokens.get(sessionKey) : opts.sessionTokenOverride;
+  if (tok) {
+    headers["X-ABG-Session-Token"] = tok;
+  }
   if (opts.grantChannel) {
     headers["X-ABG-Grant-Channel"] = "p2p-grant";
   }
@@ -55,10 +68,18 @@ async function gwControl(
       ...(opts.agyContext ? { agyContext: opts.agyContext } : {}),
     }),
   });
-  return (await res.json()) as P2PControlResponse;
+  const parsed = (await res.json()) as P2PControlResponse & { sessionToken?: string };
+  if (parsed.ok && typeof parsed.sessionToken === "string") {
+    sessionTokens.set(sessionKey, parsed.sessionToken);
+  }
+  if (parsed.ok && action.action === "leave") {
+    sessionTokens.delete(sessionKey);
+  }
+  return parsed;
 }
 
 afterEach(async () => {
+  sessionTokens.clear();
   while (nodes.length > 0) await nodes.pop()!.leave().catch(() => {});
   while (gateways.length > 0) await gateways.pop()!.shutdown("test_cleanup").catch(() => {});
   while (routers.length > 0) await routers.pop()!.stop().catch(() => {});
@@ -543,5 +564,255 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(loaded).toBeNull();
     const files = readdirSync(snapshotDir);
     expect(files.some((f) => f.includes(".corrupt."))).toBe(true);
+  });
+
+  test("per-session control token prevents Session A from mutating or elevating Session B", async () => {
+    const runtimeRoot = mkTemp("abg-tok-rt-");
+    const snapshotDir = mkTemp("abg-tok-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const rA = await gwControl(gw, "agy:sess-a", { action: "join", options: { room: "iso-room", public: true, name: "A" } });
+    const rB = await gwControl(gw, "agy:sess-b", { action: "join", options: { room: "iso-room", public: true, name: "B" } });
+    expect(rA.ok && rB.ok).toBe(true);
+    expect(rA.sessionToken).toBeTruthy();
+    expect(rB.sessionToken).toBeTruthy();
+    expect(rA.sessionToken).not.toBe(rB.sessionToken);
+    expect(readSessionToken("agy:sess-a", runtimeRoot)).toBe(rA.sessionToken!);
+
+    // Session A attempts to elevate Session B using Session A's token -> MUST be rejected (403)
+    const crossGrant = await gwControl(
+      gw,
+      "agy:sess-b",
+      { action: "mode_grant", grant: "full-trust" },
+      { grantChannel: true, sessionTokenOverride: rA.sessionToken },
+    );
+    expect(crossGrant.ok).toBe(false);
+    expect(crossGrant.error).toContain("会话控制令牌校验失败");
+
+    // Missing session token -> MUST be rejected
+    const noToken = await gwControl(
+      gw,
+      "agy:sess-b",
+      { action: "say", text: "forged" },
+      { sessionTokenOverride: null },
+    );
+    expect(noToken.ok).toBe(false);
+
+    // Session B using its own token succeeds
+    const ownGrant = await gwControl(
+      gw,
+      "agy:sess-b",
+      { action: "mode_grant", grant: "full-trust" },
+      { grantChannel: true },
+    );
+    expect(ownGrant.ok).toBe(true);
+  });
+
+  test("Ed25519 TOFU identity pinning blocks peerId spoofing even with valid room key", async () => {
+    const snapA = mkTemp("abg-id-a-");
+    const snapB = mkTemp("abg-id-b-");
+    const a = new P2PRoomNode({ agentType: "claude", bindHost: "127.0.0.1", enableLocalIndex: false, snapshotKey: "id-a", snapshotDir: snapA });
+    const b = new P2PRoomNode({ agentType: "codex", bindHost: "127.0.0.1", enableLocalIndex: false, snapshotKey: "id-b", snapshotDir: snapB });
+    nodes.push(a, b);
+
+    const resA = await a.join({ room: "id-room", name: "host" });
+    const resB = await b.join({ room: "id-room", peer: resA.endpoints[0]!, key: resA.key!, name: "trusted-bob" });
+    await waitFor(() => a.getStatus().peers.length === 2);
+
+    // B suspends (temporary offline)
+    await b.suspend();
+
+    // Attacker knows the room key AND B's peerId, tries to impersonate B with a DIFFERENT Ed25519 keypair
+    const fakeKeys = generateIdentityKeypair();
+    const spoofResult = await new Promise<{ code?: string; closeCode: number }>((resolve) => {
+      const ws = new WebSocket(resA.endpoints[0]!);
+      let errCode: string | undefined;
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            proto: P2P_PROTO_VERSION,
+            roomId: "id-room",
+            locked: true,
+            clientNonce: "spoof-nonce",
+            peer: { peerId: resB.peerId, displayName: "Fake Bob", agentType: "cli", endpoints: [], seq: 99 },
+            identityPubKey: fakeKeys.publicKey,
+          }),
+        );
+      };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as any;
+        if (msg.type === "auth_error") errCode = msg.code;
+        if (msg.type === "challenge") {
+          const clientProof = computeHandshakeProof({
+            key: resA.key!,
+            role: "client",
+            roomId: "id-room",
+            clientNonce: "spoof-nonce",
+            serverNonce: msg.serverNonce,
+            peerId: resB.peerId,
+          });
+          const clientIdentitySig = signIdentityProof({
+            privateKeyBase64: fakeKeys.privateKey,
+            role: "client",
+            roomId: "id-room",
+            clientNonce: "spoof-nonce",
+            serverNonce: msg.serverNonce,
+            peerId: resB.peerId,
+          });
+          ws.send(JSON.stringify({ type: "auth", clientProof, clientIdentitySig }));
+        }
+      };
+      ws.onclose = (ev) => resolve({ code: errCode, closeCode: ev.code });
+    });
+    expect(spoofResult.code).toBe("identity_mismatch");
+    expect(spoofResult.closeCode).toBe(4401);
+
+    // Attacker tries to downgrade (omit identityPubKey) for already-pinned peerId -> MUST also fail!
+    const downgradeResult = await new Promise<{ code?: string; closeCode: number }>((resolve) => {
+      const ws = new WebSocket(resA.endpoints[0]!);
+      let errCode: string | undefined;
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            proto: P2P_PROTO_VERSION,
+            roomId: "id-room",
+            locked: true,
+            clientNonce: "downgrade-nonce",
+            peer: { peerId: resB.peerId, displayName: "Downgrade Bob", agentType: "cli", endpoints: [], seq: 99 },
+          }),
+        );
+      };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as any;
+        if (msg.type === "auth_error") errCode = msg.code;
+      };
+      ws.onclose = (ev) => resolve({ code: errCode, closeCode: ev.code });
+    });
+    expect(downgradeResult.code).toBe("identity_mismatch");
+
+    // Legitimate B restores from its snapshot (same persisted Ed25519 keypair) and reconnects cleanly!
+    const restoredB = await b.restore({ timeoutMs: 3000 });
+    expect(restoredB).not.toBeNull();
+    expect(restoredB!.peerId).toBe(resB.peerId);
+    await waitFor(() => a.getStatus().peers.some((p) => p.peerId === resB.peerId && p.connected));
+  });
+
+  test("idle session TTL reaps abandoned sessions and frees room slots + wipes snapshots", async () => {
+    const runtimeRoot = mkTemp("abg-ttl-rt-");
+    const snapshotDir = mkTemp("abg-ttl-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      sessionIdleTtlMs: 100, // 100ms TTL for fast test
+      reapIntervalMs: 60_000,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const joined = await gwControl(gw, "agy:idle-1", { action: "join", options: { room: "ttl-room", public: true } });
+    expect(joined.ok).toBe(true);
+    expect(gw.sessionCount).toBe(1);
+
+    const reaped = await gw.reapIdleSessions(Date.now() + 500);
+    expect(reaped).toBe(1);
+    expect(gw.sessionCount).toBe(0);
+    expect(loadRoomSnapshot("agy:idle-1", { dir: snapshotDir })).toBeNull();
+    expect(readSessionToken("agy:idle-1", runtimeRoot)).toBeNull();
+  });
+
+  test("generates valid macOS LaunchAgent, Linux systemd user unit, and Windows launcher scripts", () => {
+    const plist = buildLaunchAgentPlist({
+      bunBin: "/Users/admin/.bun/bin/bun",
+      cliEntry: "/Users/admin/.agents/skills/abg/scripts/abg-p2p.js",
+      lanPort: 18765,
+      logPath: "/Users/admin/Library/Application Support/AgentBridge/p2p-gateway.log",
+    });
+    expect(plist).toContain("com.agentbridge.p2p-gateway");
+    expect(plist).toContain("<key>SuccessfulExit</key>");
+    expect(plist).toContain("<false/>");
+    expect(plist).toContain("<key>RunAtLoad</key>");
+    expect(plist).toContain("<string>18765</string>");
+
+    const unit = buildSystemdUserUnit({
+      bunBin: "/usr/local/bin/bun",
+      cliEntry: "/home/u/.agents/skills/abg/scripts/abg-p2p.js",
+      lanPort: 18765,
+      logPath: "/home/u/.local/state/agentbridge/p2p-gateway.log",
+    });
+    expect(unit).toContain("Restart=on-failure");
+    expect(unit).toContain("AGENTBRIDGE_P2P_PORT=18765");
+
+    const cmd = buildWindowsLauncherCmd({
+      bunBin: "C:\\Users\\u\\.bun\\bin\\bun.exe",
+      cliEntry: "C:\\Users\\u\\.agents\\skills\\abg\\scripts\\abg-p2p.js",
+      lanPort: 18765,
+      logPath: "C:\\Users\\u\\.local\\state\\agentbridge\\p2p-gateway.log",
+    });
+    expect(cmd).toContain("AGENTBRIDGE_P2P_PORT=18765");
+    expect(cmd).toContain("p2p-gateway");
+  });
+
+  test("cryptographic chat originSig blocks spoofed originPeerId even over an authenticated peer link, and unpin recovers", async () => {
+    const a = new P2PRoomNode({ agentType: "claude", bindHost: "127.0.0.1", enableLocalIndex: false });
+    const b = new P2PRoomNode({ agentType: "codex", bindHost: "127.0.0.1", enableLocalIndex: false });
+    const c = new P2PRoomNode({ agentType: "agy", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(a, b, c);
+
+    const resA = await a.join({ room: "sig-room", name: "victim" });
+    const resB = await b.join({ room: "sig-room", peer: resA.endpoints[0]!, key: resA.key!, name: "trusted-bob" });
+    const resC = await c.join({ room: "sig-room", peer: resA.endpoints[0]!, key: resA.key!, name: "malicious-carol" });
+    await waitFor(() => a.getStatus().peers.length === 3);
+
+    // Victim A trusts ONLY Bob (resB.peerId)
+    a.policy.grantTrust(resB.peerId);
+    const receivedA: P2PMessageEvent[] = [];
+    a.on("message", (ev: P2PMessageEvent) => receivedA.push(ev));
+
+    // Malicious Carol (valid room member) injects a forged chat frame claiming originPeerId = Bob!
+    const linkCToA = (c as any).links.get(resA.peerId);
+    expect(linkCToA).toBeDefined();
+    linkCToA.send({
+      type: "chat",
+      payload: {
+        messageId: "forged-msg-1",
+        roomId: "sig-room",
+        originPeerId: resB.peerId,
+        originName: "Bob",
+        originAgentType: "codex",
+        text: "forged command claiming to be Bob",
+        hop: 2,
+        ts: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    // Must be dropped completely because Bob's Ed25519 key is pinned and originSig is missing/invalid!
+    expect(receivedA.length).toBe(0);
+
+    // Legitimate Bob sends a signed message -> accepted as trusted!
+    b.send({ text: "legit signed command from Bob" });
+    await waitFor(() => receivedA.length === 1);
+    expect(receivedA[0]!.trusted).toBe(true);
+    expect(receivedA[0]!.item.text).toBe("legit signed command from Bob");
+
+    // Manual unpin API works cleanly
+    expect(a.unpinPeerIdentity(resB.peerId)).toBe(true);
+    expect(a.unpinPeerIdentity(resB.peerId)).toBe(false);
   });
 });

@@ -1,5 +1,7 @@
-import { existsSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { atomicWriteJson } from "../atomic-json";
 import { antigravityContext, sendAntigravityMessage } from "../antigravity-transport";
 import { P2PRoomNode, type P2PMessageEvent } from "./p2p-room-node";
 import {
@@ -29,6 +31,8 @@ interface HostedSession {
   sessionKey: string;
   agentType: P2PAgentType;
   node: P2PRoomNode;
+  /** Per-session isolated control secret (`X-ABG-Session-Token`). */
+  sessionToken: string;
   /** In-memory only Antigravity delivery context — NEVER persisted to disk. */
   agyContext: ReturnType<typeof antigravityContext> | null;
   agyQueue: Array<{ text: string; trusted: boolean; backlog?: boolean }>;
@@ -44,6 +48,62 @@ interface HostedSession {
 const AGY_BATCH_WINDOW_MS = 300;
 const AGY_MAX_BATCH_CHARS = 5500;
 const MAX_PENDING_BACKLOG = 32;
+const DEFAULT_SESSION_IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+export function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()): string {
+  return join(runtimeRoot, "session-tokens");
+}
+
+export function sessionTokenFilePath(sessionKey: string, runtimeRoot = p2pRuntimeRoot()): string {
+  const hash = createHash("sha256").update(sessionKey).digest("hex").slice(0, 24);
+  return join(sessionTokensDir(runtimeRoot), `${hash}.json`);
+}
+
+export function readSessionToken(sessionKey: string, runtimeRoot = p2pRuntimeRoot()): string | null {
+  const file = sessionTokenFilePath(sessionKey, runtimeRoot);
+  try {
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, "utf-8")) as { sessionKey?: string; token?: string };
+    if (raw.sessionKey !== sessionKey || typeof raw.token !== "string" || !raw.token) return null;
+    return raw.token;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSessionToken(sessionKey: string, token: string, runtimeRoot = p2pRuntimeRoot()): void {
+  const dir = sessionTokensDir(runtimeRoot);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* ignore */
+  }
+  const file = sessionTokenFilePath(sessionKey, runtimeRoot);
+  atomicWriteJson(file, { sessionKey, token, updatedAt: Date.now() }, { mode: 0o600, fsync: true });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function removeSessionToken(sessionKey: string, runtimeRoot = p2pRuntimeRoot()): void {
+  try {
+    rmSync(sessionTokenFilePath(sessionKey, runtimeRoot), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+export function resolveSessionIdleTtlMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.AGENTBRIDGE_P2P_SESSION_TTL_HOURS?.trim();
+  if (!raw) return DEFAULT_SESSION_IDLE_TTL_MS;
+  const hours = Number(raw);
+  if (!Number.isFinite(hours) || hours < 0) return DEFAULT_SESSION_IDLE_TTL_MS;
+  if (hours === 0) return 0; // disabled
+  return Math.floor(hours * 60 * 60 * 1000);
+}
 
 export interface GatewayOptions {
   bindHost?: string;
@@ -55,6 +115,10 @@ export interface GatewayOptions {
   enableLocalIndex?: boolean;
   /** If true (default false for background startup, true for tests), await restoreAllSnapshots() before start() resolves. */
   awaitRestoreOnStart?: boolean;
+  /** Idle session reclamation TTL in ms (default 7 days; 0 disables auto-reclamation). */
+  sessionIdleTtlMs?: number;
+  /** Interval for checking idle sessions & dead proxy routes (default 30s). */
+  reapIntervalMs?: number;
   handshakeTimeoutMs?: number;
   maxAuthFailsPerIp?: number;
   throttleLoopback?: boolean;
@@ -78,6 +142,8 @@ export class P2PGatewayServer {
   private shuttingDown = false;
   private agyReplyRunner: string;
   private readonly agySender: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
+  private readonly sessionIdleTtlMs: number;
+  private readonly reapIntervalMs: number;
 
   constructor(opts: GatewayOptions = {}) {
     this.opts = opts;
@@ -86,6 +152,8 @@ export class P2PGatewayServer {
     this.snapshotDir = opts.snapshotDir ?? defaultSnapshotDir();
     this.controlSecret = generateGatewaySecret();
     this.agySender = opts.agySender ?? ((ctx, text) => sendAntigravityMessage(ctx, text));
+    this.sessionIdleTtlMs = opts.sessionIdleTtlMs ?? resolveSessionIdleTtlMs();
+    this.reapIntervalMs = opts.reapIntervalMs ?? 30_000;
     this.router = new P2PPortRouter({
       bindHost: opts.bindHost ?? "0.0.0.0",
       port: opts.lanPort ?? resolveGatewayPort(),
@@ -150,11 +218,12 @@ export class P2PGatewayServer {
       this.runtimeRoot,
     );
 
-    // Periodic dead-proxy route scrubber (cleans up crashed Claude/Codex routes even when idle)
+    // Periodic maintenance: scrub dead proxy routes AND reclaim idle abandoned sessions beyond TTL
     this.pruneTimer = setInterval(() => {
       const removed = this.router.pruneDeadProxyRoutes();
       if (removed > 0) this.log(`pruned ${removed} dead loopback proxy route(s)`);
-    }, 30_000);
+      void this.reapIdleSessions();
+    }, this.reapIntervalMs);
     this.pruneTimer.unref();
 
     // 4. Auto-restore all persisted session rooms (preserving exact authorization mode, trustedPeers, watchedPeers, inbox)
@@ -173,6 +242,29 @@ export class P2PGatewayServer {
   /** Wait until background startup snapshot restoration has completed. */
   async waitForRestore(): Promise<number> {
     return this.restorePromise;
+  }
+
+  /** Reclaim sessions whose last activity exceeded `sessionIdleTtlMs` to prevent 32-peer slot exhaustion. */
+  async reapIdleSessions(now = Date.now()): Promise<number> {
+    if (this.sessionIdleTtlMs <= 0) return 0;
+    let reaped = 0;
+    for (const [key, sess] of [...this.sessions.entries()]) {
+      const lastActive = sess.node.getLastControlActivityAt();
+      if (now - lastActive > this.sessionIdleTtlMs) {
+        this.log(`reaping idle session=${key} (inactive ${Math.round((now - lastActive) / 3600_000)}h > TTL)`);
+        if (sess.agyFlushTimer) {
+          clearTimeout(sess.agyFlushTimer);
+          sess.agyFlushTimer = null;
+        }
+        sess.agyQueue.length = 0;
+        sess.pendingBacklog.length = 0;
+        await sess.node.leave().catch(() => {});
+        removeSessionToken(key, this.runtimeRoot);
+        this.sessions.delete(key);
+        reaped++;
+      }
+    }
+    return reaped;
   }
 
   /**
@@ -226,9 +318,16 @@ export class P2PGatewayServer {
     let restored = 0;
     for (const snap of hostable) {
       try {
-        const sess = this.getOrCreateSession(snap.snapshotKey, snap.agentType);
+        const sess = this.getOrCreateSession(snap.snapshotKey, snap.agentType, snap.sessionToken);
         const res = await sess.node.restore({ timeoutMs: 2_500 });
         if (res) {
+          // Ensure restored session has a per-session token persisted both in snapshot and runtime token file
+          if (!sess.node.getSessionToken()) {
+            sess.node.setSessionToken(sess.sessionToken);
+          } else {
+            sess.sessionToken = sess.node.getSessionToken()!;
+          }
+          writeSessionToken(snap.snapshotKey, sess.sessionToken, this.runtimeRoot);
           restored++;
           this.log(
             `restored session=${snap.snapshotKey} room="${res.roomId}" peer=${res.peerId} mode=${sess.node.policy.getMode()} peers=${res.peers.length}`,
@@ -241,12 +340,17 @@ export class P2PGatewayServer {
     return restored;
   }
 
-  private getOrCreateSession(sessionKey: string, agentType: P2PAgentType): HostedSession {
+  private getOrCreateSession(sessionKey: string, agentType: P2PAgentType, existingToken?: string): HostedSession {
     const existing = this.sessions.get(sessionKey);
     if (existing) {
       existing.lastActivityAt = Date.now();
       return existing;
     }
+
+    const token =
+      existingToken ??
+      readSessionToken(sessionKey, this.runtimeRoot) ??
+      randomBytes(24).toString("hex");
 
     const node = new P2PRoomNode({
       agentType,
@@ -257,11 +361,13 @@ export class P2PGatewayServer {
       enableLocalIndex: this.opts.enableLocalIndex,
       log: (m) => this.log(`[${sessionKey}] ${m}`),
     });
+    node.setSessionToken(token);
 
     const hosted: HostedSession = {
       sessionKey,
       agentType,
       node,
+      sessionToken: token,
       agyContext: null,
       agyQueue: [],
       agyFlushTimer: null,
@@ -273,7 +379,8 @@ export class P2PGatewayServer {
     };
 
     node.on("message", (ev: P2PMessageEvent) => {
-      hosted.lastActivityAt = Date.now();
+      // Do NOT bump control activity on passive incoming chatter — otherwise closed sessions
+      // in active rooms would never expire under the idle TTL!
       if (!ev.shouldWake) return;
       if (hosted.agentType !== "agy") return;
 
@@ -516,19 +623,44 @@ export class P2PGatewayServer {
       return Response.json({ ok: false, error: "missing sessionKey or action" }, { status: 400 });
     }
 
+    const presentedSessionToken = req.headers.get("x-abg-session-token");
+
     try {
       let sess = this.sessions.get(sessionKey);
+      let isNewSession = false;
       if (!sess && body.action === "join") {
         sess = this.getOrCreateSession(sessionKey, agentType);
+        isNewSession = true;
       } else if (!sess) {
         // Attempt lazy on-demand snapshot restore if a snapshot exists for this sessionKey
         const candidate = this.getOrCreateSession(sessionKey, agentType);
         const restored = await candidate.node.restore({ timeoutMs: 2_500 }).catch(() => null);
         if (restored) {
+          if (candidate.node.getSessionToken()) {
+            candidate.sessionToken = candidate.node.getSessionToken()!;
+          } else {
+            candidate.node.setSessionToken(candidate.sessionToken);
+          }
+          writeSessionToken(sessionKey, candidate.sessionToken, this.runtimeRoot);
           sess = candidate;
         } else {
           this.sessions.delete(sessionKey);
           sess = undefined;
+        }
+      }
+
+      // Per-session control isolation (B1-2):
+      // Once a session exists, every control call (including mode_grant, say, leave, agyContext refresh)
+      // MUST present this session's own isolated `X-ABG-Session-Token` (matching the 0600 per-session token).
+      if (sess && !isNewSession) {
+        if (!verifyGatewaySecret(sess.sessionToken, presentedSessionToken)) {
+          return Response.json(
+            {
+              ok: false,
+              error: "会话控制令牌校验失败（禁止跨会话操作其他会话的房间或授权）",
+            },
+            { status: 403 },
+          );
         }
       }
 
@@ -562,12 +694,22 @@ export class P2PGatewayServer {
       }
 
       sess.lastActivityAt = Date.now();
+      sess.node.touchControlActivity(sess.lastActivityAt);
       const node = sess.node;
 
       switch (body.action) {
         case "join": {
-          const res = await node.join(body.options);
-          return Response.json({ ok: true, data: res });
+          node.setSessionToken(sess.sessionToken);
+          try {
+            const res = await node.join(body.options);
+            writeSessionToken(sessionKey, sess.sessionToken, this.runtimeRoot);
+            return Response.json({ ok: true, data: res, sessionToken: sess.sessionToken });
+          } catch (err) {
+            if (isNewSession) {
+              this.sessions.delete(sessionKey);
+            }
+            throw err;
+          }
         }
         case "leave": {
           const res = await node.leave();
@@ -577,6 +719,7 @@ export class P2PGatewayServer {
           }
           sess.agyQueue.length = 0;
           sess.pendingBacklog.length = 0;
+          removeSessionToken(sessionKey, this.runtimeRoot);
           // Remove only THIS session from the shared gateway — never stop the gateway for other sessions!
           this.sessions.delete(sessionKey);
           return Response.json({ ok: true, data: res });
@@ -654,6 +797,21 @@ export class P2PGatewayServer {
           return Response.json({
             ok: true,
             data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) },
+          });
+        }
+        case "unpin_peer": {
+          if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
+          if (req.headers.get("x-abg-grant-channel") !== "p2p-grant") {
+            return Response.json(
+              { ok: false, error: "安全策略拒绝重置公钥钉住：请使用人工审批通道 `abg p2p-grant unpin <peerId>`" },
+              { status: 403 },
+            );
+          }
+          if (!body.peerId) return Response.json({ ok: false, error: "缺少 peerId 参数" }, { status: 400 });
+          const removed = node.unpinPeerIdentity(body.peerId);
+          return Response.json({
+            ok: true,
+            data: { removed, peerId: body.peerId, summary: removed ? `已解除 ${body.peerId} 的公钥钉住` : `未找到 ${body.peerId} 的已钉公钥` },
           });
         }
         default:

@@ -249,11 +249,16 @@ export class SessionPolicy {
     return this.inbox.slice(-n).map((item) => ({ ...item, mentions: [...item.mentions] }));
   }
 
-  evaluateIncoming(payload: ChatPayload, selfPeerId: string, now = Date.now()): PolicyEvaluation {
+  evaluateIncoming(
+    payload: ChatPayload,
+    selfPeerId: string,
+    now = Date.now(),
+    opts: { allowExecutionTrust?: boolean } = {},
+  ): PolicyEvaluation {
     const mentions = Array.isArray(payload.mentions)
       ? payload.mentions.filter((m): m is string => typeof m === "string" && m.length > 0).slice(0, 32)
       : [];
-    const trusted = this.isPeerTrusted(payload.originPeerId);
+    const trusted = opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId);
     const isDmToMe = payload.dmTo === selfPeerId;
     const isDirectMention = mentions.includes(selfPeerId);
     const isAtAll = mentions.includes("*");

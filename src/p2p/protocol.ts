@@ -1,4 +1,13 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from "node:crypto";
 import { hostname, networkInterfaces, userInfo } from "node:os";
 
 export const P2P_PROTO_VERSION = 1;
@@ -23,6 +32,8 @@ export interface PeerInfo {
   agentType: P2PAgentType;
   endpoints: string[];
   seq: number;
+  /** Optional Ed25519 SPKI public key (base64) propagated over authenticated peer_list / welcome frames. */
+  identityPubKey?: string;
 }
 
 export interface ChatPayload {
@@ -36,6 +47,15 @@ export interface ChatPayload {
   dmTo?: string;
   hop: number;
   ts: number;
+  /** Optional Ed25519 signature by originPeerId over immutable message fields (protects 1-hop relays & trust). */
+  originSig?: string;
+}
+
+export interface PeerIdentityKeypair {
+  /** Base64-encoded SPKI DER Ed25519 public key. */
+  publicKey: string;
+  /** Base64-encoded PKCS8 DER Ed25519 private key (stored only in 0600 local snapshot). */
+  privateKey: string;
 }
 
 export type P2PFrame =
@@ -46,6 +66,8 @@ export type P2PFrame =
       locked: boolean;
       clientNonce: string;
       peer: PeerInfo;
+      /** Optional Ed25519 SPKI public key (base64) for anti-spoofing peerId binding (TOFU). */
+      identityPubKey?: string;
     }
   | {
       type: "challenge";
@@ -55,10 +77,16 @@ export type P2PFrame =
       serverNonce: string;
       serverProof: string;
       peer: PeerInfo;
+      /** Optional Ed25519 SPKI public key (base64) of the server peer. */
+      identityPubKey?: string;
+      /** Optional Ed25519 signature over the server handshake transcript (base64). */
+      serverIdentitySig?: string;
     }
   | {
       type: "auth";
       clientProof: string;
+      /** Optional Ed25519 signature over the client handshake transcript (base64). */
+      clientIdentitySig?: string;
     }
   | {
       type: "welcome";
@@ -67,7 +95,14 @@ export type P2PFrame =
     }
   | {
       type: "auth_error";
-      code: "room_mismatch" | "lock_mismatch" | "bad_key" | "rate_limited" | "room_full" | "bad_frame";
+      code:
+        | "room_mismatch"
+        | "lock_mismatch"
+        | "bad_key"
+        | "identity_mismatch"
+        | "rate_limited"
+        | "room_full"
+        | "bad_frame";
       reason: string;
     }
   | {
@@ -198,6 +233,98 @@ export function verifyHandshakeProof(expectedHex: string, presentedHex: string):
     const b = Buffer.from(presentedHex, "hex");
     if (a.length !== b.length || a.length === 0) return false;
     return timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+/** Generate a fresh Ed25519 identity keypair for anti-spoofing peerId authentication. */
+export function generateIdentityKeypair(): PeerIdentityKeypair {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return {
+    publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+  };
+}
+
+function identityTranscript(params: {
+  role: "server" | "client";
+  roomId: string;
+  clientNonce: string;
+  serverNonce: string;
+  peerId: string;
+}): Buffer {
+  return Buffer.from(
+    `abg-p2p-id-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`,
+    "utf-8",
+  );
+}
+
+export function signIdentityProof(params: {
+  privateKeyBase64: string;
+  role: "server" | "client";
+  roomId: string;
+  clientNonce: string;
+  serverNonce: string;
+  peerId: string;
+}): string {
+  const keyObj = createPrivateKey({
+    key: Buffer.from(params.privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8",
+  });
+  return cryptoSign(null, identityTranscript(params), keyObj).toString("base64");
+}
+
+export function verifyIdentityProof(params: {
+  publicKeyBase64: string;
+  signatureBase64: string;
+  role: "server" | "client";
+  roomId: string;
+  clientNonce: string;
+  serverNonce: string;
+  peerId: string;
+}): boolean {
+  if (typeof params.publicKeyBase64 !== "string" || !params.publicKeyBase64) return false;
+  if (typeof params.signatureBase64 !== "string" || !params.signatureBase64) return false;
+  try {
+    const pubDer = Buffer.from(params.publicKeyBase64, "base64");
+    const sig = Buffer.from(params.signatureBase64, "base64");
+    if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64) return false;
+    const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    return cryptoVerify(null, identityTranscript(params), keyObj, sig);
+  } catch {
+    return false;
+  }
+}
+
+function chatSignatureTranscript(payload: ChatPayload): Buffer {
+  const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
+  const dmTo = payload.dmTo ?? "";
+  return Buffer.from(
+    `abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`,
+    "utf-8",
+  );
+}
+
+export function signChatPayload(privateKeyBase64: string, payload: ChatPayload): string {
+  const keyObj = createPrivateKey({
+    key: Buffer.from(privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8",
+  });
+  return cryptoSign(null, chatSignatureTranscript(payload), keyObj).toString("base64");
+}
+
+export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload): boolean {
+  if (typeof publicKeyBase64 !== "string" || !publicKeyBase64) return false;
+  if (typeof payload.originSig !== "string" || !payload.originSig) return false;
+  try {
+    const pubDer = Buffer.from(publicKeyBase64, "base64");
+    const sig = Buffer.from(payload.originSig, "base64");
+    if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64) return false;
+    const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    return cryptoVerify(null, chatSignatureTranscript(payload), keyObj, sig);
   } catch {
     return false;
   }

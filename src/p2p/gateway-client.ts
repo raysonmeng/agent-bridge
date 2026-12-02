@@ -8,6 +8,7 @@ import {
   type GatewayProxyRegistration,
   type GatewayRecord,
 } from "./port-router";
+import { tryKickstartGatewayService } from "./gateway-service";
 import { p2pRuntimeRoot } from "./mode-grant";
 
 export interface GatewayHealth {
@@ -106,35 +107,42 @@ export async function ensureGatewayRunning(opts: {
     const afterLock = await getLiveGateway(runtimeRoot);
     if (afterLock) return afterLock;
 
-    const spawnSpec = resolveGatewaySpawnCommand(opts.cliEntry);
-    if (!spawnSpec) {
-      throw new Error("未找到 abg CLI 入口，无法自动拉起单端口 P2P 常驻网关");
-    }
+    // If an OS supervisor service (LaunchAgent / systemd / schtasks) is installed for the default
+    // runtime root, kickstart it instead of spawning a competing detached process!
+    const isDefaultRuntime = !opts.runtimeRoot || opts.runtimeRoot === p2pRuntimeRoot();
+    const kickstarted = isDefaultRuntime ? tryKickstartGatewayService() : false;
 
-    // Never pass Antigravity per-conversation credentials into the shared machine gateway env!
-    const cleanEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(opts.runtimeRoot ? { AGENTBRIDGE_P2P_RUNTIME_ROOT: opts.runtimeRoot } : {}),
-    };
-    for (const k of Object.keys(cleanEnv)) {
-      if (k.startsWith("ANTIGRAVITY_")) delete cleanEnv[k];
-    }
+    if (!kickstarted) {
+      const spawnSpec = resolveGatewaySpawnCommand(opts.cliEntry);
+      if (!spawnSpec) {
+        throw new Error("未找到 abg CLI 入口，无法自动拉起单端口 P2P 常驻网关");
+      }
 
-    let logFd: number | "ignore" = "ignore";
-    try {
-      mkdirSync(runtimeRoot, { recursive: true, mode: 0o700 });
-      logFd = openSync(join(runtimeRoot, "gateway.log"), "a", 0o600);
-    } catch {
-      logFd = "ignore";
-    }
+      // Never pass Antigravity per-conversation credentials into the shared machine gateway env!
+      const cleanEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(opts.runtimeRoot ? { AGENTBRIDGE_P2P_RUNTIME_ROOT: opts.runtimeRoot } : {}),
+      };
+      for (const k of Object.keys(cleanEnv)) {
+        if (k.startsWith("ANTIGRAVITY_")) delete cleanEnv[k];
+      }
 
-    const child = spawn(spawnSpec.command, spawnSpec.args, {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-      windowsHide: true,
-      env: cleanEnv,
-    });
-    child.unref();
+      let logFd: number | "ignore" = "ignore";
+      try {
+        mkdirSync(runtimeRoot, { recursive: true, mode: 0o700 });
+        logFd = openSync(join(runtimeRoot, "gateway.log"), "a", 0o600);
+      } catch {
+        logFd = "ignore";
+      }
+
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        windowsHide: true,
+        env: cleanEnv,
+      });
+      child.unref();
+    }
 
     const deadline = Date.now() + (opts.timeoutMs ?? 8_000);
     while (Date.now() < deadline) {

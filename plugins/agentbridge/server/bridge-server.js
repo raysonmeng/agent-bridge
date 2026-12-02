@@ -6507,7 +6507,7 @@ var require_dist = __commonJS(function(exports, module) {
 });
 
 // src/bridge.ts
-import { existsSync as existsSync12 } from "fs";
+import { existsSync as existsSync13 } from "fs";
 import { randomUUID as randomUUID5 } from "crypto";
 
 // src/local-chat.ts
@@ -13891,7 +13891,16 @@ function renderBudgetSnapshot(snapshot, options = {}) {
 var BUDGET_UNAVAILABLE_TEXT = "\u9884\u7B97\u611F\u77E5\u4E0D\u53EF\u7528\uFF1A\u672A\u68C0\u6D4B\u5230 agent-quota-guard \u63A2\u9488\uFF08~/.budget-guard/bin/budget-probe\uFF09\u6216 budget \u529F\u80FD\u5DF2\u7981\u7528\u3002\u534F\u4F5C\u4E0D\u53D7\u5F71\u54CD\u3002";
 
 // src/p2p/protocol.ts
-import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import {
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify
+} from "crypto";
 import { hostname, networkInterfaces, userInfo } from "os";
 var P2P_PROTO_VERSION = 1;
 var DEFAULT_P2P_GATEWAY_PORT = 18765;
@@ -13973,6 +13982,69 @@ function verifyHandshakeProof(expectedHex, presentedHex) {
     if (a.length !== b.length || a.length === 0)
       return false;
     return timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+function generateIdentityKeypair() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return {
+    publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64")
+  };
+}
+function identityTranscript(params) {
+  return Buffer.from(`abg-p2p-id-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`, "utf-8");
+}
+function signIdentityProof(params) {
+  const keyObj = createPrivateKey({
+    key: Buffer.from(params.privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8"
+  });
+  return cryptoSign(null, identityTranscript(params), keyObj).toString("base64");
+}
+function verifyIdentityProof(params) {
+  if (typeof params.publicKeyBase64 !== "string" || !params.publicKeyBase64)
+    return false;
+  if (typeof params.signatureBase64 !== "string" || !params.signatureBase64)
+    return false;
+  try {
+    const pubDer = Buffer.from(params.publicKeyBase64, "base64");
+    const sig = Buffer.from(params.signatureBase64, "base64");
+    if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64)
+      return false;
+    const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    return cryptoVerify(null, identityTranscript(params), keyObj, sig);
+  } catch {
+    return false;
+  }
+}
+function chatSignatureTranscript(payload) {
+  const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
+  const dmTo = payload.dmTo ?? "";
+  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
+}
+function signChatPayload(privateKeyBase64, payload) {
+  const keyObj = createPrivateKey({
+    key: Buffer.from(privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8"
+  });
+  return cryptoSign(null, chatSignatureTranscript(payload), keyObj).toString("base64");
+}
+function verifyChatPayload(publicKeyBase64, payload) {
+  if (typeof publicKeyBase64 !== "string" || !publicKeyBase64)
+    return false;
+  if (typeof payload.originSig !== "string" || !payload.originSig)
+    return false;
+  try {
+    const pubDer = Buffer.from(publicKeyBase64, "base64");
+    const sig = Buffer.from(payload.originSig, "base64");
+    if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64)
+      return false;
+    const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    return cryptoVerify(null, chatSignatureTranscript(payload), keyObj, sig);
   } catch {
     return false;
   }
@@ -14225,9 +14297,9 @@ class SessionPolicy {
     const n = Math.max(1, Math.min(limit, MAX_INBOX_ITEMS));
     return this.inbox.slice(-n).map((item) => ({ ...item, mentions: [...item.mentions] }));
   }
-  evaluateIncoming(payload, selfPeerId, now = Date.now()) {
+  evaluateIncoming(payload, selfPeerId, now = Date.now(), opts = {}) {
     const mentions = Array.isArray(payload.mentions) ? payload.mentions.filter((m) => typeof m === "string" && m.length > 0).slice(0, 32) : [];
-    const trusted = this.isPeerTrusted(payload.originPeerId);
+    const trusted = opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId);
     const isDmToMe = payload.dmTo === selfPeerId;
     const isDirectMention = mentions.includes(selfPeerId);
     const isAtAll = mentions.includes("*");
@@ -15520,10 +15592,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("97e0842", "source"),
+  commit: defineString("9b7c28f", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("17e15a4418d9", "source")
+  codeHash: defineString("5cce08d9bc86", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -17377,6 +17449,18 @@ function parseSnapshotRaw(raw, expectedKey) {
   }
   const savedAt = typeof raw.savedAt === "number" && Number.isFinite(raw.savedAt) ? raw.savedAt : 0;
   const mode = raw.policy?.mode === "silent" || raw.policy?.mode === "mention" || raw.policy?.mode === "watch" || raw.policy?.mode === "observe" || raw.policy?.mode === "trust" || raw.policy?.mode === "full-trust" ? raw.policy.mode : "observe";
+  const identity = raw.identity && typeof raw.identity.publicKey === "string" && raw.identity.publicKey.length > 0 && typeof raw.identity.privateKey === "string" && raw.identity.privateKey.length > 0 ? { publicKey: raw.identity.publicKey, privateKey: raw.identity.privateKey } : undefined;
+  let peerPublicKeys;
+  if (raw.peerPublicKeys && typeof raw.peerPublicKeys === "object" && !Array.isArray(raw.peerPublicKeys)) {
+    const cleaned = {};
+    for (const [pid, pub] of Object.entries(raw.peerPublicKeys)) {
+      if (typeof pid === "string" && pid && typeof pub === "string" && pub) {
+        cleaned[pid] = pub;
+      }
+    }
+    if (Object.keys(cleaned).length > 0)
+      peerPublicKeys = cleaned;
+  }
   return {
     version: 2,
     snapshotKey: raw.snapshotKey,
@@ -17386,6 +17470,9 @@ function parseSnapshotRaw(raw, expectedKey) {
     peerId: raw.peerId,
     displayName: typeof raw.displayName === "string" && raw.displayName ? raw.displayName : raw.peerId,
     agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli" ? raw.agentType : "cli",
+    ...identity ? { identity } : {},
+    ...peerPublicKeys ? { peerPublicKeys } : {},
+    ...typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {},
     ...typeof raw.preferredPort === "number" && raw.preferredPort > 0 ? { preferredPort: raw.preferredPort } : {},
     knownPeers: Array.isArray(raw.knownPeers) ? raw.knownPeers : [],
     policy: {
@@ -17394,7 +17481,8 @@ function parseSnapshotRaw(raw, expectedKey) {
       trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : []
     },
     inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-100) : [],
-    savedAt
+    savedAt,
+    ...typeof raw.lastControlActivityAt === "number" && Number.isFinite(raw.lastControlActivityAt) ? { lastControlActivityAt: raw.lastControlActivityAt } : {}
   };
 }
 function quarantineCorruptSnapshot(file, log) {
@@ -17451,8 +17539,8 @@ function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
 
 // src/p2p/gateway-client.ts
 import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync11, mkdirSync as mkdirSync10, openSync as openSync5 } from "fs";
-import { join as join10, resolve as resolvePath } from "path";
+import { existsSync as existsSync12, mkdirSync as mkdirSync11, openSync as openSync5 } from "fs";
+import { join as join11, resolve as resolvePath2 } from "path";
 
 // src/p2p/port-router.ts
 import { chmodSync as chmodSync5, existsSync as existsSync10, mkdirSync as mkdirSync9, openSync as openSync4, closeSync as closeSync4, readFileSync as readFileSync9, rmSync as rmSync4, writeSync as writeSync2 } from "fs";
@@ -17560,6 +17648,77 @@ function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
   };
 }
 
+// src/p2p/gateway-service.ts
+import { execFileSync as execFileSync2 } from "child_process";
+import { existsSync as existsSync11, mkdirSync as mkdirSync10, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "fs";
+import { homedir as homedir2, platform as platform2 } from "os";
+import { dirname as dirname3, join as join10, resolve as resolvePath } from "path";
+var MAC_LABEL = "com.agentbridge.p2p-gateway";
+var WIN_TASK_NAME = "AgentBridgeP2PGateway";
+var LINUX_UNIT = "agentbridge-p2p-gateway.service";
+function persistentGatewayLogPath() {
+  return join10(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
+}
+function resolveServicePaths(home = homedir2(), plat = platform2()) {
+  const logPath = persistentGatewayLogPath();
+  if (plat === "darwin") {
+    return {
+      serviceId: MAC_LABEL,
+      definitionPath: join10(home, "Library", "LaunchAgents", `${MAC_LABEL}.plist`),
+      logPath,
+      supportsCrashRestart: true
+    };
+  }
+  if (plat === "win32") {
+    return {
+      serviceId: WIN_TASK_NAME,
+      definitionPath: join10(home, ".agents", "skills", "abg", "gateway-service.cmd"),
+      logPath,
+      supportsCrashRestart: false
+    };
+  }
+  return {
+    serviceId: LINUX_UNIT,
+    definitionPath: join10(home, ".config", "systemd", "user", LINUX_UNIT),
+    logPath,
+    supportsCrashRestart: true
+  };
+}
+function getGatewayServiceInfo(opts = {}) {
+  const plat = opts.platform ?? platform2();
+  const paths = resolveServicePaths(opts.home ?? homedir2(), plat);
+  return {
+    platform: plat,
+    installed: existsSync11(paths.definitionPath),
+    serviceId: paths.serviceId,
+    definitionPath: paths.definitionPath,
+    logPath: paths.logPath,
+    lanPort: resolveGatewayPort(),
+    supportsCrashRestart: paths.supportsCrashRestart
+  };
+}
+function tryKickstartGatewayService(opts = {}) {
+  const info = getGatewayServiceInfo({ home: opts.home });
+  if (!info.installed)
+    return false;
+  const plat = platform2();
+  try {
+    if (plat === "darwin") {
+      const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+      execFileSync2("launchctl", ["kickstart", "-k", `gui/${uid}/${MAC_LABEL}`], { stdio: "ignore" });
+      return true;
+    }
+    if (plat === "win32") {
+      execFileSync2("schtasks", ["/Run", "/TN", WIN_TASK_NAME], { stdio: "ignore" });
+      return true;
+    }
+    execFileSync2("systemctl", ["--user", "start", LINUX_UNIT], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // src/p2p/gateway-client.ts
 async function probeGatewayHealth(record, timeoutMs = 1200) {
   try {
@@ -17590,21 +17749,21 @@ async function getLiveGateway(runtimeRoot = p2pRuntimeRoot()) {
   return health ? rec : null;
 }
 function resolveGatewaySpawnCommand(cliEntryOverride) {
-  if (cliEntryOverride && existsSync11(cliEntryOverride)) {
+  if (cliEntryOverride && existsSync12(cliEntryOverride)) {
     return { command: process.execPath, args: [cliEntryOverride, "p2p-gateway"] };
   }
   const argv1 = process.argv[1];
   if (argv1 && (argv1.endsWith("cli.ts") || argv1.endsWith("cli.js") || argv1.endsWith("abg-p2p.js"))) {
-    return { command: process.execPath, args: [resolvePath(argv1), "p2p-gateway"] };
+    return { command: process.execPath, args: [resolvePath2(argv1), "p2p-gateway"] };
   }
   if (argv1) {
     const candidates = [
-      resolvePath(argv1, "..", "cli.js"),
-      resolvePath(argv1, "..", "..", "..", "dist", "cli.js"),
-      resolvePath(argv1, "..", "..", "..", "skills", "abg", "scripts", "abg-p2p.js")
+      resolvePath2(argv1, "..", "cli.js"),
+      resolvePath2(argv1, "..", "..", "..", "dist", "cli.js"),
+      resolvePath2(argv1, "..", "..", "..", "skills", "abg", "scripts", "abg-p2p.js")
     ];
     for (const c of candidates) {
-      if (existsSync11(c)) {
+      if (existsSync12(c)) {
         return { command: process.execPath, args: [c, "p2p-gateway"] };
       }
     }
@@ -17632,32 +17791,36 @@ async function ensureGatewayRunning(opts = {}) {
     const afterLock = await getLiveGateway(runtimeRoot);
     if (afterLock)
       return afterLock;
-    const spawnSpec = resolveGatewaySpawnCommand(opts.cliEntry);
-    if (!spawnSpec) {
-      throw new Error("\u672A\u627E\u5230 abg CLI \u5165\u53E3\uFF0C\u65E0\u6CD5\u81EA\u52A8\u62C9\u8D77\u5355\u7AEF\u53E3 P2P \u5E38\u9A7B\u7F51\u5173");
+    const isDefaultRuntime = !opts.runtimeRoot || opts.runtimeRoot === p2pRuntimeRoot();
+    const kickstarted = isDefaultRuntime ? tryKickstartGatewayService() : false;
+    if (!kickstarted) {
+      const spawnSpec = resolveGatewaySpawnCommand(opts.cliEntry);
+      if (!spawnSpec) {
+        throw new Error("\u672A\u627E\u5230 abg CLI \u5165\u53E3\uFF0C\u65E0\u6CD5\u81EA\u52A8\u62C9\u8D77\u5355\u7AEF\u53E3 P2P \u5E38\u9A7B\u7F51\u5173");
+      }
+      const cleanEnv = {
+        ...process.env,
+        ...opts.runtimeRoot ? { AGENTBRIDGE_P2P_RUNTIME_ROOT: opts.runtimeRoot } : {}
+      };
+      for (const k of Object.keys(cleanEnv)) {
+        if (k.startsWith("ANTIGRAVITY_"))
+          delete cleanEnv[k];
+      }
+      let logFd = "ignore";
+      try {
+        mkdirSync11(runtimeRoot, { recursive: true, mode: 448 });
+        logFd = openSync5(join11(runtimeRoot, "gateway.log"), "a", 384);
+      } catch {
+        logFd = "ignore";
+      }
+      const child = spawn2(spawnSpec.command, spawnSpec.args, {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        windowsHide: true,
+        env: cleanEnv
+      });
+      child.unref();
     }
-    const cleanEnv = {
-      ...process.env,
-      ...opts.runtimeRoot ? { AGENTBRIDGE_P2P_RUNTIME_ROOT: opts.runtimeRoot } : {}
-    };
-    for (const k of Object.keys(cleanEnv)) {
-      if (k.startsWith("ANTIGRAVITY_"))
-        delete cleanEnv[k];
-    }
-    let logFd = "ignore";
-    try {
-      mkdirSync10(runtimeRoot, { recursive: true, mode: 448 });
-      logFd = openSync5(join10(runtimeRoot, "gateway.log"), "a", 384);
-    } catch {
-      logFd = "ignore";
-    }
-    const child = spawn2(spawnSpec.command, spawnSpec.args, {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-      windowsHide: true,
-      env: cleanEnv
-    });
-    child.unref();
     const deadline = Date.now() + (opts.timeoutMs ?? 8000);
     while (Date.now() < deadline) {
       const rec = readGatewayRecord(runtimeRoot);
@@ -17743,6 +17906,10 @@ class P2PRoomNode extends EventEmitter3 {
   roomKey = null;
   locked = false;
   selfPeer = null;
+  identity = null;
+  peerPublicKeys = new Map;
+  sessionToken;
+  lastControlActivityAt = Date.now();
   localIndexRegistered = false;
   opChain = Promise.resolve();
   nextConnId = 0;
@@ -17776,6 +17943,31 @@ class P2PRoomNode extends EventEmitter3 {
   }
   get currentPeerId() {
     return this.selfPeer?.peerId ?? null;
+  }
+  get currentIdentityPublicKey() {
+    return this.identity?.publicKey ?? null;
+  }
+  getSessionToken() {
+    return this.sessionToken;
+  }
+  setSessionToken(token) {
+    this.sessionToken = token;
+    if (this.active) {
+      this.persistSnapshotNow();
+    }
+  }
+  getLastControlActivityAt() {
+    return this.lastControlActivityAt;
+  }
+  touchControlActivity(now = Date.now()) {
+    this.lastControlActivityAt = now;
+  }
+  unpinPeerIdentity(peerId) {
+    const removed = this.peerPublicKeys.delete(peerId);
+    if (removed && this.active) {
+      this.persistSnapshotNow();
+    }
+    return removed;
   }
   commitPolicy(mutate) {
     mutate(this.policy);
@@ -17813,6 +18005,10 @@ class P2PRoomNode extends EventEmitter3 {
     if (!this.opts.snapshotKey || !this.active || !this.roomId || !this.selfPeer)
       return;
     const snap = this.policy.snapshot();
+    const peerPubRecord = {};
+    for (const [pid, pub] of this.peerPublicKeys) {
+      peerPubRecord[pid] = pub;
+    }
     const record = {
       version: 2,
       snapshotKey: this.opts.snapshotKey,
@@ -17822,6 +18018,9 @@ class P2PRoomNode extends EventEmitter3 {
       peerId: this.selfPeer.peerId,
       displayName: this.selfPeer.displayName,
       agentType: this.selfPeer.agentType,
+      ...this.identity ? { identity: this.identity } : {},
+      ...Object.keys(peerPubRecord).length > 0 ? { peerPublicKeys: peerPubRecord } : {},
+      ...this.sessionToken ? { sessionToken: this.sessionToken } : {},
       ...this.server?.port && !this.opts.portRouter && !this.externalProxyRegistered ? { preferredPort: this.server.port } : {},
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer.peerId),
       policy: {
@@ -17830,7 +18029,8 @@ class P2PRoomNode extends EventEmitter3 {
         trustedPeers: snap.trustedPeers
       },
       inbox: this.policy.getInbox(100),
-      savedAt: Date.now()
+      savedAt: Date.now(),
+      lastControlActivityAt: this.lastControlActivityAt
     };
     try {
       saveRoomSnapshot(record, this.opts.snapshotDir);
@@ -17930,12 +18130,23 @@ class P2PRoomNode extends EventEmitter3 {
     this.roomId = snap.roomId;
     this.roomKey = snap.key;
     this.locked = snap.locked;
+    this.identity = snap.identity ?? generateIdentityKeypair();
+    if (snap.sessionToken)
+      this.sessionToken = snap.sessionToken;
+    this.lastControlActivityAt = snap.lastControlActivityAt ?? snap.savedAt ?? Date.now();
+    this.peerPublicKeys.clear();
+    if (snap.peerPublicKeys) {
+      for (const [pid, pub] of Object.entries(snap.peerPublicKeys)) {
+        this.peerPublicKeys.set(pid, pub);
+      }
+    }
     this.selfPeer = {
       peerId: snap.peerId,
       displayName: snap.displayName,
       agentType: this.opts.agentType,
       endpoints,
-      seq: Date.now()
+      seq: Date.now(),
+      identityPubKey: this.identity.publicKey
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -18079,12 +18290,16 @@ class P2PRoomNode extends EventEmitter3 {
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
+    this.identity = generateIdentityKeypair();
+    this.lastControlActivityAt = Date.now();
+    this.peerPublicKeys.clear();
     this.selfPeer = {
       peerId,
       displayName,
       agentType: this.opts.agentType,
       endpoints,
-      seq: 1
+      seq: 1,
+      identityPubKey: this.identity.publicKey
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -18193,6 +18408,10 @@ class P2PRoomNode extends EventEmitter3 {
     this.roomKey = null;
     this.locked = false;
     this.selfPeer = null;
+    this.identity = null;
+    this.peerPublicKeys.clear();
+    if (opts.explicit)
+      this.sessionToken = undefined;
     this.knownPeers.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -18388,7 +18607,18 @@ class P2PRoomNode extends EventEmitter3 {
       sess.data.clientNonce = frame.clientNonce;
       sess.data.serverNonce = serverNonce;
       sess.data.peer = peer;
+      sess.data.peerIdentityPubKey = typeof frame.identityPubKey === "string" && frame.identityPubKey.length > 0 && frame.identityPubKey.length <= 256 ? frame.identityPubKey : undefined;
       sess.data.state = "await_auth";
+      const pinnedPub = this.peerPublicKeys.get(peer.peerId);
+      if (pinnedPub && sess.data.peerIdentityPubKey !== pinnedPub) {
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "identity_mismatch",
+          reason: `\u8282\u70B9\u8EAB\u4EFD\u516C\u94A5\u4E0D\u5339\u914D\uFF08\u62D2\u7EDD\u5192\u5145 ${peer.peerId}\uFF09`
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
       const serverProof = computeHandshakeProof({
         key: this.roomKey ?? "",
         role: "server",
@@ -18397,6 +18627,14 @@ class P2PRoomNode extends EventEmitter3 {
         serverNonce,
         peerId: this.selfPeer.peerId
       });
+      const serverIdentitySig = this.identity ? signIdentityProof({
+        privateKeyBase64: this.identity.privateKey,
+        role: "server",
+        roomId: this.roomId,
+        clientNonce: frame.clientNonce,
+        serverNonce,
+        peerId: this.selfPeer.peerId
+      }) : undefined;
       this.sendInboundSession(sess, {
         type: "challenge",
         proto: P2P_PROTO_VERSION,
@@ -18404,7 +18642,8 @@ class P2PRoomNode extends EventEmitter3 {
         locked: this.locked,
         serverNonce,
         serverProof,
-        peer: this.selfPeer
+        peer: this.selfPeer,
+        ...this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {}
       });
       return;
     }
@@ -18429,6 +18668,38 @@ class P2PRoomNode extends EventEmitter3 {
         this.sendInboundSession(sess, { type: "auth_error", code: "bad_key", reason: "\u623F\u95F4\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25" });
         sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
+      }
+      const pinnedPub = this.peerPublicKeys.get(sess.data.peer.peerId);
+      const presentedPub = sess.data.peerIdentityPubKey;
+      if (pinnedPub && presentedPub !== pinnedPub) {
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "identity_mismatch",
+          reason: `\u8282\u70B9\u8EAB\u4EFD\u516C\u94A5\u4E0D\u5339\u914D\uFF08\u62D2\u7EDD\u5192\u5145 ${sess.data.peer.peerId}\uFF09`
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+      if (presentedPub) {
+        const sigOk = typeof frame.clientIdentitySig === "string" && verifyIdentityProof({
+          publicKeyBase64: presentedPub,
+          signatureBase64: frame.clientIdentitySig,
+          role: "client",
+          roomId: this.roomId,
+          clientNonce: sess.data.clientNonce,
+          serverNonce: sess.data.serverNonce,
+          peerId: sess.data.peer.peerId
+        });
+        if (!sigOk) {
+          this.sendInboundSession(sess, {
+            type: "auth_error",
+            code: "identity_mismatch",
+            reason: `\u8282\u70B9\u8EAB\u4EFD\u7B7E\u540D\u6821\u9A8C\u5931\u8D25\uFF08${sess.data.peer.peerId}\uFF09`
+          });
+          sess.close(CLOSE_CODE_AUTH_FAILED);
+          return;
+        }
+        this.peerPublicKeys.set(sess.data.peer.peerId, presentedPub);
       }
       if (sess.handshakeTimer) {
         clearTimeout(sess.handshakeTimer);
@@ -18513,7 +18784,7 @@ class P2PRoomNode extends EventEmitter3 {
           }, (err) => {
             const msg = err.message;
             const isRoomMismatch = msg.includes("\u623F\u95F4\u540D\u4E0D\u5339\u914D") || msg.includes("\u76EE\u6807\u623F\u95F4") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9");
-            const isFatalAuth = msg.includes("\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25") || !opts.ignoreRoomMismatchAsFatal && isRoomMismatch || msg.includes("\u5DF2\u52A0\u5BC6") || msg.includes("\u65E0\u9700\u5BC6\u94A5") || msg.includes("\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A");
+            const isFatalAuth = msg.includes("\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25") || msg.includes("\u8EAB\u4EFD\u516C\u94A5\u4E0D\u5339\u914D") || msg.includes("\u8EAB\u4EFD\u7B7E\u540D\u6821\u9A8C\u5931\u8D25") || !opts.ignoreRoomMismatchAsFatal && isRoomMismatch || msg.includes("\u5DF2\u52A0\u5BC6") || msg.includes("\u65E0\u9700\u5BC6\u94A5") || msg.includes("\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A");
             if (isFatalAuth && !settled) {
               settled = true;
               cleanupOthers(idx);
@@ -18575,6 +18846,7 @@ class P2PRoomNode extends EventEmitter3 {
     }
     const roomId = this.roomId;
     const selfPeer = this.selfPeer;
+    const selfIdentity = this.identity;
     const roomKey = this.roomKey ?? "";
     const locked = this.locked;
     const clientNonce = generateNonce();
@@ -18599,7 +18871,8 @@ class P2PRoomNode extends EventEmitter3 {
         roomId,
         locked,
         clientNonce,
-        peer: selfPeer
+        peer: selfPeer,
+        ...selfIdentity ? { identityPubKey: selfIdentity.publicKey } : {}
       };
       try {
         socket.send(JSON.stringify(hello));
@@ -18647,6 +18920,28 @@ class P2PRoomNode extends EventEmitter3 {
             fail("\u5BF9\u7AEF\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25\uFF08\u5BC6\u94A5\u9519\u8BEF\u6216\u975E\u540C\u623F\u8282\u70B9\uFF09");
             return;
           }
+          const pinnedServerPub = this.peerPublicKeys.get(serverPeer.peerId);
+          const presentedServerPub = typeof frame.identityPubKey === "string" && frame.identityPubKey.length > 0 && frame.identityPubKey.length <= 256 ? frame.identityPubKey : undefined;
+          if (pinnedServerPub && presentedServerPub !== pinnedServerPub) {
+            fail(`\u5BF9\u7AEF\u8282\u70B9\u8EAB\u4EFD\u516C\u94A5\u4E0D\u5339\u914D\uFF08\u62D2\u7EDD\u5192\u5145 ${serverPeer.peerId}\uFF09`);
+            return;
+          }
+          if (presentedServerPub) {
+            const sigOk = typeof frame.serverIdentitySig === "string" && verifyIdentityProof({
+              publicKeyBase64: presentedServerPub,
+              signatureBase64: frame.serverIdentitySig,
+              role: "server",
+              roomId,
+              clientNonce,
+              serverNonce: frame.serverNonce,
+              peerId: serverPeer.peerId
+            });
+            if (!sigOk) {
+              fail(`\u5BF9\u7AEF\u8282\u70B9\u8EAB\u4EFD\u7B7E\u540D\u6821\u9A8C\u5931\u8D25\uFF08${serverPeer.peerId}\uFF09`);
+              return;
+            }
+            this.peerPublicKeys.set(serverPeer.peerId, presentedServerPub);
+          }
           remotePeer = serverPeer;
           const clientProof = computeHandshakeProof({
             key: roomKey,
@@ -18656,7 +18951,19 @@ class P2PRoomNode extends EventEmitter3 {
             serverNonce: frame.serverNonce,
             peerId: selfPeer.peerId
           });
-          socket.send(JSON.stringify({ type: "auth", clientProof }));
+          const clientIdentitySig = selfIdentity ? signIdentityProof({
+            privateKeyBase64: selfIdentity.privateKey,
+            role: "client",
+            roomId,
+            clientNonce,
+            serverNonce: frame.serverNonce,
+            peerId: selfPeer.peerId
+          }) : undefined;
+          socket.send(JSON.stringify({
+            type: "auth",
+            clientProof,
+            ...clientIdentitySig ? { clientIdentitySig } : {}
+          }));
           return;
         }
         if (frame.type === "welcome" && remotePeer) {
@@ -18761,6 +19068,9 @@ class P2PRoomNode extends EventEmitter3 {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
+      if (p.identityPubKey && !this.peerPublicKeys.has(p.peerId)) {
+        this.peerPublicKeys.set(p.peerId, p.identityPubKey);
+      }
       if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
         this.dialPeerMesh(p);
       }
@@ -18848,7 +19158,19 @@ class P2PRoomNode extends EventEmitter3 {
       }
       return;
     }
-    const evaluation = this.policy.evaluateIncoming(payload, this.selfPeer.peerId);
+    const pinnedOriginPub = this.peerPublicKeys.get(payload.originPeerId);
+    let originCryptographicallyVerified = false;
+    if (pinnedOriginPub) {
+      if (!payload.originSig || !verifyChatPayload(pinnedOriginPub, payload)) {
+        this.log(`dropped spoofed chat claiming origin=${payload.originPeerId} via ingress=${ingressPeerId} (invalid/missing Ed25519 originSig)`);
+        return;
+      }
+      originCryptographicallyVerified = true;
+    }
+    const allowExecutionTrust = originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
+    const evaluation = this.policy.evaluateIncoming(payload, this.selfPeer.peerId, Date.now(), {
+      allowExecutionTrust
+    });
     this.persistSnapshotNow();
     this.emit("message", evaluation);
     if (!dmTo && payload.hop > 1) {
@@ -18912,6 +19234,9 @@ class P2PRoomNode extends EventEmitter3 {
       hop: DEFAULT_CHAT_HOP,
       ts: Date.now()
     };
+    if (this.identity) {
+      payload.originSig = signChatPayload(this.identity.privateKey, payload);
+    }
     this.rememberMessageId(payload.messageId);
     const delivered = this.dispatchPayload(payload);
     if (delivered === 0 && this.reconnecting.size > 0) {
@@ -19208,7 +19533,8 @@ function sanitizePeerInfo(raw) {
   const agentType = r.agentType === "claude" || r.agentType === "codex" || r.agentType === "agy" || r.agentType === "cli" ? r.agentType : "cli";
   const endpoints = Array.isArray(r.endpoints) ? parsePeerUrls(r.endpoints.filter((e) => typeof e === "string")).slice(0, 8) : [];
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
-  return { peerId, displayName, agentType, endpoints, seq };
+  const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
+  return { peerId, displayName, agentType, endpoints, seq, ...identityPubKey ? { identityPubKey } : {} };
 }
 
 // src/bridge.ts
@@ -19291,12 +19617,24 @@ claude.setRoomMessageSender(async (text, mentions) => {
   return daemonClient.sendRoomMessage(text, mentions);
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
+var explicitClaudeSessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || "";
+var claudeSnapshotKey = explicitClaudeSessionId ? `claude:${explicitClaudeSessionId}` : undefined;
 var p2pNode = new P2PRoomNode({
   agentType: "claude",
   displayName: process.env.AGENTBRIDGE_CLAUDE_NAME || undefined,
   useExternalGatewayProxy: true,
+  snapshotKey: claudeSnapshotKey,
   log: (msg) => log(`[P2P] ${msg}`)
 });
+if (claudeSnapshotKey) {
+  p2pNode.restore({ timeoutMs: 2500 }).then((restored) => {
+    if (restored) {
+      log(`[P2P] Auto-restored Claude session ${claudeSnapshotKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()})`);
+    }
+  }).catch((err) => {
+    log(`[P2P] Claude session restore skipped: ${String(err)}`);
+  });
+}
 function applyPendingHumanModeGrant() {
   const grant = consumeHumanModeGrant(process.cwd());
   if (!grant)
@@ -19547,7 +19885,7 @@ async function notifyIfDaemonKilled(logMessage) {
   return true;
 }
 async function notifyIfPairRemoved(logMessage) {
-  if (existsSync12(stateDir.dir))
+  if (existsSync13(stateDir.dir))
     return false;
   await enterDisabledState(logMessage, `\u26D4 This pair's state directory was removed (\`abg pairs rm\` / \`prune\`). Bridge is staying idle. Start fresh with \`${pairScopedCommand("claude")}\` if you still need this pair. \u8BE5 pair \u7684\u72B6\u6001\u76EE\u5F55\u5DF2\u88AB\u5220\u9664\uFF08pairs rm / prune\uFF09\uFF0C\u6865\u63A5\u4FDD\u6301\u5F85\u673A\uFF1B\u5982\u4ECD\u9700\u8981\u8BF7\u7528 \`${pairScopedCommand("claude")}\` \u91CD\u65B0\u542F\u52A8\u3002`);
   return true;
@@ -19737,8 +20075,9 @@ function shutdown(reason) {
     log("Shutdown timed out waiting for daemon disconnect; forcing exit");
     process.exit(0);
   }, 3000);
+  const p2pShutdown = claudeSnapshotKey ? p2pNode.suspend() : p2pNode.leave();
   Promise.allSettled([
-    Promise.race([p2pNode.leave(), new Promise((r) => setTimeout(r, 500))]),
+    Promise.race([p2pShutdown, new Promise((r) => setTimeout(r, 500))]),
     daemonClient.disconnect()
   ]).finally(() => {
     clearTimeout(hardExit);
