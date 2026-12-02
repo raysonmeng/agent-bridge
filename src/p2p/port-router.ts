@@ -70,9 +70,44 @@ export interface GatewaySocketData {
 }
 
 const MAX_AUTH_FAILS_PER_IP = 10;
+const AUTH_WINDOW_MS = 60_000;
 const AUTH_LOCKOUT_MS = 60_000;
 const MAX_UNAUTH_CONNS_PER_IP = 16;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+const MAX_UNAUTH_FRAME_BYTES = 16 * 1024;
+
+export function isValidLoopbackWsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "ws:" && u.protocol !== "wss:") return false;
+    if (u.username || u.password) return false;
+    if (u.hostname !== "127.0.0.1" && u.hostname !== "localhost" && u.hostname !== "::1" && u.hostname !== "[::1]") {
+      return false;
+    }
+    const port = Number(u.port);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeWsCloseCode(code: number | undefined): number {
+  if (typeof code !== "number" || !Number.isInteger(code)) return 1000;
+  // RFC 6455: only 1000 and 3000–4999 are valid to pass to client WebSocket.close()
+  if (code === 1000 || (code >= 3000 && code <= 4999)) return code;
+  return 1000;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
 
 export function resolveGatewayPort(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.AGENTBRIDGE_P2P_PORT?.trim();
@@ -231,12 +266,27 @@ export class P2PPortRouter {
   private readonly roomPeers = new Map<string, string[]>();
   /** Per-IP active unauthenticated connection counter */
   private readonly unauthByIp = new Map<string, number>();
-  /** Per-IP auth failure throttle (especially important for proxied loopback targets) */
-  private readonly authThrottle = new Map<string, { fails: number; until: number }>();
+  /** Per-IP auth failure throttle (locks out ONLY once fails >= MAX_AUTH_FAILS_PER_IP) */
+  private readonly authThrottle = new Map<string, { fails: number; windowUntil: number; lockedUntil: number }>();
+  private readonly handshakeTimeoutMs: number;
+  private readonly maxAuthFailsPerIp: number;
+  private readonly throttleLoopback: boolean;
 
-  constructor(opts: { bindHost?: string; port?: number; log?: (msg: string) => void } = {}) {
+  constructor(
+    opts: {
+      bindHost?: string;
+      port?: number;
+      handshakeTimeoutMs?: number;
+      maxAuthFailsPerIp?: number;
+      throttleLoopback?: boolean;
+      log?: (msg: string) => void;
+    } = {},
+  ) {
     this.bindHost = opts.bindHost ?? "0.0.0.0";
     this.requestedPort = opts.port ?? DEFAULT_P2P_GATEWAY_PORT;
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+    this.maxAuthFailsPerIp = opts.maxAuthFailsPerIp ?? MAX_AUTH_FAILS_PER_IP;
+    this.throttleLoopback = opts.throttleLoopback ?? false;
     this.log = opts.log ?? (() => {});
   }
 
@@ -267,7 +317,7 @@ export class P2PPortRouter {
             }
             const remoteIp = srv.requestIP(req)?.address ?? "unknown";
             const throttle = self.authThrottle.get(remoteIp);
-            if (throttle && throttle.until > Date.now()) {
+            if (throttle && throttle.lockedUntil > Date.now()) {
               return new Response("Too Many Auth Failures", { status: 429 });
             }
             const curUnauth = self.unauthByIp.get(remoteIp) ?? 0;
@@ -297,6 +347,7 @@ export class P2PPortRouter {
           return new Response("AgentBridge P2P Gateway", { status: 200 });
         },
         websocket: {
+          maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
           open(ws) {
             self.handleOpen(ws);
           },
@@ -339,8 +390,16 @@ export class P2PPortRouter {
     return `${roomId}\0${peerId}`;
   }
 
-  registerTarget(target: GatewayRouteTarget): void {
+  registerTarget(target: GatewayRouteTarget, opts: { allowOverwrite?: boolean } = {}): boolean {
     const key = this.routeKey(target.roomId, target.peerId);
+    const existing = this.routes.get(key);
+    if (existing && !opts.allowOverwrite) {
+      // Allow reclaiming a stale loopback-proxy route whose ownerPid has exited
+      const existingDead = existing.kind === "loopback-proxy" && existing.ownerPid > 0 && !isPidAlive(existing.ownerPid);
+      if (!existingDead) {
+        return false;
+      }
+    }
     this.routes.set(key, target);
     let list = this.roomPeers.get(target.roomId);
     if (!list) {
@@ -350,6 +409,19 @@ export class P2PPortRouter {
     if (!list.includes(target.peerId)) {
       list.push(target.peerId);
     }
+    return true;
+  }
+
+  /** Remove any loopback-proxy routes whose owning process has exited. */
+  pruneDeadProxyRoutes(): number {
+    let removed = 0;
+    for (const target of [...this.routes.values()]) {
+      if (target.kind === "loopback-proxy" && target.ownerPid > 0 && !isPidAlive(target.ownerPid)) {
+        this.unregisterTarget(target.roomId, target.peerId);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   unregisterTarget(roomId: string, peerId: string): void {
@@ -387,6 +459,7 @@ export class P2PPortRouter {
     loopbackUrl: string;
     endpoints: string[];
   }> {
+    this.pruneDeadProxyRoutes();
     const out: Array<{
       roomId: string;
       peerId: string;
@@ -414,6 +487,7 @@ export class P2PPortRouter {
 
   /** List all other live targets in the same room (for instant zero-config local discovery). */
   findLocalSeedsForRoom(roomId: string, excludePeerId?: string): Array<{ peerId: string; loopbackUrl: string; locked: boolean }> {
+    this.pruneDeadProxyRoutes();
     const peers = this.roomPeers.get(roomId);
     if (!peers || peers.length === 0) return [];
     const out: Array<{ peerId: string; loopbackUrl: string; locked: boolean }> = [];
@@ -431,6 +505,7 @@ export class P2PPortRouter {
   }
 
   private lookupTarget(roomId: string, peerId?: string): GatewayRouteTarget | null {
+    this.pruneDeadProxyRoutes();
     if (peerId) {
       return this.routes.get(this.routeKey(roomId, peerId)) ?? null;
     }
@@ -457,12 +532,13 @@ export class P2PPortRouter {
   }
 
   private recordAuthFailure(ip: string): void {
-    if (isLoopbackIp(ip)) return;
+    if (!this.throttleLoopback && isLoopbackIp(ip)) return;
     const now = Date.now();
     const cur = this.authThrottle.get(ip);
-    const fails = cur && cur.until > now ? cur.fails + 1 : 1;
-    const until = fails >= MAX_AUTH_FAILS_PER_IP ? now + AUTH_LOCKOUT_MS : now + 10_000;
-    this.authThrottle.set(ip, { fails, until });
+    const fails = cur && cur.windowUntil > now ? cur.fails + 1 : 1;
+    const windowUntil = now + AUTH_WINDOW_MS;
+    const lockedUntil = fails >= this.maxAuthFailsPerIp ? now + AUTH_LOCKOUT_MS : cur && cur.lockedUntil > now ? cur.lockedUntil : 0;
+    this.authThrottle.set(ip, { fails, windowUntil, lockedUntil });
     if (this.authThrottle.size > 1000) {
       const oldest = this.authThrottle.keys().next().value;
       if (oldest !== undefined) this.authThrottle.delete(oldest);
@@ -481,7 +557,7 @@ export class P2PPortRouter {
           /* ignore */
         }
       }
-    }, HANDSHAKE_TIMEOUT_MS);
+    }, this.handshakeTimeoutMs);
 
     // If URL already specified `/r/<roomId>/<peerId>`, attach eagerly
     if (ws.data.route) {
@@ -495,6 +571,10 @@ export class P2PPortRouter {
   }
 
   private handleMessage(ws: ServerWebSocket<GatewaySocketData>, raw: string): void {
+    if (!ws.data.authenticated && raw.length > MAX_UNAUTH_FRAME_BYTES) {
+      this.sendErrorAndClose(ws, "bad_frame", "握手帧过大", CLOSE_CODE_AUTH_FAILED);
+      return;
+    }
     // Reject non-loopback `__probe__` attempts before routing
     if (!ws.data.authenticated && !isLoopbackIp(ws.data.remoteIp)) {
       try {
@@ -616,6 +696,10 @@ export class P2PPortRouter {
     };
 
     upstream.onerror = () => {
+      // Prune dead loopback route immediately if owning process died
+      if (target.kind === "loopback-proxy" && target.ownerPid > 0 && !isPidAlive(target.ownerPid)) {
+        this.unregisterTarget(target.roomId, target.peerId);
+      }
       // If upstream loopback listener died before handshake finished, return explicit auth_error immediately
       if (!ws.data.authenticated) {
         this.sendErrorAndClose(ws, "room_mismatch", "目标本机节点已离线", CLOSE_CODE_ROOM_MISMATCH);
@@ -633,7 +717,7 @@ export class P2PPortRouter {
         this.recordAuthFailure(ws.data.remoteIp);
       }
       try {
-        ws.close(ev.code || 1000, ev.reason);
+        ws.close(sanitizeWsCloseCode(ev.code), ev.reason);
       } catch {
         /* ignore */
       }
@@ -671,7 +755,7 @@ export class P2PPortRouter {
     }
     if (ws.data.proxyUpstream) {
       try {
-        ws.data.proxyUpstream.close(code || 1000);
+        ws.data.proxyUpstream.close(sanitizeWsCloseCode(code));
       } catch {
         /* ignore */
       }

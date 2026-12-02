@@ -5,6 +5,7 @@ import { P2PRoomNode, type P2PMessageEvent } from "./p2p-room-node";
 import {
   P2PPortRouter,
   generateGatewaySecret,
+  isValidLoopbackWsUrl,
   removeGatewayRecord,
   resolveGatewayPort,
   verifyGatewaySecret,
@@ -12,7 +13,7 @@ import {
   type GatewayProxyRegistration,
 } from "./port-router";
 import { listAllRoomSnapshots, defaultSnapshotDir } from "./room-snapshot";
-import { formatModeSummary } from "./session-policy";
+import { formatInboxItemLine, formatModeSummary, type InboxItem } from "./session-policy";
 import { p2pRuntimeRoot } from "./mode-grant";
 import type { P2PControlAction } from "./p2p-daemon";
 import type { P2PAgentType } from "./protocol";
@@ -34,14 +35,15 @@ interface HostedSession {
   agyFlushTimer: ReturnType<typeof setTimeout> | null;
   agySending: boolean;
   agyDeliveryFailures: number;
-  /** Messages received while agyContext was absent (e.g. after Antigravity restart); flushed once refreshed. */
-  pendingBacklog: Array<{ text: string; ts: number }>;
+  /** Messages received while agyContext was absent (e.g. after Antigravity restart); formatted read-only when flushed. */
+  pendingBacklog: InboxItem[];
+  droppedBacklogCount: number;
   lastActivityAt: number;
 }
 
 const AGY_BATCH_WINDOW_MS = 300;
 const AGY_MAX_BATCH_CHARS = 5500;
-const MAX_PENDING_BACKLOG = 20;
+const MAX_PENDING_BACKLOG = 32;
 
 export interface GatewayOptions {
   bindHost?: string;
@@ -51,6 +53,13 @@ export interface GatewayOptions {
   snapshotDir?: string;
   localIndexDir?: string;
   enableLocalIndex?: boolean;
+  /** If true (default false for background startup, true for tests), await restoreAllSnapshots() before start() resolves. */
+  awaitRestoreOnStart?: boolean;
+  handshakeTimeoutMs?: number;
+  maxAuthFailsPerIp?: number;
+  throttleLoopback?: boolean;
+  /** Optional custom Antigravity sender (for unit testing backlog flush). */
+  agySender?: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
   log?: (msg: string) => void;
 }
 
@@ -64,8 +73,11 @@ export class P2PGatewayServer {
   private readonly sessions = new Map<string, HostedSession>();
   private readonly proxyRoutes = new Map<string, GatewayProxyRegistration>();
   private controlServer: ReturnType<typeof Bun.serve> | null = null;
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
+  private restorePromise: Promise<number> = Promise.resolve(0);
   private shuttingDown = false;
   private agyReplyRunner: string;
+  private readonly agySender: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
 
   constructor(opts: GatewayOptions = {}) {
     this.opts = opts;
@@ -73,9 +85,13 @@ export class P2PGatewayServer {
     this.runtimeRoot = opts.runtimeRoot ?? p2pRuntimeRoot();
     this.snapshotDir = opts.snapshotDir ?? defaultSnapshotDir();
     this.controlSecret = generateGatewaySecret();
+    this.agySender = opts.agySender ?? ((ctx, text) => sendAntigravityMessage(ctx, text));
     this.router = new P2PPortRouter({
       bindHost: opts.bindHost ?? "0.0.0.0",
       port: opts.lanPort ?? resolveGatewayPort(),
+      handshakeTimeoutMs: opts.handshakeTimeoutMs,
+      maxAuthFailsPerIp: opts.maxAuthFailsPerIp,
+      throttleLoopback: opts.throttleLoopback,
       log: this.log,
     });
 
@@ -120,10 +136,8 @@ export class P2PGatewayServer {
     });
     const controlPort = this.controlServer.port!;
 
-    // 3. Auto-restore all persisted session rooms (preserving exact authorization mode, trustedPeers, watchedPeers, inbox)
-    const restoredCount = await this.restoreAllSnapshots();
-
-    // 4. Publish gateway.json atomically (fsync'd 0600)
+    // 3. Publish gateway.json BEFORE restoring snapshots so CLI/hosts never time out waiting
+    //    when 4+ sessions are restoring against offline remote peers!
     writeGatewayRecord(
       {
         version: 1,
@@ -136,8 +150,29 @@ export class P2PGatewayServer {
       this.runtimeRoot,
     );
 
-    this.log(`started (lanPort=${lanPort}, controlPort=${controlPort}, restored=${restoredCount})`);
+    // Periodic dead-proxy route scrubber (cleans up crashed Claude/Codex routes even when idle)
+    this.pruneTimer = setInterval(() => {
+      const removed = this.router.pruneDeadProxyRoutes();
+      if (removed > 0) this.log(`pruned ${removed} dead loopback proxy route(s)`);
+    }, 30_000);
+    this.pruneTimer.unref();
+
+    // 4. Auto-restore all persisted session rooms (preserving exact authorization mode, trustedPeers, watchedPeers, inbox)
+    this.restorePromise = this.restoreAllSnapshots().catch((err) => {
+      this.log(`restoreAllSnapshots error: ${String(err)}`);
+      return 0;
+    });
+
+    const restoredCount = this.opts.awaitRestoreOnStart ? await this.restorePromise : 0;
+    this.log(
+      `started (lanPort=${lanPort}, controlPort=${controlPort}${this.opts.awaitRestoreOnStart ? `, restored=${restoredCount}` : ", restoring in background"})`,
+    );
     return { lanPort, controlPort, restoredCount };
+  }
+
+  /** Wait until background startup snapshot restoration has completed. */
+  async waitForRestore(): Promise<number> {
+    return this.restorePromise;
   }
 
   /**
@@ -149,6 +184,10 @@ export class P2PGatewayServer {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     this.log(`shutting down (${reason})...`);
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
+    }
 
     const allSessions = [...this.sessions.values()];
     for (const s of allSessions) {
@@ -229,6 +268,7 @@ export class P2PGatewayServer {
       agySending: false,
       agyDeliveryFailures: 0,
       pendingBacklog: [],
+      droppedBacklogCount: 0,
       lastActivityAt: Date.now(),
     };
 
@@ -243,9 +283,13 @@ export class P2PGatewayServer {
         this.scheduleAgyFlush(hosted);
       } else {
         // Antigravity window restarted and hasn't refreshed its in-memory CSRF/LS context yet:
-        // hold as read-only backlog reminder (never blindly auto-execute stale backlog instructions).
-        if (hosted.pendingBacklog.length >= MAX_PENDING_BACKLOG) hosted.pendingBacklog.shift();
-        hosted.pendingBacklog.push({ text: ev.renderedText, ts: ev.item.ts });
+        // store raw InboxItem (NEVER renderedText with trusted instruction marker) so backlog
+        // is flushed strictly as read-only confirmation summary.
+        if (hosted.pendingBacklog.length >= MAX_PENDING_BACKLOG) {
+          hosted.pendingBacklog.shift();
+          hosted.droppedBacklogCount++;
+        }
+        hosted.pendingBacklog.push(ev.item);
       }
     });
 
@@ -255,6 +299,15 @@ export class P2PGatewayServer {
 
   private refreshAgyContext(sess: HostedSession, reg?: AgyDeliveryRegistration): void {
     if (!reg || !reg.conversationId || !reg.lsAddress || !reg.csrfToken) return;
+    // Security: strictly enforce conversationId === sessionKey suffix (`agy:<conversationId>`)
+    // so one session can never hijack another session's Antigravity delivery channel.
+    if (sess.sessionKey.startsWith("agy:")) {
+      const expectedCid = sess.sessionKey.slice("agy:".length);
+      if (expectedCid !== reg.conversationId) {
+        this.log(`[${sess.sessionKey}] rejected agyContext refresh with mismatched conversationId=${reg.conversationId}`);
+        return;
+      }
+    }
     try {
       const ctx = antigravityContext({
         ANTIGRAVITY_CONVERSATION_ID: reg.conversationId,
@@ -265,12 +318,19 @@ export class P2PGatewayServer {
       sess.agyContext = ctx;
       sess.agyDeliveryFailures = 0;
 
-      // Flush any backlog received while Antigravity was offline as an explicit read-only summary
+      // Flush any backlog received while Antigravity was offline strictly as a read-only summary
+      // (no trusted instruction badges or execution hints) and disclose any dropped count.
       if (sess.pendingBacklog.length > 0 && sess.node.active) {
         const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
+        const dropped = sess.droppedBacklogCount;
+        sess.droppedBacklogCount = 0;
+        const dropNote = dropped > 0 ? `（另有 ${dropped} 条更早消息因队列上限被丢弃，完整记录见 abg p2p inbox）` : "";
+        const selfId = sess.node.currentPeerId;
         const summary = [
-          `📬[离线/重启期间积压消息提醒 · 共 ${missed.length} 条 · 请先向用户确认再决定是否执行]`,
-          ...missed.map((m) => m.text),
+          `📬[离线/重启期间积压消息提醒 · 共 ${missed.length} 条${dropNote} · 非即时指令，请先向用户确认]`,
+          ...missed.map((item) =>
+            formatInboxItemLine({ ...item, trusted: false }, selfId),
+          ),
         ].join("\n");
         sess.agyQueue.push({ text: summary, trusted: false, backlog: true });
         this.scheduleAgyFlush(sess);
@@ -316,7 +376,7 @@ export class P2PGatewayServer {
         }
 
         try {
-          await sendAntigravityMessage(sess.agyContext, payload);
+          await this.agySender(sess.agyContext, payload);
           sess.agyDeliveryFailures = 0;
         } catch {
           sess.agyDeliveryFailures++;
@@ -367,9 +427,9 @@ export class P2PGatewayServer {
           typeof reg.peerId !== "string" ||
           !reg.peerId ||
           typeof reg.loopbackUrl !== "string" ||
-          !/^wss?:\/\/127\.0\.0\.1:\d+/.test(reg.loopbackUrl)
+          !isValidLoopbackWsUrl(reg.loopbackUrl)
         ) {
-          return Response.json({ ok: false, error: "invalid proxy registration" }, { status: 400 });
+          return Response.json({ ok: false, error: "invalid proxy registration (loopback URL required)" }, { status: 400 });
         }
         const entry: GatewayProxyRegistration = {
           roomId: reg.roomId,
@@ -382,16 +442,25 @@ export class P2PGatewayServer {
               ? reg.agentType
               : "cli",
         };
-        this.proxyRoutes.set(`${entry.roomId}\0${entry.peerId}`, entry);
-        this.router.registerTarget({
-          kind: "loopback-proxy",
-          roomId: entry.roomId,
-          peerId: entry.peerId,
-          locked: entry.locked,
-          loopbackUrl: entry.loopbackUrl,
-          ownerPid: entry.ownerPid,
-          registeredAt: Date.now(),
-        });
+        const existingKey = `${entry.roomId}\0${entry.peerId}`;
+        const prev = this.proxyRoutes.get(existingKey);
+        const allowOverwrite = Boolean(prev && prev.ownerPid === entry.ownerPid && prev.loopbackUrl === entry.loopbackUrl);
+        const ok = this.router.registerTarget(
+          {
+            kind: "loopback-proxy",
+            roomId: entry.roomId,
+            peerId: entry.peerId,
+            locked: entry.locked,
+            loopbackUrl: entry.loopbackUrl,
+            ownerPid: entry.ownerPid,
+            registeredAt: Date.now(),
+          },
+          { allowOverwrite },
+        );
+        if (!ok) {
+          return Response.json({ ok: false, error: "route already owned by another live node" }, { status: 409 });
+        }
+        this.proxyRoutes.set(existingKey, entry);
         return Response.json({
           ok: true,
           lanPort: this.router.port,

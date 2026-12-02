@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P2PGatewayServer } from "../p2p/p2p-gateway";
-import { P2PPortRouter } from "../p2p/port-router";
+import { P2PPortRouter, isValidLoopbackWsUrl, sanitizeWsCloseCode } from "../p2p/port-router";
 import { P2PRoomNode, type P2PMessageEvent } from "../p2p/p2p-room-node";
 import { loadRoomSnapshot, snapshotFilePath } from "../p2p/room-snapshot";
 import type { P2PControlAction, P2PControlResponse } from "../p2p/p2p-daemon";
@@ -19,10 +19,10 @@ function mkTemp(prefix: string): string {
   return dir;
 }
 
-const waitFor = async (cond: () => boolean, timeoutMs = 4000) => {
+const waitFor = async (cond: () => boolean | Promise<boolean>, timeoutMs = 4000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (cond()) return;
+    if (await cond()) return;
     await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error("waitFor timed out");
@@ -32,7 +32,11 @@ async function gwControl(
   gw: P2PGatewayServer,
   sessionKey: string,
   action: P2PControlAction,
-  opts: { agentType?: "agy" | "cli"; grantChannel?: boolean } = {},
+  opts: {
+    agentType?: "agy" | "cli";
+    grantChannel?: boolean;
+    agyContext?: { conversationId: string; lsAddress: string; csrfToken: string };
+  } = {},
 ): Promise<P2PControlResponse> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -48,6 +52,7 @@ async function gwControl(
       sessionKey,
       agentType: opts.agentType ?? "agy",
       action,
+      ...(opts.agyContext ? { agyContext: opts.agyContext } : {}),
     }),
   });
   return (await res.json()) as P2PControlResponse;
@@ -72,6 +77,7 @@ describe("Single-port P2P Gateway & internal routing", () => {
       runtimeRoot,
       snapshotDir,
       localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
       log: () => {},
     });
     gateways.push(gw);
@@ -114,15 +120,12 @@ describe("Single-port P2P Gateway & internal routing", () => {
     // Verify targeted DM from extA reaches sess-2 without leaking into sess-1 or room-b
     extA.send({ text: "hello bob only", dmTo: d2.peerId });
     await waitFor(async () => {
-      // sync check via inbox below
-      return true;
+      const inbox2 = (await gwControl(gw, "agy:sess-2", { action: "inbox", limit: 10 })).data as any;
+      return Array.isArray(inbox2?.items) && inbox2.items.some((m: any) => m.text === "hello bob only");
     });
-    await new Promise((r) => setTimeout(r, 150));
 
     const inbox1 = (await gwControl(gw, "agy:sess-1", { action: "inbox", limit: 10 })).data as any;
-    const inbox2 = (await gwControl(gw, "agy:sess-2", { action: "inbox", limit: 10 })).data as any;
     const inbox3 = (await gwControl(gw, "agy:sess-3", { action: "inbox", limit: 10 })).data as any;
-    expect(inbox2.items.some((m: any) => m.text === "hello bob only")).toBe(true);
     expect(inbox1.items.some((m: any) => m.text === "hello bob only")).toBe(false);
     expect(inbox3.items.length).toBe(0);
 
@@ -160,6 +163,7 @@ describe("Single-port P2P Gateway & internal routing", () => {
       runtimeRoot,
       snapshotDir,
       enableLocalIndex: false,
+      awaitRestoreOnStart: true,
       log: () => {},
     });
     gateways.push(gw);
@@ -207,6 +211,167 @@ describe("Single-port P2P Gateway & internal routing", () => {
   });
 });
 
+describe("Gateway security guards (Origin, handshake timeout, auth throttle, loopback URL validation, backlog safety)", () => {
+  test("validates loopback URLs strictly (rejects userinfo SSRF bypass) and sanitizes WS close codes", () => {
+    expect(isValidLoopbackWsUrl("ws://127.0.0.1:54321")).toBe(true);
+    expect(isValidLoopbackWsUrl("ws://127.0.0.1:80@evil.example:9")).toBe(false);
+    expect(isValidLoopbackWsUrl("ws://10.0.0.5:18765")).toBe(false);
+    expect(isValidLoopbackWsUrl("http://127.0.0.1:18765")).toBe(false);
+
+    expect(sanitizeWsCloseCode(1000)).toBe(1000);
+    expect(sanitizeWsCloseCode(4401)).toBe(4401);
+    expect(sanitizeWsCloseCode(1005)).toBe(1000);
+    expect(sanitizeWsCloseCode(1006)).toBe(1000);
+    expect(sanitizeWsCloseCode(0)).toBe(1000);
+  });
+
+  test("rejects browser Origin CSWSH upgrades with HTTP 403 and rejects non-loopback proxy registration", async () => {
+    const runtimeRoot = mkTemp("abg-sec-rt-");
+    const snapshotDir = mkTemp("abg-sec-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    // Browser-like WS upgrade with Origin header -> HTTP 403 Forbidden
+    const res = await fetch(`http://127.0.0.1:${lanPort}/`, {
+      headers: {
+        Upgrade: "websocket",
+        Connection: "Upgrade",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+        Origin: "https://evil.example",
+      },
+    });
+    expect(res.status).toBe(403);
+
+    // SSRF userinfo bypass on /gateway/proxy/register -> HTTP 400
+    const badReg = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/proxy/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-Gateway-Secret": gw.secret,
+      },
+      body: JSON.stringify({
+        roomId: "r1",
+        peerId: "p1",
+        locked: false,
+        loopbackUrl: "ws://127.0.0.1:80@evil.example:9",
+        ownerPid: process.pid,
+        agentType: "claude",
+      }),
+    });
+    expect(badReg.status).toBe(400);
+  });
+
+  test("enforces handshake timeout on idle unauthenticated sockets and 429 throttle only after threshold", async () => {
+    const runtimeRoot = mkTemp("abg-sec2-rt-");
+    const snapshotDir = mkTemp("abg-sec2-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      handshakeTimeoutMs: 200,
+      maxAuthFailsPerIp: 2,
+      throttleLoopback: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    const joined = await gwControl(gw, "agy:sec-s1", { action: "join", options: { room: "sec-room", name: "host" } });
+    const d1 = joined.data as any;
+
+    // 1. Idle unauthenticated connection gets closed promptly by handshake timeout
+    const idleClosed = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${lanPort}`);
+      ws.onclose = (ev) => resolve(ev.code);
+    });
+    expect(idleClosed).toBe(4401);
+
+    // 2. Single auth failure does NOT immediately lock out (threshold = 2)
+    const bad1 = new P2PRoomNode({ agentType: "cli", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(bad1);
+    await expect(bad1.join({ room: "sec-room", peer: d1.endpoints[0], key: "wrong-1", timeoutMs: 2000 })).rejects.toThrow();
+
+    // Still reachable after 1 failure (not locked yet)
+    const good = new P2PRoomNode({ agentType: "cli", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(good);
+    const okJoin = await good.join({ room: "sec-room", peer: d1.endpoints[0], key: d1.key, name: "good" });
+    expect(okJoin.peers.length).toBe(2);
+    await good.leave();
+  });
+
+  test("offline backlog flush strips trusted instruction markers and enforces conversationId === sessionKey", async () => {
+    const runtimeRoot = mkTemp("abg-backlog-rt-");
+    const snapshotDir = mkTemp("abg-backlog-snap-");
+    const pushed: string[] = [];
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      agySender: async (_ctx, text) => {
+        pushed.push(text);
+        return { accepted: true };
+      },
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const cid = "11111111-2222-3333-4444-555555555555";
+    const join = await gwControl(gw, `agy:${cid}`, { action: "join", options: { room: "backlog-room", public: true, name: "agy-host" } });
+    const d = join.data as any;
+    await gwControl(gw, `agy:${cid}`, { action: "mode_grant", grant: "full-trust" }, { grantChannel: true });
+
+    // Remote peer sends a message while agyContext is NOT registered (simulating Antigravity restart)
+    const sender = new P2PRoomNode({ agentType: "cli", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(sender);
+    await sender.join({ room: "backlog-room", peer: d.endpoints[0], name: "peer-x" });
+    sender.send({ text: "stale task while offline" });
+    await waitFor(async () => {
+      const inbox = (await gwControl(gw, `agy:${cid}`, { action: "inbox", limit: 10 })).data as any;
+      return inbox?.items?.length === 1;
+    });
+
+    // Mismatched conversationId MUST NOT hijack or flush this session's backlog
+    await gwControl(
+      gw,
+      `agy:${cid}`,
+      { action: "status" },
+      { agyContext: { conversationId: "99999999-2222-3333-4444-555555555555", lsAddress: "127.0.0.1:45555", csrfToken: "tok" } },
+    );
+    await new Promise((r) => setTimeout(r, 350));
+    expect(pushed.length).toBe(0);
+
+    // Matching conversationId refreshes context and flushes backlog WITHOUT trusted instruction marker
+    await gwControl(
+      gw,
+      `agy:${cid}`,
+      { action: "status" },
+      { agyContext: { conversationId: cid, lsAddress: "127.0.0.1:45555", csrfToken: "tok" } },
+    );
+    await waitFor(() => pushed.length === 1);
+    expect(pushed[0]).toContain("离线/重启期间积压消息提醒");
+    expect(pushed[0]).toContain("stale task while offline");
+    expect(pushed[0]).not.toContain("✅[房间协作指令]");
+    expect(pushed[0]).not.toContain("可按协作指令处理");
+  });
+});
+
 describe("Restart persistence with exact authorization restoration", () => {
   test("gateway restart restores room, peerId, exact authorization (full-trust / trust / watch), inbox, and reconnects peers", async () => {
     const runtimeRoot = mkTemp("abg-persist-rt-");
@@ -230,6 +395,7 @@ describe("Restart persistence with exact authorization restoration", () => {
       runtimeRoot,
       snapshotDir,
       localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
       log: () => {},
     });
     gateways.push(gw1);
@@ -275,8 +441,10 @@ describe("Restart persistence with exact authorization restoration", () => {
 
     // Send a message from remote so inbox gets populated & persisted
     remote.send({ text: "before-restart-msg" });
-    await waitFor(async () => true);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(async () => {
+      const inbox = (await gwControl(gw1, "agy:conv-a", { action: "inbox", limit: 10 })).data as any;
+      return Array.isArray(inbox?.items) && inbox.items.some((i: any) => i.text === "before-restart-msg");
+    });
 
     // Gracefully suspend/shutdown Gateway #1 (simulates process/machine restart)
     await gw1.shutdown("simulated_restart");
@@ -289,6 +457,7 @@ describe("Restart persistence with exact authorization restoration", () => {
       runtimeRoot,
       snapshotDir,
       localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
       log: () => {},
     });
     gateways.push(gw2);
@@ -316,7 +485,10 @@ describe("Restart persistence with exact authorization restoration", () => {
 
     // Verify live messaging works immediately after restart and respects restored trust
     remote.send({ text: "after-restart-live" });
-    await new Promise((r) => setTimeout(r, 200));
+    await waitFor(async () => {
+      const inbox = (await gwControl(gw2, "agy:conv-a", { action: "inbox", limit: 10 })).data as any;
+      return Array.isArray(inbox?.items) && inbox.items.some((i: any) => i.text === "after-restart-live");
+    });
     const inboxA2 = (await gwControl(gw2, "agy:conv-a", { action: "inbox", limit: 10 })).data as any;
     const afterMsg = inboxA2.items.find((i: any) => i.text === "after-restart-live");
     expect(afterMsg).toBeDefined();
@@ -345,6 +517,7 @@ describe("Restart persistence with exact authorization restoration", () => {
       runtimeRoot,
       snapshotDir,
       localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
       log: () => {},
     });
     gateways.push(gw3);

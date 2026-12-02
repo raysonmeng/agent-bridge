@@ -46,11 +46,14 @@ describe("Human-only mode authorization contracts (Contract #1)", () => {
 
 describe("CodexP2PManager thread isolation and TUI mode interception", () => {
   test("blocks unauthenticated mode_grant, allows human TUI mode elevation, and leaves old thread on switch", async () => {
+    const snapDir = mkdtempSync(join(tmpdir(), "abg-codex-snap-"));
+    tempDirs.push(snapDir);
     let activeThread: string | null = "thread-1";
     const woken: Array<{ threadId: string; ev: P2PMessageEvent }> = [];
     const mgr = new CodexP2PManager({
       getActiveThreadId: () => activeThread,
       onWakeMessage: (threadId, ev) => woken.push({ threadId, ev }),
+      snapshotDir: snapDir,
       log: () => {},
     });
     managers.push(mgr);

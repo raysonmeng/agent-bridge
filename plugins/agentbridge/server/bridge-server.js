@@ -14316,6 +14316,9 @@ import { tmpdir } from "os";
 import { join as join2 } from "path";
 import { createHash } from "crypto";
 function p2pRuntimeRoot() {
+  const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
+  if (override)
+    return override;
   if (process.platform === "win32") {
     return join2(tmpdir(), "abg-p2p");
   }
@@ -15517,10 +15520,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("e8fb33e", "source"),
+  commit: defineString("97e0842", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("b73d5752c15d", "source")
+  codeHash: defineString("17e15a4418d9", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -17448,8 +17451,8 @@ function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
 
 // src/p2p/gateway-client.ts
 import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync11 } from "fs";
-import { resolve as resolvePath } from "path";
+import { existsSync as existsSync11, mkdirSync as mkdirSync10, openSync as openSync5 } from "fs";
+import { join as join10, resolve as resolvePath } from "path";
 
 // src/p2p/port-router.ts
 import { chmodSync as chmodSync5, existsSync as existsSync10, mkdirSync as mkdirSync9, openSync as openSync4, closeSync as closeSync4, readFileSync as readFileSync9, rmSync as rmSync4, writeSync as writeSync2 } from "fs";
@@ -17475,6 +17478,8 @@ function wsOriginRejectedResponse() {
 }
 
 // src/p2p/port-router.ts
+var MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+var MAX_UNAUTH_FRAME_BYTES = 16 * 1024;
 function resolveGatewayPort(env = process.env) {
   const raw = env.AGENTBRIDGE_P2P_PORT?.trim();
   if (!raw)
@@ -17631,14 +17636,24 @@ async function ensureGatewayRunning(opts = {}) {
     if (!spawnSpec) {
       throw new Error("\u672A\u627E\u5230 abg CLI \u5165\u53E3\uFF0C\u65E0\u6CD5\u81EA\u52A8\u62C9\u8D77\u5355\u7AEF\u53E3 P2P \u5E38\u9A7B\u7F51\u5173");
     }
-    const cleanEnv = { ...process.env };
+    const cleanEnv = {
+      ...process.env,
+      ...opts.runtimeRoot ? { AGENTBRIDGE_P2P_RUNTIME_ROOT: opts.runtimeRoot } : {}
+    };
     for (const k of Object.keys(cleanEnv)) {
       if (k.startsWith("ANTIGRAVITY_"))
         delete cleanEnv[k];
     }
+    let logFd = "ignore";
+    try {
+      mkdirSync10(runtimeRoot, { recursive: true, mode: 448 });
+      logFd = openSync5(join10(runtimeRoot, "gateway.log"), "a", 384);
+    } catch {
+      logFd = "ignore";
+    }
     const child = spawn2(spawnSpec.command, spawnSpec.args, {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", logFd, logFd],
       windowsHide: true,
       env: cleanEnv
     });
@@ -17658,7 +17673,10 @@ async function ensureGatewayRunning(opts = {}) {
 }
 async function registerGatewayProxyRoute(reg, opts = {}) {
   try {
-    const gw = await ensureGatewayRunning({ runtimeRoot: opts.runtimeRoot, cliEntry: opts.cliEntry });
+    const gw = opts.autoStart === false ? await getLiveGateway(opts.runtimeRoot) : await ensureGatewayRunning({ runtimeRoot: opts.runtimeRoot, cliEntry: opts.cliEntry });
+    if (!gw) {
+      return { ok: false, error: "\u5355\u7AEF\u53E3 P2P \u7F51\u5173\u5F53\u524D\u672A\u8FD0\u884C" };
+    }
     const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/proxy/register`, {
       method: "POST",
       headers: {
@@ -17738,6 +17756,7 @@ class P2PRoomNode extends EventEmitter3 {
   outbox = [];
   authThrottle = new Map;
   pingTimer = null;
+  proxyKeepaliveTimer = null;
   gossipTimer = null;
   lastAllSentAt = 0;
   constructor(opts) {
@@ -17760,7 +17779,7 @@ class P2PRoomNode extends EventEmitter3 {
   }
   commitPolicy(mutate) {
     mutate(this.policy);
-    this.persistSnapshotNow();
+    this.persistSnapshotNow({ throwOnError: true });
   }
   enqueueOp(fn) {
     const run = this.opChain.then(fn, fn);
@@ -17790,7 +17809,7 @@ class P2PRoomNode extends EventEmitter3 {
   async restore(opts = {}) {
     return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4000));
   }
-  persistSnapshotNow() {
+  persistSnapshotNow(opts = {}) {
     if (!this.opts.snapshotKey || !this.active || !this.roomId || !this.selfPeer)
       return;
     const snap = this.policy.snapshot();
@@ -17817,6 +17836,9 @@ class P2PRoomNode extends EventEmitter3 {
       saveRoomSnapshot(record, this.opts.snapshotDir);
     } catch (err) {
       this.log(`snapshot save failed: ${String(err)}`);
+      if (opts.throwOnError) {
+        throw new Error(`\u6301\u4E45\u5316\u7B56\u7565\u843D\u76D8\u5931\u8D25\uFF1A${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
   async bindTransport(params) {
@@ -17868,6 +17890,7 @@ class P2PRoomNode extends EventEmitter3 {
       }
       this.externalProxyRegistered = true;
       this.advertisedLoopbackUrl = reg.loopbackUrl;
+      this.startProxyKeepalive(params.roomId, params.peerId, params.locked, localUrl);
       return { endpoints: reg.endpoints, loopbackUrl: reg.loopbackUrl };
     }
     const bindHost = this.opts.bindHost ?? "0.0.0.0";
@@ -17966,7 +17989,7 @@ class P2PRoomNode extends EventEmitter3 {
     }
     if (seedSet.size > 0) {
       try {
-        await this.dialSeedRace([...seedSet], timeoutMs, epoch);
+        await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
       } catch (err) {
         this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
         for (const p of snap.knownPeers) {
@@ -18103,6 +18126,10 @@ class P2PRoomNode extends EventEmitter3 {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.proxyKeepaliveTimer) {
+      clearInterval(this.proxyKeepaliveTimer);
+      this.proxyKeepaliveTimer = null;
     }
     if (this.gossipTimer) {
       clearTimeout(this.gossipTimer);
@@ -18452,7 +18479,7 @@ class P2PRoomNode extends EventEmitter3 {
       return;
     this.handleLinkClosed(peerId, sess.rawHandle, code);
   }
-  async dialSeedRace(urls, timeoutMs, expectedEpoch = this.roomEpoch) {
+  async dialSeedRace(urls, timeoutMs, expectedEpoch = this.roomEpoch, opts = {}) {
     if (urls.length === 0)
       throw new Error("\u672A\u63D0\u4F9B\u53EF\u8FDE\u63A5\u7684\u8282\u70B9\u5730\u5740");
     return await new Promise((resolve, reject) => {
@@ -18485,7 +18512,8 @@ class P2PRoomNode extends EventEmitter3 {
             resolve();
           }, (err) => {
             const msg = err.message;
-            const isFatalAuth = msg.includes("\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25") || msg.includes("\u623F\u95F4\u540D\u4E0D\u5339\u914D") || msg.includes("\u5DF2\u52A0\u5BC6") || msg.includes("\u65E0\u9700\u5BC6\u94A5") || msg.includes("\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A");
+            const isRoomMismatch = msg.includes("\u623F\u95F4\u540D\u4E0D\u5339\u914D") || msg.includes("\u76EE\u6807\u623F\u95F4") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9");
+            const isFatalAuth = msg.includes("\u5BC6\u94A5\u6821\u9A8C\u5931\u8D25") || !opts.ignoreRoomMismatchAsFatal && isRoomMismatch || msg.includes("\u5DF2\u52A0\u5BC6") || msg.includes("\u65E0\u9700\u5BC6\u94A5") || msg.includes("\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A");
             if (isFatalAuth && !settled) {
               settled = true;
               cleanupOthers(idx);
@@ -19020,10 +19048,53 @@ class P2PRoomNode extends EventEmitter3 {
         this.schedulePeerReconnect(entry);
         return;
       }
-      this.dialSeedRace(entry.peer.endpoints, Math.min(3000, Math.max(500, entry.deadlineAt - Date.now()))).catch(() => {
+      const candidates = new Set(entry.peer.endpoints);
+      const defaultGwPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) || DEFAULT_P2P_GATEWAY_PORT;
+      if (this.roomId) {
+        for (const ep of entry.peer.endpoints) {
+          try {
+            const u = new URL(ep);
+            if (u.port && Number(u.port) !== defaultGwPort) {
+              candidates.add(`${u.protocol}//${u.hostname}:${defaultGwPort}${buildRoomRoutePath(this.roomId, entry.peer.peerId)}`);
+              candidates.add(`${u.protocol}//${u.hostname}:${defaultGwPort}`);
+            }
+          } catch {}
+        }
+      }
+      this.dialSeedRace([...candidates], Math.min(3000, Math.max(500, entry.deadlineAt - Date.now())), this.roomEpoch, {
+        ignoreRoomMismatchAsFatal: true
+      }).catch(() => {
         this.schedulePeerReconnect(entry);
       });
     }, jittered);
+  }
+  startProxyKeepalive(roomId, peerId, locked, localUrl) {
+    if (this.proxyKeepaliveTimer)
+      clearInterval(this.proxyKeepaliveTimer);
+    const epoch = this.roomEpoch;
+    this.proxyKeepaliveTimer = setInterval(() => {
+      if (!this.active || !this.externalProxyRegistered || this.roomEpoch !== epoch)
+        return;
+      registerGatewayProxyRoute({
+        roomId,
+        peerId,
+        locked,
+        loopbackUrl: localUrl,
+        ownerPid: process.pid,
+        agentType: this.opts.agentType
+      }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).then((res) => {
+        if (res.ok && this.selfPeer && this.roomEpoch === epoch) {
+          const changed = res.endpoints.join(",") !== this.selfPeer.endpoints.join(",");
+          if (changed) {
+            this.selfPeer = { ...this.selfPeer, endpoints: res.endpoints, seq: Date.now() };
+            this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+            this.advertisedLoopbackUrl = res.loopbackUrl;
+            this.scheduleGossip();
+          }
+        }
+      }).catch(() => {});
+    }, 1e4);
+    this.proxyKeepaliveTimer.unref();
   }
   startHeartbeat() {
     if (this.pingTimer)

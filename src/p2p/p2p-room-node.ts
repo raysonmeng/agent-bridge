@@ -250,6 +250,7 @@ export class P2PRoomNode extends EventEmitter {
   private readonly authThrottle = new Map<string, { fails: number; until: number }>();
 
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private proxyKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private gossipTimer: ReturnType<typeof setTimeout> | null = null;
   private lastAllSentAt = 0;
 
@@ -277,11 +278,12 @@ export class P2PRoomNode extends EventEmitter {
 
   /**
    * Unified policy mutation entry point: runs `mutate()` and immediately flushes
-   * the fsync'd snapshot to disk so authorization changes are never lost on crash.
+   * the fsync'd snapshot to disk. Throws on persistence error so callers
+   * (especially `untrust` / `mode_grant`) never falsely report success.
    */
   commitPolicy(mutate: (policy: SessionPolicy) => void): void {
     mutate(this.policy);
-    this.persistSnapshotNow();
+    this.persistSnapshotNow({ throwOnError: true });
   }
 
   /** Serialize join/leave transitions to guarantee strict single-room invariant. */
@@ -331,7 +333,7 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   /** Persist current active room state to the 0600 fsync'd session snapshot file (no-op if snapshotKey unset). */
-  persistSnapshotNow(): void {
+  persistSnapshotNow(opts: { throwOnError?: boolean } = {}): void {
     if (!this.opts.snapshotKey || !this.active || !this.roomId || !this.selfPeer) return;
     const snap = this.policy.snapshot();
     const record: P2PRoomSnapshot = {
@@ -359,6 +361,9 @@ export class P2PRoomNode extends EventEmitter {
       saveRoomSnapshot(record, this.opts.snapshotDir);
     } catch (err) {
       this.log(`snapshot save failed: ${String(err)}`);
+      if (opts.throwOnError) {
+        throw new Error(`持久化策略落盘失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
 
@@ -429,6 +434,7 @@ export class P2PRoomNode extends EventEmitter {
       }
       this.externalProxyRegistered = true;
       this.advertisedLoopbackUrl = reg.loopbackUrl;
+      this.startProxyKeepalive(params.roomId, params.peerId, params.locked, localUrl);
       return { endpoints: reg.endpoints, loopbackUrl: reg.loopbackUrl };
     }
 
@@ -540,7 +546,7 @@ export class P2PRoomNode extends EventEmitter {
 
     if (seedSet.size > 0) {
       try {
-        await this.dialSeedRace([...seedSet], timeoutMs, epoch);
+        await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
       } catch (err) {
         // Peers may also be restarting right now; keep our restored room alive & listening
         // and queue saved peers for background reconnect grace.
@@ -698,6 +704,10 @@ export class P2PRoomNode extends EventEmitter {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.proxyKeepaliveTimer) {
+      clearInterval(this.proxyKeepaliveTimer);
+      this.proxyKeepaliveTimer = null;
     }
     if (this.gossipTimer) {
       clearTimeout(this.gossipTimer);
@@ -1100,7 +1110,12 @@ export class P2PRoomNode extends EventEmitter {
 
   // ── Handshake: Outbound (Client Role, Multi-IP Racing) ───────────────────
 
-  private async dialSeedRace(urls: string[], timeoutMs: number, expectedEpoch = this.roomEpoch): Promise<void> {
+  private async dialSeedRace(
+    urls: string[],
+    timeoutMs: number,
+    expectedEpoch = this.roomEpoch,
+    opts: { ignoreRoomMismatchAsFatal?: boolean } = {},
+  ): Promise<void> {
     if (urls.length === 0) throw new Error("未提供可连接的节点地址");
 
     // Happy Eyeballs staggered race (80ms stagger across candidate LAN IPs)
@@ -1135,9 +1150,10 @@ export class P2PRoomNode extends EventEmitter {
             },
             (err: Error) => {
               const msg = err.message;
+              const isRoomMismatch = msg.includes("房间名不匹配") || msg.includes("目标房间") || msg.includes("目标本机节点");
               const isFatalAuth =
                 msg.includes("密钥校验失败") ||
-                msg.includes("房间名不匹配") ||
+                (!opts.ignoreRoomMismatchAsFatal && isRoomMismatch) ||
                 msg.includes("已加密") ||
                 msg.includes("无需密钥") ||
                 msg.includes("尝试次数过多");
@@ -1740,11 +1756,65 @@ export class P2PRoomNode extends EventEmitter {
         this.schedulePeerReconnect(entry);
         return;
       }
-      void this.dialSeedRace(entry.peer.endpoints, Math.min(3_000, Math.max(500, entry.deadlineAt - Date.now())))
-        .catch(() => {
-          this.schedulePeerReconnect(entry);
-        });
+      const candidates = new Set<string>(entry.peer.endpoints);
+      const defaultGwPort =
+        Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) ||
+        DEFAULT_P2P_GATEWAY_PORT;
+      if (this.roomId) {
+        for (const ep of entry.peer.endpoints) {
+          try {
+            const u = new URL(ep);
+            if (u.port && Number(u.port) !== defaultGwPort) {
+              candidates.add(`${u.protocol}//${u.hostname}:${defaultGwPort}${buildRoomRoutePath(this.roomId, entry.peer.peerId)}`);
+              candidates.add(`${u.protocol}//${u.hostname}:${defaultGwPort}`);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      void this.dialSeedRace([...candidates], Math.min(3_000, Math.max(500, entry.deadlineAt - Date.now())), this.roomEpoch, {
+        ignoreRoomMismatchAsFatal: true,
+      }).catch(() => {
+        this.schedulePeerReconnect(entry);
+      });
     }, jittered);
+  }
+
+  /**
+   * Keep an external loopback-proxy route registered across single-port gateway restarts.
+   * Re-registers idempotently every 10s (and immediately detects if the gateway restarted).
+   */
+  private startProxyKeepalive(roomId: string, peerId: string, locked: boolean, localUrl: string): void {
+    if (this.proxyKeepaliveTimer) clearInterval(this.proxyKeepaliveTimer);
+    const epoch = this.roomEpoch;
+    this.proxyKeepaliveTimer = setInterval(() => {
+      if (!this.active || !this.externalProxyRegistered || this.roomEpoch !== epoch) return;
+      void registerGatewayProxyRoute(
+        {
+          roomId,
+          peerId,
+          locked,
+          loopbackUrl: localUrl,
+          ownerPid: process.pid,
+          agentType: this.opts.agentType,
+        },
+        { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false },
+      )
+        .then((res) => {
+          if (res.ok && this.selfPeer && this.roomEpoch === epoch) {
+            const changed = res.endpoints.join(",") !== this.selfPeer.endpoints.join(",");
+            if (changed) {
+              this.selfPeer = { ...this.selfPeer, endpoints: res.endpoints, seq: Date.now() };
+              this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+              this.advertisedLoopbackUrl = res.loopbackUrl;
+              this.scheduleGossip();
+            }
+          }
+        })
+        .catch(() => {});
+    }, 10_000);
+    this.proxyKeepaliveTimer.unref();
   }
 
   private startHeartbeat(): void {

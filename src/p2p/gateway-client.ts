@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
+import { existsSync, mkdirSync, openSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import {
   readGatewayRecord,
   resolveGatewayPort,
@@ -112,14 +112,25 @@ export async function ensureGatewayRunning(opts: {
     }
 
     // Never pass Antigravity per-conversation credentials into the shared machine gateway env!
-    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    const cleanEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(opts.runtimeRoot ? { AGENTBRIDGE_P2P_RUNTIME_ROOT: opts.runtimeRoot } : {}),
+    };
     for (const k of Object.keys(cleanEnv)) {
       if (k.startsWith("ANTIGRAVITY_")) delete cleanEnv[k];
     }
 
+    let logFd: number | "ignore" = "ignore";
+    try {
+      mkdirSync(runtimeRoot, { recursive: true, mode: 0o700 });
+      logFd = openSync(join(runtimeRoot, "gateway.log"), "a", 0o600);
+    } catch {
+      logFd = "ignore";
+    }
+
     const child = spawn(spawnSpec.command, spawnSpec.args, {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", logFd, logFd],
       windowsHide: true,
       env: cleanEnv,
     });
@@ -147,10 +158,16 @@ export async function ensureGatewayRunning(opts: {
  */
 export async function registerGatewayProxyRoute(
   reg: GatewayProxyRegistration,
-  opts: { runtimeRoot?: string; cliEntry?: string } = {},
+  opts: { runtimeRoot?: string; cliEntry?: string; autoStart?: boolean } = {},
 ): Promise<{ ok: true; lanPort: number; endpoints: string[]; loopbackUrl: string } | { ok: false; error: string }> {
   try {
-    const gw = await ensureGatewayRunning({ runtimeRoot: opts.runtimeRoot, cliEntry: opts.cliEntry });
+    const gw =
+      opts.autoStart === false
+        ? await getLiveGateway(opts.runtimeRoot)
+        : await ensureGatewayRunning({ runtimeRoot: opts.runtimeRoot, cliEntry: opts.cliEntry });
+    if (!gw) {
+      return { ok: false, error: "单端口 P2P 网关当前未运行" };
+    }
     const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/proxy/register`, {
       method: "POST",
       headers: {

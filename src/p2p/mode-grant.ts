@@ -17,6 +17,8 @@ export interface ModeCommandGrant {
  * when agents inspect session/room metadata from standard sandboxed shells.
  */
 export function p2pRuntimeRoot(): string {
+  const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
+  if (override) return override;
   if (process.platform === "win32") {
     return join(tmpdir(), "abg-p2p");
   }
