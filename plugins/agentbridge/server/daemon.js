@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("1a9c151", "source"),
+  commit: defineString("5c34c9f", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("90efa113776a", "source")
+  codeHash: defineString("4e675fc57905", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7831,6 +7831,42 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
     }
   }
 }
+async function listLiveLocalRooms(opts = {}) {
+  const dir = opts.indexDir ?? defaultIndexDir();
+  if (!existsSync8(dir))
+    return [];
+  let files;
+  try {
+    files = readdirSync3(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const results = await Promise.all(files.map(async (f) => {
+    try {
+      const parsed = JSON.parse(readFileSync10(join12(dir, f), "utf-8"));
+      if (typeof parsed.roomId !== "string" || typeof parsed.peerId !== "string" || typeof parsed.loopbackUrl !== "string" || typeof parsed.pid !== "number") {
+        return null;
+      }
+      const entry = {
+        roomId: parsed.roomId,
+        peerId: parsed.peerId,
+        pid: parsed.pid,
+        loopbackUrl: parsed.loopbackUrl,
+        locked: Boolean(parsed.locked),
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0
+      };
+      const probe = await probeLocalRoomEntry(entry, opts.timeoutMs ?? 600);
+      if (probe.alive) {
+        return { ...entry, locked: probe.locked };
+      }
+      removeLocalRoomEntry(entry.roomId, entry.peerId, dir);
+      return null;
+    } catch {
+      return null;
+    }
+  }));
+  return results.filter((r) => r !== null).sort((a, b) => a.roomId.localeCompare(b.roomId));
+}
 function removeLocalRoomEntry(roomName, ownerPeerId, indexDir = defaultIndexDir()) {
   try {
     const roomId = normalizeRoomName(roomName);
@@ -8971,6 +9007,12 @@ var CODEX_P2P_TOOLS = [
   },
   {
     type: "function",
+    name: "agentbridge_p2p_rooms",
+    description: "List live P2P rooms currently active on this local machine.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    type: "function",
     name: "agentbridge_p2p_invite",
     description: "Get the current P2P room invite card (LAN endpoints, room key, and pasteable /abg join command).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
@@ -9242,6 +9284,10 @@ class CodexP2PManager {
       };
       const resp = await this.handleControl({ action: "join", options });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+    }
+    if (name === "agentbridge_p2p_rooms") {
+      const rooms = await listLiveLocalRooms();
+      return wrap(true, { rooms });
     }
     if (name === "agentbridge_p2p_invite") {
       const resp = await this.handleControl({ action: "invite" });

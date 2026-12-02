@@ -1,5 +1,6 @@
 import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent } from "./p2p-room-node";
 import { formatModeSummary } from "./session-policy";
+import { listLiveLocalRooms } from "./local-index";
 import type { P2PControlAction, P2PControlResponse } from "./p2p-daemon";
 import type { ModeCommandGrant } from "./mode-grant";
 
@@ -21,6 +22,12 @@ export const CODEX_P2P_TOOLS = [
       required: ["room"],
       additionalProperties: false,
     },
+  },
+  {
+    type: "function",
+    name: "agentbridge_p2p_rooms",
+    description: "List live P2P rooms currently active on this local machine.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     type: "function",
@@ -318,6 +325,10 @@ export class CodexP2PManager {
       };
       const resp = await this.handleControl({ action: "join", options });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+    }
+    if (name === "agentbridge_p2p_rooms") {
+      const rooms = await listLiveLocalRooms();
+      return wrap(true, { rooms });
     }
     if (name === "agentbridge_p2p_invite") {
       const resp = await this.handleControl({ action: "invite" });
