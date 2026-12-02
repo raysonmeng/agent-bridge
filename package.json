@@ -31,7 +31,7 @@
     "smoke:pack": "bun scripts/smoke-pack.mjs",
     "verify:plugin-sync": "node scripts/verify-plugin-sync.cjs",
     "postinstall": "node scripts/postinstall.cjs",
-    "prepublishOnly": "bun run build:cli && bun run build:plugin && bun run verify:plugin-sync && bun scripts/check-plugin-versions.js",
+    "prepublishOnly": "bun run build:cli && bun run build:plugin && bun run build:skill && bun run verify:plugin-sync && bun scripts/check-plugin-versions.js",
     "validate:plugin": "claude plugin validate plugins/agentbridge && claude plugin validate .claude-plugin/marketplace.json",
     "test": "bun test src",
     "test:unit": "bun test src/unit-test",

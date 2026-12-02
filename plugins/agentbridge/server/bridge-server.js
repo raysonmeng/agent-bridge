@@ -14804,10 +14804,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("0adc76f", "source"),
+  commit: defineString("5e31a64", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("e34b59968df5", "source")
+  codeHash: defineString("d37bead4b07a", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)

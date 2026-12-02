@@ -77,7 +77,18 @@ export async function runInit() {
   }
   console.log("");
 
-  // Step 4: Register marketplace + install plugin (best-effort)
+  // Step 4: Install global `/abg` P2P skill (best-effort, cross-host)
+  console.log("Installing global /abg P2P skill...");
+  try {
+    const packageRoot = findPackageRoot();
+    const skillInstaller = join(packageRoot, "skills", "abg", "scripts", "install.mjs");
+    execFileSync("node", [skillInstaller], { stdio: "inherit" });
+  } catch {
+    console.log("  Skill install skipped — run `abg skill install` to retry.");
+  }
+  console.log("");
+
+  // Step 5: Register marketplace + install plugin (best-effort)
   console.log("Installing AgentBridge plugin...");
   let pluginInstalled = false;
   try {

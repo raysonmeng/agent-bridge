@@ -30,6 +30,25 @@ const PLUGIN_STEP_TIMEOUT_MS = 30_000;
 function skipPluginRegistration(env = process.env) {
   return env.AGENTBRIDGE_POSTINSTALL_PLUGIN === "0";
 }
+
+function skipSkillInstall(env = process.env) {
+  return env.AGENTBRIDGE_POSTINSTALL_SKILL === "0";
+}
+
+function installGlobalSkillBestEffort() {
+  if (skipSkillInstall()) return;
+  const installer = path.join(PACKAGE_ROOT, "skills", "abg", "scripts", "install.mjs");
+  if (!existsSync(installer)) return;
+  try {
+    execFileSync(process.execPath, [installer], {
+      stdio: "pipe",
+      timeout: VERSION_PROBE_TIMEOUT_MS,
+    });
+    console.log(`\x1b[32m✔\x1b[0m AgentBridge: Global \`/abg\` P2P skill installed for Claude Code, Codex, and Antigravity.`);
+  } catch {
+    console.log(`\x1b[33m⚠\x1b[0m AgentBridge: Global \`/abg\` skill install skipped — run \`abg skill install\` to retry.`);
+  }
+}
 /**
  * Decide whether postinstall should stop ALL running AgentBridge pairs.
  *
@@ -62,11 +81,15 @@ function runPostinstall() {
 
   if (dryRun) {
     stopRunningAgentBridge({ dryRun: true });
+    console.log(`$ node ${path.join(PACKAGE_ROOT, "skills", "abg", "scripts", "install.mjs")}`);
     console.log("$ claude --version");
     console.log(`$ claude plugin marketplace add ${PACKAGE_ROOT}`);
     console.log(`$ claude plugin install ${PLUGIN_NAME}@${MARKETPLACE_NAME}`);
     process.exit(0);
   }
+
+  // Step 0: Install self-contained global `/abg` P2P skill (Claude/Codex/Antigravity)
+  installGlobalSkillBestEffort();
 
   // Step 1: Check Bun
   let bunOk = false;

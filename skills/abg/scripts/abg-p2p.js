@@ -220,7 +220,7 @@ var require_package = __commonJS(function(exports, module) {
       "smoke:pack": "bun scripts/smoke-pack.mjs",
       "verify:plugin-sync": "node scripts/verify-plugin-sync.cjs",
       postinstall: "node scripts/postinstall.cjs",
-      prepublishOnly: "bun run build:cli && bun run build:plugin && bun run verify:plugin-sync && bun scripts/check-plugin-versions.js",
+      prepublishOnly: "bun run build:cli && bun run build:plugin && bun run build:skill && bun run verify:plugin-sync && bun scripts/check-plugin-versions.js",
       "validate:plugin": "claude plugin validate plugins/agentbridge && claude plugin validate .claude-plugin/marketplace.json",
       test: "bun test src",
       "test:unit": "bun test src/unit-test",
@@ -1066,6 +1066,15 @@ async function runInit() {
     console.log(`  ${result}`);
   }
   console.log("");
+  console.log("Installing global /abg P2P skill...");
+  try {
+    const packageRoot = findPackageRoot();
+    const skillInstaller = join5(packageRoot, "skills", "abg", "scripts", "install.mjs");
+    execFileSync2("node", [skillInstaller], { stdio: "inherit" });
+  } catch {
+    console.log("  Skill install skipped \u2014 run `abg skill install` to retry.");
+  }
+  console.log("");
   console.log("Installing AgentBridge plugin...");
   let pluginInstalled = false;
   try {
@@ -1796,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("0adc76f", "source"),
+    commit: defineString("5e31a64", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("e34b59968df5", "source")
+    codeHash: defineString("d37bead4b07a", "source")
   });
 });
 

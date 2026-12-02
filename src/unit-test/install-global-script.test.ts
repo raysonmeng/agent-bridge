@@ -419,6 +419,7 @@ describe("scripts/install-global.mjs", () => {
         .filter(Boolean),
     ).toEqual([
       "$ bun run src/cli.ts kill --all  # stop running AgentBridge daemons/TUIs",
+      `$ node ${join(process.cwd(), "skills", "abg", "scripts", "install.mjs")}`,
       "$ claude --version",
       `$ claude plugin marketplace add ${process.cwd()}`,
       "$ claude plugin install agentbridge@agentbridge",
