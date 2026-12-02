@@ -112,9 +112,10 @@ export interface RoomStatusSnapshot {
   displayName: string | null;
   locked: boolean;
   endpoints: string[];
-  peers: Array<PeerInfo & { connected: boolean; reconnecting: boolean; trusted: boolean }>;
+  peers: Array<PeerInfo & { connected: boolean; reconnecting: boolean; watched: boolean; trusted: boolean }>;
   policy: {
     mode: ReturnType<SessionPolicy["getMode"]>;
+    watchedPeers: string[];
     trustedPeers: string[];
     inboxCount: number;
   };
@@ -1345,10 +1346,12 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   getStatus(): RoomStatusSnapshot {
+    const watched = new Set(this.policy.getWatchedPeers());
     const peers = this.listKnownPeers().map((p) => ({
       ...p,
       connected: p.peerId === this.selfPeer?.peerId || this.links.has(p.peerId),
       reconnecting: this.reconnecting.has(p.peerId),
+      watched: watched.has(p.peerId),
       trusted: this.policy.isPeerTrusted(p.peerId),
     }));
     return {

@@ -162,8 +162,16 @@ function applyPendingHumanModeGrant(): void {
   const grant = consumeHumanModeGrant(process.cwd());
   if (!grant) return;
   try {
-    if (grant.action === "observe") {
+    if (grant.action === "silent") {
+      p2pNode.policy.setSilent();
+    } else if (grant.action === "mention") {
+      p2pNode.policy.setMention();
+    } else if (grant.action === "observe") {
       p2pNode.policy.setObserve();
+    } else if (grant.action === "watch" && grant.peerId) {
+      p2pNode.policy.watchPeer(grant.peerId);
+    } else if (grant.action === "unwatch" && grant.peerId) {
+      p2pNode.policy.unwatchPeer(grant.peerId);
     } else if (grant.action === "full-trust") {
       p2pNode.policy.setFullTrust();
     } else if (grant.action === "trust" && grant.peerId) {
@@ -222,6 +230,10 @@ claude.setP2PRoomHandler({
   },
   setObserve: () => {
     p2pNode.policy.setObserve();
+    return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
+  },
+  setReceiveMode: (action) => {
+    p2pNode.policy.applySafeReceiveMode(action);
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
 });

@@ -74,8 +74,15 @@ export const CODEX_P2P_TOOLS = [
     type: "function",
     name: "agentbridge_p2p_mode_observe",
     description:
-      "Downgrade this Codex thread's P2P room authorization mode to safe `observe`. Trust elevation (trust/full-trust) is human-only via TUI `/abg mode ...`.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Set a safe receive-only mode (`observe`, `watch`, `unwatch`, `mention`, `silent`) for this Codex thread's P2P room. Execution trust elevation (trust/full-trust) is human-only via TUI `/abg mode ...`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["observe", "watch", "unwatch", "mention", "silent"] },
+        peer_id: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      additionalProperties: false,
+    },
   },
   {
     type: "function",
@@ -186,8 +193,16 @@ export class CodexP2PManager {
     if (!node || !node.active) {
       return { ok: false, summary: "当前 Codex 线程未加入任何 P2P 房间" };
     }
-    if (grant.action === "observe") {
+    if (grant.action === "silent") {
+      node.policy.setSilent();
+    } else if (grant.action === "mention") {
+      node.policy.setMention();
+    } else if (grant.action === "observe") {
       node.policy.setObserve();
+    } else if (grant.action === "watch" && grant.peerId) {
+      node.policy.watchPeer(grant.peerId);
+    } else if (grant.action === "unwatch" && grant.peerId) {
+      node.policy.unwatchPeer(grant.peerId);
     } else if (grant.action === "full-trust") {
       node.policy.setFullTrust();
     } else if (grant.action === "trust" && grant.peerId) {
@@ -241,7 +256,7 @@ export class CodexP2PManager {
                 locked: false,
                 endpoints: [],
                 peers: [],
-                policy: { mode: "observe", trustedPeers: [], inboxCount: 0 },
+                policy: { mode: "observe", watchedPeers: [], trustedPeers: [], inboxCount: 0 },
               },
             };
           }
@@ -254,6 +269,7 @@ export class CodexP2PManager {
             ok: true,
             data: {
               roomId: node.currentRoomId,
+              selfPeerId: node.currentPeerId,
               mode: formatModeSummary(node.policy),
               items: node.getInbox(action.limit ?? 20),
             },
@@ -279,6 +295,12 @@ export class CodexP2PManager {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
           node.policy.setObserve();
+          return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
+        }
+        case "mode_receive": {
+          const node = this.nodes.get(key);
+          if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
+          node.policy.applySafeReceiveMode(action.receive);
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
         case "mode_grant": {
@@ -358,6 +380,17 @@ export class CodexP2PManager {
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_mode_observe") {
+      const mode = typeof args.mode === "string" ? args.mode.toLowerCase() : "observe";
+      const peerId = typeof args.peer_id === "string" ? args.peer_id.trim() : "";
+      if (mode === "watch" || mode === "unwatch") {
+        if (!peerId) return wrap(false, `peer_id is required for mode=${mode}`);
+        const resp = await this.handleControl({ action: "mode_receive", receive: { mode, peerId } });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      if (mode === "silent" || mode === "mention" || mode === "observe") {
+        const resp = await this.handleControl({ action: "mode_receive", receive: { mode } });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
       const resp = await this.handleControl({ action: "mode_observe" });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }

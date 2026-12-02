@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { StateDirResolver } from "../state-dir";
+import { p2pRuntimeRoot } from "./mode-grant";
 import { P2P_PROTO_VERSION, normalizeRoomName } from "./protocol";
 
 export interface LocalRoomEntry {
@@ -14,7 +14,7 @@ export interface LocalRoomEntry {
 }
 
 function defaultIndexDir(): string {
-  return join(StateDirResolver.platformBaseDir(), "p2p-local-rooms");
+  return join(p2pRuntimeRoot(), "local-rooms");
 }
 
 function entryFilePath(roomId: string, dir = defaultIndexDir()): string {

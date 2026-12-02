@@ -103,27 +103,44 @@ describe("P2PRoomNode core mesh, security & lifecycle", () => {
     c.on("message", (ev: P2PMessageEvent) => receivedC.push(ev));
     b.on("message", (ev: P2PMessageEvent) => receivedB.push(ev));
 
-    // Default observe mode: ambient chatter does NOT wake C, but stores in inbox
-    a.send({ text: "just ambient chatter" });
+    // Default observe mode: pushes ALL room messages to dialog as read-only reminders (user sees them, agent does NOT act)
+    a.send({ text: "hello observe" });
     await waitFor(() => receivedC.length === 1);
     expect(receivedC[0]!.trusted).toBe(false);
-    expect(receivedC[0]!.shouldWake).toBe(false);
+    expect(receivedC[0]!.shouldWake).toBe(true);
+    expect(receivedC[0]!.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
     expect(c.getInbox(10).length).toBe(1);
 
-    // Direct @mention wakes C in observe mode, still untrusted
-    a.send({ text: "please look", mentions: [resC.peerId] });
+    // Silent mode: stores in inbox without waking dialog
+    c.policy.setSilent();
+    a.send({ text: "quiet while silent", mentions: [resC.peerId] });
     await waitFor(() => receivedC.length === 2);
-    expect(receivedC[1]!.trusted).toBe(false);
-    expect(receivedC[1]!.shouldWake).toBe(true);
-    expect(receivedC[1]!.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
+    expect(receivedC[1]!.shouldWake).toBe(false);
 
-    // Human grants trust on C for B -> B's message becomes trusted instruction
+    // Watch mode (selective receive without execution): wakes for watched peer A, ignores non-watched B unless @me
+    c.policy.watchPeer(resA.peerId);
+    b.send({ text: "unwatched b chatter" });
+    await waitFor(() => receivedC.length === 3);
+    expect(receivedC[2]!.shouldWake).toBe(false);
+    a.send({ text: "watched a update" });
+    await waitFor(() => receivedC.length === 4);
+    expect(receivedC[3]!.trusted).toBe(false);
+    expect(receivedC[3]!.shouldWake).toBe(true);
+
+    // Mention mode: ambient chatter stays in inbox, direct @mention wakes as untrusted reminder
+    c.policy.setMention();
+    a.send({ text: "please look", mentions: [resC.peerId] });
+    await waitFor(() => receivedC.length === 5);
+    expect(receivedC[4]!.trusted).toBe(false);
+    expect(receivedC[4]!.shouldWake).toBe(true);
+
+    // Human grants execution trust on C for B -> B's message becomes trusted instruction
     c.policy.grantTrust(resB.peerId);
     b.send({ text: "implement step 2" });
-    await waitFor(() => receivedC.length === 3);
-    expect(receivedC[2]!.trusted).toBe(true);
-    expect(receivedC[2]!.shouldWake).toBe(true);
-    expect(receivedC[2]!.renderedText).toContain("✅[房间协作指令]");
+    await waitFor(() => receivedC.length === 6);
+    expect(receivedC[5]!.trusted).toBe(true);
+    expect(receivedC[5]!.shouldWake).toBe(true);
+    expect(receivedC[5]!.renderedText).toContain("✅[房间协作指令]");
 
     // Creator A leaves -> B and C remain connected and continue chatting
     await a.leave();

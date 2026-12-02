@@ -1,14 +1,27 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { StateDirResolver } from "../state-dir";
 
 export interface ModeCommandGrant {
   id: string;
-  action: "observe" | "trust" | "untrust" | "full-trust";
+  action: "silent" | "mention" | "watch" | "unwatch" | "observe" | "trust" | "untrust" | "full-trust";
   peerId?: string;
   issuedAt: number;
   cwd: string;
+}
+
+/**
+ * Shared sandbox-friendly temp root for P2P runtime metadata (`/tmp/abg-p2p-<uid>` on POSIX).
+ * Using `/tmp` avoids macOS Seatbelt `EPERM` errors on `~/Library/Application Support/...`
+ * when agents inspect session/room metadata from standard sandboxed shells.
+ */
+export function p2pRuntimeRoot(): string {
+  if (process.platform === "win32") {
+    return join(tmpdir(), "abg-p2p");
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return `/tmp/abg-p2p-${uid}`;
 }
 
 /**
@@ -23,15 +36,19 @@ export function parseHumanModeCommand(prompt: string): Omit<ModeCommandGrant, "i
   if (!rest) return null;
   const parts = rest.split(/\s+/);
   const sub = parts[0]!.toLowerCase();
+  if (sub === "silent") return { action: "silent" };
+  if (sub === "mention") return { action: "mention" };
   if (sub === "observe") return { action: "observe" };
   if (sub === "full-trust") return { action: "full-trust" };
+  if (sub === "watch" && parts[1]) return { action: "watch", peerId: parts[1] };
+  if (sub === "unwatch" && parts[1]) return { action: "unwatch", peerId: parts[1] };
   if (sub === "trust" && parts[1]) return { action: "trust", peerId: parts[1] };
   if (sub === "untrust" && parts[1]) return { action: "untrust", peerId: parts[1] };
   return null;
 }
 
 export function p2pModeGrantDir(): string {
-  return join(StateDirResolver.platformBaseDir(), "p2p-mode-grants");
+  return join(p2pRuntimeRoot(), "mode-grants");
 }
 
 export function modeGrantPathForCwd(cwd: string, dir = p2pModeGrantDir()): string {
@@ -71,6 +88,10 @@ export function consumeHumanModeGrant(cwd: string, dir = p2pModeGrantDir()): Mod
       return null;
     }
     if (
+      parsed.action === "silent" ||
+      parsed.action === "mention" ||
+      parsed.action === "watch" ||
+      parsed.action === "unwatch" ||
       parsed.action === "observe" ||
       parsed.action === "trust" ||
       parsed.action === "untrust" ||

@@ -9,6 +9,7 @@ import {
 } from "../p2p/p2p-daemon";
 import type { InviteInfo, JoinRoomResult, RoomStatusSnapshot } from "../p2p/p2p-room-node";
 import { listLiveLocalRooms } from "../p2p/local-index";
+import { formatInboxItemLine, type InboxItem } from "../p2p/session-policy";
 import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
 import { fetchDaemonStatus } from "../daemon-status";
 import { localChatIdentity, localChatUrl } from "../local-chat-client";
@@ -192,10 +193,13 @@ function formatStatusText(s: RoomStatusSnapshot): string {
   if (!s.active || !s.roomId) {
     return "当前会话未加入任何 P2P 房间。使用 `/abg join <房间名>` 创建或加入房间。";
   }
+  const extra: string[] = [];
+  if (s.policy.watchedPeers?.length) extra.push(`定向接收 [${s.policy.watchedPeers.join(", ")}]`);
+  if (s.policy.trustedPeers?.length) extra.push(`已授信 [${s.policy.trustedPeers.join(", ")}]`);
   const lines = [
     `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
     `本会话：${s.displayName} (${s.peerId})`,
-    `授权模式：${s.policy.mode}${s.policy.trustedPeers.length ? ` · 已授信 [${s.policy.trustedPeers.join(", ")}]` : ""}`,
+    `授权模式：${s.policy.mode}${extra.length ? ` · ${extra.join(" · ")}` : ""}`,
     `在线成员（${s.peers.length}）：`,
   ];
   for (const p of s.peers) {
@@ -204,6 +208,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     if (p.reconnecting) tags.push("重连中");
     else if (!p.connected) tags.push("经中继");
     if (p.trusted) tags.push("已授信✅");
+    else if (p.watched) tags.push("定向接收👁️");
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
   }
   return lines.join("\n");
@@ -243,9 +248,20 @@ async function dispatchControl(
   }
 
   const ctx = resolveSessionContext(sessionFlag);
-  let record = readSessionRecord(ctx.sessionKey);
+  let record: P2PDaemonRecord | null;
+  try {
+    record = readSessionRecord(ctx.sessionKey);
+  } catch (err: any) {
+    return { ok: false, error: err?.message ?? String(err) };
+  }
   if (!record || !(await isDaemonAlive(record))) {
     if (!opts.spawnIfMissing) {
+      if (record) {
+        return {
+          ok: false,
+          error: `无法连接本会话后台监听节点 (127.0.0.1:${record.controlPort})：若在沙盒内执行，请使用 BypassSandbox: true 重试`,
+        };
+      }
       return { ok: false, error: "当前会话未加入任何 P2P 房间（请先执行 abg p2p join <房间名>）" };
     }
     record = await ensureMicroDaemon(ctx);
@@ -264,14 +280,14 @@ function printP2PUsage(): void {
   abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
   abg p2p inbox [条数]
-  abg p2p mode [observe]
+  abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
   abg p2p leave
 
-安全授权提升（仅人类审批通道）：
+安全执行授权提升（仅人类审批通道）：
   abg p2p-grant trust <peerId>
   abg p2p-grant untrust <peerId>
   abg p2p-grant full-trust
-  abg p2p-grant observe`);
+  abg p2p-grant observe | watch <peerId> | unwatch <peerId> | mention | silent`);
 }
 
 export async function runP2P(rawArgs: string[]): Promise<void> {
@@ -335,7 +351,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
         ? "已通过本机唯一房间名自动发现并加入"
         : "已加入房间";
     console.log(`✅ ${how}：「${r.roomId}」`);
-    console.log(`当前授权模式：observe（默认只观察提醒不自动执行；需授权请由用户执行 abg p2p-grant）`);
+    console.log(`当前模式：observe（默认实时推送让你看见来信，但绝不自动干活；可切 silent / mention / watch <id>，授权干活用 abg p2p-grant）`);
     console.log("");
     console.log(
       formatInviteCardText({
@@ -413,17 +429,14 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const data = resp.data as { roomId: string; mode: string; items: Array<{ ts: number; originName: string; originPeerId: string; text: string; trusted: boolean; dmTo?: string }> };
+    const data = resp.data as { roomId: string; selfPeerId?: string | null; mode: string; items: InboxItem[] };
     console.log(`📬 房间「${data.roomId}」收件箱（最近 ${data.items.length} 条 · ${data.mode}）`);
     if (data.items.length === 0) {
       console.log("（暂无消息）");
       return;
     }
     for (const item of data.items) {
-      const time = new Date(item.ts).toTimeString().slice(0, 8);
-      const badge = item.trusted ? "✅" : "📨";
-      const dm = item.dmTo ? " [私信]" : "";
-      console.log(`[${time}] ${badge} ${item.originName} (${item.originPeerId})${dm}: ${item.text}`);
+      console.log(formatInboxItemLine(item, data.selfPeerId));
     }
     return;
   }
@@ -476,7 +489,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "mode") {
-    const target = rest[1];
+    const target = rest[1]?.toLowerCase();
     if (!target || target === "status") {
       const resp = await dispatchControl(pairFlag, sessionFlag, { action: "mode_read" });
       if (jsonOutput) {
@@ -491,8 +504,11 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       console.log(`当前授权模式：${(resp.data as { summary?: string })?.summary ?? ""}`);
       return;
     }
-    if (target === "observe") {
-      const resp = await dispatchControl(pairFlag, sessionFlag, { action: "mode_observe" });
+    if (target === "observe" || target === "silent" || target === "mention") {
+      const resp = await dispatchControl(pairFlag, sessionFlag, {
+        action: "mode_receive",
+        receive: { mode: target },
+      });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -502,11 +518,34 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      console.log(`✅ 已降级切换为：${(resp.data as { summary?: string })?.summary ?? "observe"}`);
+      console.log(`✅ 接收模式已更新：${(resp.data as { summary?: string })?.summary ?? target}`);
       return;
     }
-    // Contract #1: elevation is explicitly blocked on `abg p2p mode`
-    console.error("⛔ 安全策略：权限提升必须通过独立人工审批命令执行：`abg p2p-grant trust <peerId>` 或 `abg p2p-grant full-trust`");
+    if (target === "watch" || target === "unwatch") {
+      const peerId = rest[2];
+      if (!peerId) {
+        console.error(`缺少 peerId：abg p2p mode ${target} <peerId>`);
+        process.exitCode = 1;
+        return;
+      }
+      const resp = await dispatchControl(pairFlag, sessionFlag, {
+        action: "mode_receive",
+        receive: { mode: target, peerId },
+      });
+      if (jsonOutput) {
+        console.log(JSON.stringify(resp));
+        return;
+      }
+      if (!resp.ok) {
+        console.error(`❌ ${resp.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`✅ 定向接收已更新：${(resp.data as { summary?: string })?.summary ?? target}`);
+      return;
+    }
+    // Contract #1: execution trust elevation is explicitly blocked on `abg p2p mode`
+    console.error("⛔ 安全策略：执行授权提升必须通过独立人工审批命令执行：`abg p2p-grant trust <peerId>` 或 `abg p2p-grant full-trust`");
     process.exitCode = 1;
     return;
   }
@@ -548,8 +587,16 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
   }
 
   let action: P2PControlAction;
-  if (sub === "observe") {
-    action = { action: "mode_observe" };
+  if (sub === "observe" || sub === "silent" || sub === "mention") {
+    action = { action: "mode_receive", receive: { mode: sub } };
+  } else if (sub === "watch" || sub === "unwatch") {
+    const peerId = rest[1];
+    if (!peerId) {
+      console.error(`缺少 peerId：abg p2p-grant ${sub} <peerId>`);
+      process.exitCode = 1;
+      return;
+    }
+    action = { action: "mode_receive", receive: { mode: sub, peerId } };
   } else if (sub === "full-trust") {
     action = { action: "mode_grant", grant: "full-trust" };
   } else if (sub === "trust") {

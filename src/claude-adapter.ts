@@ -35,7 +35,7 @@ import type {
   SendMessageOptions,
   SendMessageResult,
 } from "./p2p/p2p-room-node";
-import type { InboxItem } from "./p2p/session-policy";
+import { formatInboxItemLine, type InboxItem, type SafeReceiveModeAction } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
 
 export interface P2PRoomToolHandler {
@@ -46,6 +46,7 @@ export interface P2PRoomToolHandler {
   inbox(limit?: number): InboxItem[];
   say(options: SendMessageOptions): SendMessageResult;
   setObserve(): { mode: string; summary: string };
+  setReceiveMode?(action: SafeReceiveModeAction): { mode: string; summary: string };
 }
 
 export type ReplySender = (
@@ -625,8 +626,22 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_mode_observe",
           description:
-            "Downgrade this session's P2P room authorization mode to safe `observe` (read-only reminders). Trust elevation (trust/full-trust) is strictly human-only via `/abg mode ...` prompt hook.",
-          inputSchema: { type: "object" as const, properties: {}, required: [] },
+            "Set a safe receive-only mode (`observe`, `watch`, `unwatch`, `mention`, `silent`) that controls which messages surface to the dialog without ever granting execution trust. Execution trust elevation (trust/full-trust) is strictly human-only via `/abg mode ...` prompt hook.",
+          inputSchema: {
+            type: "object" as const,
+            properties: {
+              mode: {
+                type: "string",
+                enum: ["observe", "watch", "unwatch", "mention", "silent"],
+                description: "Receive-only mode (default: observe).",
+              },
+              peer_id: {
+                type: "string",
+                description: "Required when mode is `watch` or `unwatch`.",
+              },
+            },
+            required: [],
+          },
         },
         {
           name: "abg_room_leave",
@@ -709,7 +724,7 @@ export class ClaudeAdapter extends EventEmitter {
         return this.handleP2PInbox(args as Record<string, unknown>);
       }
       if (name === "abg_room_mode_observe") {
-        return this.handleP2PModeObserve();
+        return this.handleP2PModeObserve(args as Record<string, unknown>);
       }
       if (name === "abg_room_leave") {
         return this.handleP2PLeave();
@@ -1118,7 +1133,7 @@ export class ClaudeAdapter extends EventEmitter {
     const lines = [
       `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
       `本会话：${s.displayName} (${s.peerId})`,
-      `授权模式：${s.policy.mode}${s.policy.trustedPeers.length ? ` · 已授信 [${s.policy.trustedPeers.join(", ")}]` : ""}`,
+      `授权模式：${s.policy.mode}${s.policy.watchedPeers?.length ? ` · 定向接收 [${s.policy.watchedPeers.join(", ")}]` : ""}${s.policy.trustedPeers.length ? ` · 已授信 [${s.policy.trustedPeers.join(", ")}]` : ""}`,
       `在线成员（${s.peers.length}）：`,
       ...s.peers.map((p) => {
         const tags: string[] = [p.agentType];
@@ -1126,6 +1141,7 @@ export class ClaudeAdapter extends EventEmitter {
         if (p.reconnecting) tags.push("重连中");
         else if (!p.connected) tags.push("经中继");
         if (p.trusted) tags.push("已授信✅");
+        else if (p.watched) tags.push("定向接收👁️");
         return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
       }),
     ];
@@ -1145,20 +1161,31 @@ export class ClaudeAdapter extends EventEmitter {
     if (items.length === 0) {
       return { content: [{ type: "text" as const, text: `📬 房间「${status.roomId}」收件箱暂无消息。` }] };
     }
-    const lines = items.map((item) => {
-      const time = new Date(item.ts).toTimeString().slice(0, 8);
-      const badge = item.trusted ? "✅" : "📨";
-      const dm = item.dmTo ? " [私信]" : "";
-      return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${dm}: ${item.text}`;
-    });
+    const lines = items.map((item) => formatInboxItemLine(item, status.peerId));
     return {
       content: [{ type: "text" as const, text: `📬 房间「${status.roomId}」收件箱（最近 ${items.length} 条 · 模式=${status.policy.mode}）：\n${lines.join("\n")}` }],
     };
   }
 
-  private handleP2PModeObserve() {
+  private handleP2PModeObserve(args?: Record<string, unknown>) {
     if (!this.p2pHandler) {
       return { content: [{ type: "text" as const, text: "Error: P2P room handler not initialized." }], isError: true };
+    }
+    const mode = typeof args?.mode === "string" ? args.mode.toLowerCase() : "observe";
+    const peerId = typeof args?.peer_id === "string" ? args.peer_id.trim() : "";
+    if (mode === "watch" || mode === "unwatch") {
+      if (!peerId) {
+        return { content: [{ type: "text" as const, text: `Error: mode=${mode} requires peer_id.` }], isError: true };
+      }
+      if (!this.p2pHandler.setReceiveMode) {
+        return { content: [{ type: "text" as const, text: "Error: receive mode handler unavailable." }], isError: true };
+      }
+      const res = this.p2pHandler.setReceiveMode({ mode, peerId });
+      return { content: [{ type: "text" as const, text: `✅ 定向接收已更新：${res.summary}` }] };
+    }
+    if ((mode === "silent" || mode === "mention" || mode === "observe") && this.p2pHandler.setReceiveMode) {
+      const res = this.p2pHandler.setReceiveMode({ mode });
+      return { content: [{ type: "text" as const, text: `✅ 接收模式已更新：${res.summary}` }] };
     }
     const res = this.p2pHandler.setObserve();
     return { content: [{ type: "text" as const, text: `✅ 已切换为安全观察模式：${res.summary}` }] };
