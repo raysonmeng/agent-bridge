@@ -1,0 +1,708 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import type { ServerWebSocket } from "bun";
+import { atomicWriteJson } from "../atomic-json";
+import { isAllowedWsUpgrade, wsOriginRejectedResponse } from "../ws-origin-guard";
+import { p2pRuntimeRoot } from "./mode-grant";
+import {
+  CLOSE_CODE_AUTH_FAILED,
+  CLOSE_CODE_ROOM_MISMATCH,
+  DEFAULT_P2P_GATEWAY_PORT,
+  P2P_PROTO_VERSION,
+  buildRoomRoutePath,
+  collectLanEndpoints,
+  parseRoomRoutePath,
+  type P2PAgentType,
+  type P2PFrame,
+} from "./protocol";
+
+export interface GatewayRecord {
+  version: 1;
+  pid: number;
+  lanPort: number;
+  controlPort: number;
+  controlSecret: string;
+  startedAt: number;
+}
+
+export interface GatewayInboundSocket {
+  remoteIp: string;
+  send: (raw: string) => boolean;
+  close: (code?: number, reason?: string) => void;
+}
+
+export interface InProcessRouteTarget {
+  kind: "in-process";
+  roomId: string;
+  peerId: string;
+  locked: boolean;
+  registeredAt: number;
+  onAttach: (connId: number, sock: GatewayInboundSocket) => void;
+  onMessage: (connId: number, raw: string) => void;
+  onClose: (connId: number, code: number) => void;
+}
+
+export interface LoopbackProxyTarget {
+  kind: "loopback-proxy";
+  roomId: string;
+  peerId: string;
+  locked: boolean;
+  loopbackUrl: string;
+  ownerPid: number;
+  registeredAt: number;
+}
+
+export type GatewayRouteTarget = InProcessRouteTarget | LoopbackProxyTarget;
+
+export interface GatewaySocketData {
+  connId: number;
+  remoteIp: string;
+  /** Pre-resolved route from URL `/r/<roomId>/<peerId>`, or null when legacy client connects to `/`. */
+  route: { roomId: string; peerId: string } | null;
+  attachedTarget: InProcessRouteTarget | null;
+  proxyUpstream: WebSocket | null;
+  proxyBuffer: string[];
+  proxyReady: boolean;
+  authenticated: boolean;
+  handshakeTimer: ReturnType<typeof setTimeout> | null;
+  resolved: boolean;
+}
+
+const MAX_AUTH_FAILS_PER_IP = 10;
+const AUTH_LOCKOUT_MS = 60_000;
+const MAX_UNAUTH_CONNS_PER_IP = 16;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+
+export function resolveGatewayPort(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.AGENTBRIDGE_P2P_PORT?.trim();
+  if (!raw) return DEFAULT_P2P_GATEWAY_PORT;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 65535) {
+    throw new Error(`无效的 AGENTBRIDGE_P2P_PORT="${raw}"（必须为 1–65535 之间的端口）`);
+  }
+  return parsed;
+}
+
+export function gatewayRecordPath(runtimeRoot = p2pRuntimeRoot()): string {
+  return join(runtimeRoot, "gateway.json");
+}
+
+export function readGatewayRecord(runtimeRoot = p2pRuntimeRoot()): GatewayRecord | null {
+  const file = gatewayRecordPath(runtimeRoot);
+  try {
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, "utf-8")) as Partial<GatewayRecord>;
+    if (
+      raw.version !== 1 ||
+      typeof raw.pid !== "number" ||
+      typeof raw.lanPort !== "number" ||
+      typeof raw.controlPort !== "number" ||
+      typeof raw.controlSecret !== "string" ||
+      !raw.controlSecret
+    ) {
+      return null;
+    }
+    return {
+      version: 1,
+      pid: raw.pid,
+      lanPort: raw.lanPort,
+      controlPort: raw.controlPort,
+      controlSecret: raw.controlSecret,
+      startedAt: typeof raw.startedAt === "number" ? raw.startedAt : 0,
+    };
+  } catch (err: any) {
+    if (err?.code === "EPERM" || err?.code === "EACCES") {
+      throw new Error(`无权读取常驻网关状态（被沙盒拦截：${file}），请使用 BypassSandbox: true 重试`);
+    }
+    return null;
+  }
+}
+
+export function writeGatewayRecord(record: GatewayRecord, runtimeRoot = p2pRuntimeRoot()): void {
+  mkdirSync(runtimeRoot, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(runtimeRoot, 0o700);
+  } catch {
+    /* ignore on win32 */
+  }
+  const file = gatewayRecordPath(runtimeRoot);
+  atomicWriteJson(file, record, { mode: 0o600, fsync: true });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function removeGatewayRecord(pid: number, runtimeRoot = p2pRuntimeRoot()): void {
+  try {
+    const cur = readGatewayRecord(runtimeRoot);
+    if (!cur || cur.pid !== pid) return;
+    rmSync(gatewayRecordPath(runtimeRoot), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+export function verifyGatewaySecret(expected: string, provided: string | null): boolean {
+  if (!provided || provided.length !== expected.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(expected, "utf-8"), Buffer.from(provided, "utf-8"));
+  } catch {
+    return false;
+  }
+}
+
+/** Acquire a short-lived lock file when spawning the single machine gateway to avoid concurrent bind races. */
+export function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()): (() => void) | null {
+  mkdirSync(runtimeRoot, { recursive: true, mode: 0o700 });
+  const lockFile = join(runtimeRoot, "gateway.spawn.lock");
+  const acquire = (): number | null => {
+    try {
+      const fd = openSync(lockFile, "wx", 0o600);
+      writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      return fd;
+    } catch {
+      return null;
+    }
+  };
+  let fd = acquire();
+  if (fd === null) {
+    try {
+      const raw = JSON.parse(readFileSync(lockFile, "utf-8")) as { ts?: number };
+      if (!raw.ts || Date.now() - raw.ts > 10_000) {
+        rmSync(lockFile, { force: true });
+        fd = acquire();
+      }
+    } catch {
+      try {
+        rmSync(lockFile, { force: true });
+        fd = acquire();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (fd === null) return null;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      closeSync(fd!);
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(lockFile, { force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+}
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost";
+}
+
+/**
+ * Single-Port P2P WebSocket Router (L4 path-routed demultiplexer + legacy hello.roomId fallback).
+ *
+ * Binds ONE external TCP/WebSocket port for the entire machine (default 0.0.0.0:18765):
+ *  - Path-addressed clients (`ws://<ip>:18765/r/<roomId>/<peerId>`) are routed deterministically
+ *    to either an in-process `P2PRoomNode` (Antigravity / CLI) or a loopback proxy target
+ *    (Claude MCP bridge / Codex daemon) without ever inspecting or holding room secrets.
+ *  - Legacy clients connecting to root `/` without a path have their first `hello` frame peeked
+ *    for `roomId` and are deterministically routed to the earliest-registered live node in that room.
+ *  - Enforces WebSocket Origin guard (CSWSH defense), per-IP unauthenticated connection caps,
+ *    per-IP handshake deadline (10s), and gateway-level auth-failure throttling.
+ */
+export class P2PPortRouter {
+  private server: ReturnType<typeof Bun.serve<GatewaySocketData>> | null = null;
+  private readonly bindHost: string;
+  private readonly requestedPort: number;
+  private readonly log: (msg: string) => void;
+  private nextConnId = 0;
+
+  /** Primary route index: `${roomId}\0${peerId}` -> target */
+  private readonly routes = new Map<string, GatewayRouteTarget>();
+  /** Room index: roomId -> ordered peerIds (deterministic registration order) */
+  private readonly roomPeers = new Map<string, string[]>();
+  /** Per-IP active unauthenticated connection counter */
+  private readonly unauthByIp = new Map<string, number>();
+  /** Per-IP auth failure throttle (especially important for proxied loopback targets) */
+  private readonly authThrottle = new Map<string, { fails: number; until: number }>();
+
+  constructor(opts: { bindHost?: string; port?: number; log?: (msg: string) => void } = {}) {
+    this.bindHost = opts.bindHost ?? "0.0.0.0";
+    this.requestedPort = opts.port ?? DEFAULT_P2P_GATEWAY_PORT;
+    this.log = opts.log ?? (() => {});
+  }
+
+  get port(): number {
+    return this.server?.port ?? 0;
+  }
+
+  get running(): boolean {
+    return this.server !== null;
+  }
+
+  get routeCount(): number {
+    return this.routes.size;
+  }
+
+  start(): number {
+    if (this.server) return this.server.port!;
+    const self = this;
+    try {
+      this.server = Bun.serve<GatewaySocketData>({
+        hostname: this.bindHost,
+        port: this.requestedPort,
+        fetch(req, srv) {
+          const url = new URL(req.url);
+          if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+            if (!isAllowedWsUpgrade(req)) {
+              return wsOriginRejectedResponse();
+            }
+            const remoteIp = srv.requestIP(req)?.address ?? "unknown";
+            const throttle = self.authThrottle.get(remoteIp);
+            if (throttle && throttle.until > Date.now()) {
+              return new Response("Too Many Auth Failures", { status: 429 });
+            }
+            const curUnauth = self.unauthByIp.get(remoteIp) ?? 0;
+            if (curUnauth >= MAX_UNAUTH_CONNS_PER_IP) {
+              return new Response("Too Many Concurrent Handshakes", { status: 429 });
+            }
+            const route = parseRoomRoutePath(url.pathname);
+            if (
+              srv.upgrade(req, {
+                data: {
+                  connId: ++self.nextConnId,
+                  remoteIp,
+                  route,
+                  attachedTarget: null,
+                  proxyUpstream: null,
+                  proxyBuffer: [],
+                  proxyReady: false,
+                  authenticated: false,
+                  handshakeTimer: null,
+                  resolved: false,
+                },
+              })
+            ) {
+              return undefined;
+            }
+          }
+          return new Response("AgentBridge P2P Gateway", { status: 200 });
+        },
+        websocket: {
+          open(ws) {
+            self.handleOpen(ws);
+          },
+          message(ws, raw) {
+            const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf-8");
+            self.handleMessage(ws, text);
+          },
+          close(ws, code) {
+            self.handleClose(ws, code);
+          },
+        },
+      });
+    } catch (err: any) {
+      const code = err?.code ?? "";
+      if (code === "EADDRINUSE" || String(err).includes("EADDRINUSE") || String(err).includes("in use")) {
+        throw new Error(
+          `P2P 常驻网关端口 ${this.requestedPort} 已被其他进程占用。请关闭占用该端口的程序，或设置环境变量 AGENTBRIDGE_P2P_PORT=<其他端口> 后重试。`,
+        );
+      }
+      throw err;
+    }
+    return this.server.port!;
+  }
+
+  async stop(): Promise<void> {
+    const srv = this.server;
+    this.server = null;
+    this.routes.clear();
+    this.roomPeers.clear();
+    this.unauthByIp.clear();
+    if (srv) {
+      await Promise.race([
+        Promise.resolve(srv.stop(true)).catch(() => {}),
+        new Promise<void>((r) => setTimeout(r, 500)),
+      ]);
+    }
+  }
+
+  private routeKey(roomId: string, peerId: string): string {
+    return `${roomId}\0${peerId}`;
+  }
+
+  registerTarget(target: GatewayRouteTarget): void {
+    const key = this.routeKey(target.roomId, target.peerId);
+    this.routes.set(key, target);
+    let list = this.roomPeers.get(target.roomId);
+    if (!list) {
+      list = [];
+      this.roomPeers.set(target.roomId, list);
+    }
+    if (!list.includes(target.peerId)) {
+      list.push(target.peerId);
+    }
+  }
+
+  unregisterTarget(roomId: string, peerId: string): void {
+    const key = this.routeKey(roomId, peerId);
+    this.routes.delete(key);
+    const list = this.roomPeers.get(roomId);
+    if (list) {
+      const idx = list.indexOf(peerId);
+      if (idx !== -1) list.splice(idx, 1);
+      if (list.length === 0) this.roomPeers.delete(roomId);
+    }
+  }
+
+  endpointsFor(roomId: string, peerId: string): string[] {
+    if (!this.server) return [];
+    const path = buildRoomRoutePath(roomId, peerId);
+    return collectLanEndpoints(this.server.port!, {
+      includeLoopback: true,
+      bindHost: this.bindHost === "0.0.0.0" || this.bindHost === "::" ? undefined : this.bindHost,
+      path,
+    });
+  }
+
+  loopbackUrlFor(roomId: string, peerId: string): string {
+    const port = this.server?.port ?? this.requestedPort;
+    return `ws://127.0.0.1:${port}${buildRoomRoutePath(roomId, peerId)}`;
+  }
+
+  /** List all live rooms currently served by this gateway (deterministic order). */
+  listRooms(): Array<{
+    roomId: string;
+    peerId: string;
+    peerCount: number;
+    locked: boolean;
+    loopbackUrl: string;
+    endpoints: string[];
+  }> {
+    const out: Array<{
+      roomId: string;
+      peerId: string;
+      peerCount: number;
+      locked: boolean;
+      loopbackUrl: string;
+      endpoints: string[];
+    }> = [];
+    for (const [roomId, peers] of this.roomPeers.entries()) {
+      const firstId = peers[0];
+      if (!firstId) continue;
+      const target = this.routes.get(this.routeKey(roomId, firstId));
+      if (!target) continue;
+      out.push({
+        roomId,
+        peerId: target.peerId,
+        peerCount: peers.length,
+        locked: target.locked,
+        loopbackUrl: this.loopbackUrlFor(roomId, target.peerId),
+        endpoints: this.endpointsFor(roomId, target.peerId),
+      });
+    }
+    return out.sort((a, b) => a.roomId.localeCompare(b.roomId));
+  }
+
+  /** List all other live targets in the same room (for instant zero-config local discovery). */
+  findLocalSeedsForRoom(roomId: string, excludePeerId?: string): Array<{ peerId: string; loopbackUrl: string; locked: boolean }> {
+    const peers = this.roomPeers.get(roomId);
+    if (!peers || peers.length === 0) return [];
+    const out: Array<{ peerId: string; loopbackUrl: string; locked: boolean }> = [];
+    for (const pid of peers) {
+      if (excludePeerId && pid === excludePeerId) continue;
+      const target = this.routes.get(this.routeKey(roomId, pid));
+      if (!target) continue;
+      out.push({
+        peerId: target.peerId,
+        loopbackUrl: this.loopbackUrlFor(roomId, target.peerId),
+        locked: target.locked,
+      });
+    }
+    return out;
+  }
+
+  private lookupTarget(roomId: string, peerId?: string): GatewayRouteTarget | null {
+    if (peerId) {
+      return this.routes.get(this.routeKey(roomId, peerId)) ?? null;
+    }
+    const list = this.roomPeers.get(roomId);
+    if (!list || list.length === 0) return null;
+    // Deterministic earliest-registered peer in room
+    for (const pid of list) {
+      const t = this.routes.get(this.routeKey(roomId, pid));
+      if (t) return t;
+    }
+    return null;
+  }
+
+  private markAuthenticated(ws: ServerWebSocket<GatewaySocketData>): void {
+    if (ws.data.authenticated) return;
+    ws.data.authenticated = true;
+    if (ws.data.handshakeTimer) {
+      clearTimeout(ws.data.handshakeTimer);
+      ws.data.handshakeTimer = null;
+    }
+    const cur = this.unauthByIp.get(ws.data.remoteIp) ?? 0;
+    if (cur <= 1) this.unauthByIp.delete(ws.data.remoteIp);
+    else this.unauthByIp.set(ws.data.remoteIp, cur - 1);
+  }
+
+  private recordAuthFailure(ip: string): void {
+    if (isLoopbackIp(ip)) return;
+    const now = Date.now();
+    const cur = this.authThrottle.get(ip);
+    const fails = cur && cur.until > now ? cur.fails + 1 : 1;
+    const until = fails >= MAX_AUTH_FAILS_PER_IP ? now + AUTH_LOCKOUT_MS : now + 10_000;
+    this.authThrottle.set(ip, { fails, until });
+    if (this.authThrottle.size > 1000) {
+      const oldest = this.authThrottle.keys().next().value;
+      if (oldest !== undefined) this.authThrottle.delete(oldest);
+    }
+  }
+
+  private handleOpen(ws: ServerWebSocket<GatewaySocketData>): void {
+    const ip = ws.data.remoteIp;
+    this.unauthByIp.set(ip, (this.unauthByIp.get(ip) ?? 0) + 1);
+    ws.data.handshakeTimer = setTimeout(() => {
+      if (!ws.data.authenticated) {
+        try {
+          ws.send(JSON.stringify({ type: "auth_error", code: "bad_frame", reason: "握手超时" }));
+          ws.close(CLOSE_CODE_AUTH_FAILED, "handshake_timeout");
+        } catch {
+          /* ignore */
+        }
+      }
+    }, HANDSHAKE_TIMEOUT_MS);
+
+    // If URL already specified `/r/<roomId>/<peerId>`, attach eagerly
+    if (ws.data.route) {
+      const target = this.lookupTarget(ws.data.route.roomId, ws.data.route.peerId);
+      if (!target) {
+        this.sendErrorAndClose(ws, "room_mismatch", "目标房间或节点不在线", CLOSE_CODE_ROOM_MISMATCH);
+        return;
+      }
+      this.attachToTarget(ws, target);
+    }
+  }
+
+  private handleMessage(ws: ServerWebSocket<GatewaySocketData>, raw: string): void {
+    // Reject non-loopback `__probe__` attempts before routing
+    if (!ws.data.authenticated && !isLoopbackIp(ws.data.remoteIp)) {
+      try {
+        const peek = JSON.parse(raw) as { type?: string; peer?: { peerId?: string } };
+        if (peek.type === "hello" && peek.peer?.peerId === "__probe__") {
+          this.sendErrorAndClose(ws, "bad_frame", "禁止外部探测", CLOSE_CODE_AUTH_FAILED);
+          return;
+        }
+      } catch {
+        /* let target handle bad JSON */
+      }
+    }
+
+    // Legacy root path `/`: peek first `hello` frame to find `roomId`
+    if (!ws.data.resolved) {
+      let frame: Partial<P2PFrame> & { roomId?: string; proto?: number };
+      try {
+        frame = JSON.parse(raw) as Partial<P2PFrame> & { roomId?: string; proto?: number };
+      } catch {
+        this.sendErrorAndClose(ws, "bad_frame", "invalid JSON", CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+      if (frame.type !== "hello" || frame.proto !== P2P_PROTO_VERSION || typeof frame.roomId !== "string" || !frame.roomId) {
+        this.sendErrorAndClose(ws, "bad_frame", "expected hello v1", CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+      const target = this.lookupTarget(frame.roomId);
+      if (!target) {
+        this.sendErrorAndClose(ws, "room_mismatch", "目标房间不在线或不存在", CLOSE_CODE_ROOM_MISMATCH);
+        return;
+      }
+      this.attachToTarget(ws, target);
+    }
+
+    if (ws.data.attachedTarget) {
+      ws.data.attachedTarget.onMessage(ws.data.connId, raw);
+      return;
+    }
+
+    if (ws.data.proxyUpstream) {
+      if (ws.data.proxyReady && ws.data.proxyUpstream.readyState === WebSocket.OPEN) {
+        try {
+          ws.data.proxyUpstream.send(raw);
+        } catch {
+          try {
+            ws.close(1011, "upstream_send_failed");
+          } catch {
+            /* ignore */
+          }
+        }
+      } else {
+        if (ws.data.proxyBuffer.length < 16) {
+          ws.data.proxyBuffer.push(raw);
+        }
+      }
+    }
+  }
+
+  private attachToTarget(ws: ServerWebSocket<GatewaySocketData>, target: GatewayRouteTarget): void {
+    ws.data.resolved = true;
+    if (target.kind === "in-process") {
+      ws.data.attachedTarget = target;
+      const self = this;
+      const sock: GatewayInboundSocket = {
+        remoteIp: ws.data.remoteIp,
+        send(raw: string): boolean {
+          self.inspectOutboundAuthFrame(ws, raw);
+          try {
+            return ws.send(raw) !== 0;
+          } catch {
+            return false;
+          }
+        },
+        close(code?: number, reason?: string): void {
+          try {
+            ws.close(code, reason);
+          } catch {
+            /* ignore */
+          }
+        },
+      };
+      target.onAttach(ws.data.connId, sock);
+      return;
+    }
+
+    // Loopback proxy for external host processes (Claude bridge / Codex daemon)
+    let upstream: WebSocket;
+    try {
+      upstream = new WebSocket(target.loopbackUrl);
+    } catch {
+      this.sendErrorAndClose(ws, "room_mismatch", "目标本机节点不可达", CLOSE_CODE_ROOM_MISMATCH);
+      return;
+    }
+    ws.data.proxyUpstream = upstream;
+
+    upstream.onopen = () => {
+      ws.data.proxyReady = true;
+      for (const buffered of ws.data.proxyBuffer.splice(0)) {
+        try {
+          upstream.send(buffered);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    upstream.onmessage = (ev) => {
+      const msg = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data as ArrayBuffer).toString("utf-8");
+      this.inspectOutboundAuthFrame(ws, msg);
+      try {
+        ws.send(msg);
+      } catch {
+        try {
+          upstream.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    upstream.onerror = () => {
+      // If upstream loopback listener died before handshake finished, return explicit auth_error immediately
+      if (!ws.data.authenticated) {
+        this.sendErrorAndClose(ws, "room_mismatch", "目标本机节点已离线", CLOSE_CODE_ROOM_MISMATCH);
+        return;
+      }
+      try {
+        ws.close(1011, "upstream_error");
+      } catch {
+        /* ignore */
+      }
+    };
+
+    upstream.onclose = (ev) => {
+      if (ev.code === CLOSE_CODE_AUTH_FAILED) {
+        this.recordAuthFailure(ws.data.remoteIp);
+      }
+      try {
+        ws.close(ev.code || 1000, ev.reason);
+      } catch {
+        /* ignore */
+      }
+    };
+  }
+
+  /** Observe server->client handshake completion/rejection to release unauth slot & track brute force. */
+  private inspectOutboundAuthFrame(ws: ServerWebSocket<GatewaySocketData>, raw: string): void {
+    if (ws.data.authenticated) return;
+    try {
+      const f = JSON.parse(raw) as { type?: string; code?: string };
+      if (f.type === "welcome") {
+        this.markAuthenticated(ws);
+      } else if (f.type === "auth_error" && f.code === "bad_key") {
+        this.recordAuthFailure(ws.data.remoteIp);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private handleClose(ws: ServerWebSocket<GatewaySocketData>, code: number): void {
+    if (ws.data.handshakeTimer) {
+      clearTimeout(ws.data.handshakeTimer);
+      ws.data.handshakeTimer = null;
+    }
+    if (!ws.data.authenticated) {
+      const cur = this.unauthByIp.get(ws.data.remoteIp) ?? 0;
+      if (cur <= 1) this.unauthByIp.delete(ws.data.remoteIp);
+      else this.unauthByIp.set(ws.data.remoteIp, cur - 1);
+    }
+    if (ws.data.attachedTarget) {
+      ws.data.attachedTarget.onClose(ws.data.connId, code);
+      ws.data.attachedTarget = null;
+    }
+    if (ws.data.proxyUpstream) {
+      try {
+        ws.data.proxyUpstream.close(code || 1000);
+      } catch {
+        /* ignore */
+      }
+      ws.data.proxyUpstream = null;
+    }
+  }
+
+  private sendErrorAndClose(
+    ws: ServerWebSocket<GatewaySocketData>,
+    code: "room_mismatch" | "bad_frame",
+    reason: string,
+    closeCode: number,
+  ): void {
+    try {
+      ws.send(JSON.stringify({ type: "auth_error", code, reason }));
+      ws.close(closeCode, code);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function generateGatewaySecret(): string {
+  return randomBytes(24).toString("hex");
+}
+
+export interface GatewayProxyRegistration {
+  roomId: string;
+  peerId: string;
+  locked: boolean;
+  loopbackUrl: string;
+  ownerPid: number;
+  agentType: P2PAgentType;
+}

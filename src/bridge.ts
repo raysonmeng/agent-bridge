@@ -152,9 +152,12 @@ claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
 // Session-scoped P2P room node (Contracts #1 & #3):
 // Completely decoupled from daemonClient/daemonDisabled so Claude sessions can join,
 // host, invite, chat, and leave P2P rooms even without Codex or a running daemon.
+// Routes through the machine's single-port P2P gateway (loopback proxy) so Claude
+// never opens a per-session external LAN port.
 const p2pNode = new P2PRoomNode({
   agentType: "claude",
   displayName: process.env.AGENTBRIDGE_CLAUDE_NAME || undefined,
+  useExternalGatewayProxy: true,
   log: (msg) => log(`[P2P] ${msg}`),
 });
 
@@ -162,23 +165,25 @@ function applyPendingHumanModeGrant(): void {
   const grant = consumeHumanModeGrant(process.cwd());
   if (!grant) return;
   try {
-    if (grant.action === "silent") {
-      p2pNode.policy.setSilent();
-    } else if (grant.action === "mention") {
-      p2pNode.policy.setMention();
-    } else if (grant.action === "observe") {
-      p2pNode.policy.setObserve();
-    } else if (grant.action === "watch" && grant.peerId) {
-      p2pNode.policy.watchPeer(grant.peerId);
-    } else if (grant.action === "unwatch" && grant.peerId) {
-      p2pNode.policy.unwatchPeer(grant.peerId);
-    } else if (grant.action === "full-trust") {
-      p2pNode.policy.setFullTrust();
-    } else if (grant.action === "trust" && grant.peerId) {
-      p2pNode.policy.grantTrust(grant.peerId);
-    } else if (grant.action === "untrust" && grant.peerId) {
-      p2pNode.policy.revokeTrust(grant.peerId);
-    }
+    p2pNode.commitPolicy((policy) => {
+      if (grant.action === "silent") {
+        policy.setSilent();
+      } else if (grant.action === "mention") {
+        policy.setMention();
+      } else if (grant.action === "observe") {
+        policy.setObserve();
+      } else if (grant.action === "watch" && grant.peerId) {
+        policy.watchPeer(grant.peerId);
+      } else if (grant.action === "unwatch" && grant.peerId) {
+        policy.unwatchPeer(grant.peerId);
+      } else if (grant.action === "full-trust") {
+        policy.setFullTrust();
+      } else if (grant.action === "trust" && grant.peerId) {
+        policy.grantTrust(grant.peerId);
+      } else if (grant.action === "untrust" && grant.peerId) {
+        policy.revokeTrust(grant.peerId);
+      }
+    });
     log(`[P2P] Applied human-authorized mode grant: ${grant.action}${grant.peerId ? ` (${grant.peerId})` : ""}`);
   } catch (err: any) {
     log(`[P2P] Failed to apply human mode grant: ${err?.message ?? err}`);
@@ -229,11 +234,11 @@ claude.setP2PRoomHandler({
     return p2pNode.send(options);
   },
   setObserve: () => {
-    p2pNode.policy.setObserve();
+    p2pNode.commitPolicy((p) => p.setObserve());
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
   setReceiveMode: (action) => {
-    p2pNode.policy.applySafeReceiveMode(action);
+    p2pNode.commitPolicy((p) => p.applySafeReceiveMode(action));
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
 });

@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { hostname, networkInterfaces, userInfo } from "node:os";
 
 export const P2P_PROTO_VERSION = 1;
+export const DEFAULT_P2P_GATEWAY_PORT = 18765;
 export const MAX_PEERS_PER_ROOM = 32;
 export const MAX_MESSAGE_CHARS = 4000;
 export const DEFAULT_CHAT_HOP = 2;
@@ -233,13 +234,34 @@ function isLikelyVirtualOrWsl(ifaceName: string, ip: string): boolean {
  * physical LAN IPs (10.x / 192.168.x / other non-virtual) first,
  * virtual/WSL bridges second, loopback appended last when includeLoopback is true.
  */
-export function collectLanEndpoints(port: number, opts: { includeLoopback?: boolean; bindHost?: string } = {}): string[] {
+export function buildRoomRoutePath(roomId: string, peerId: string): string {
+  return `/r/${encodeURIComponent(roomId)}/${encodeURIComponent(peerId)}`;
+}
+
+export function parseRoomRoutePath(pathname: string): { roomId: string; peerId: string } | null {
+  const m = /^\/r\/([^/]+)\/([^/]+)\/?$/.exec(pathname);
+  if (!m) return null;
+  try {
+    const roomId = decodeURIComponent(m[1]!);
+    const peerId = decodeURIComponent(m[2]!);
+    if (!roomId || !peerId) return null;
+    return { roomId, peerId };
+  } catch {
+    return null;
+  }
+}
+
+export function collectLanEndpoints(
+  port: number,
+  opts: { includeLoopback?: boolean; bindHost?: string; path?: string } = {},
+): string[] {
   const physical: string[] = [];
   const secondary: string[] = [];
   const seen = new Set<string>();
+  const suffix = opts.path ? (opts.path.startsWith("/") ? opts.path : `/${opts.path}`) : "";
 
   if (opts.bindHost && opts.bindHost !== "0.0.0.0" && opts.bindHost !== "::") {
-    const url = `ws://${opts.bindHost}:${port}`;
+    const url = `ws://${opts.bindHost}:${port}${suffix}`;
     return [url];
   }
 
@@ -252,9 +274,9 @@ export function collectLanEndpoints(port: number, opts: { includeLoopback?: bool
         if (!ip || isLinkLocal(ip) || seen.has(ip)) continue;
         seen.add(ip);
         if (isLikelyVirtualOrWsl(name, ip)) {
-          secondary.push(`ws://${ip}:${port}`);
+          secondary.push(`ws://${ip}:${port}${suffix}`);
         } else {
-          physical.push(`ws://${ip}:${port}`);
+          physical.push(`ws://${ip}:${port}${suffix}`);
         }
       }
     }
@@ -264,7 +286,7 @@ export function collectLanEndpoints(port: number, opts: { includeLoopback?: bool
 
   const out = [...physical, ...secondary];
   if (opts.includeLoopback !== false) {
-    out.push(`ws://127.0.0.1:${port}`);
+    out.push(`ws://127.0.0.1:${port}${suffix}`);
   }
   return out;
 }

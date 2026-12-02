@@ -1,0 +1,374 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { P2PGatewayServer } from "../p2p/p2p-gateway";
+import { P2PPortRouter } from "../p2p/port-router";
+import { P2PRoomNode, type P2PMessageEvent } from "../p2p/p2p-room-node";
+import { loadRoomSnapshot, snapshotFilePath } from "../p2p/room-snapshot";
+import type { P2PControlAction, P2PControlResponse } from "../p2p/p2p-daemon";
+
+const gateways: P2PGatewayServer[] = [];
+const nodes: P2PRoomNode[] = [];
+const routers: P2PPortRouter[] = [];
+const tempDirs: string[] = [];
+
+function mkTemp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const waitFor = async (cond: () => boolean, timeoutMs = 4000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("waitFor timed out");
+};
+
+async function gwControl(
+  gw: P2PGatewayServer,
+  sessionKey: string,
+  action: P2PControlAction,
+  opts: { agentType?: "agy" | "cli"; grantChannel?: boolean } = {},
+): Promise<P2PControlResponse> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-ABG-Gateway-Secret": gw.secret,
+  };
+  if (opts.grantChannel) {
+    headers["X-ABG-Grant-Channel"] = "p2p-grant";
+  }
+  const res = await fetch(`http://127.0.0.1:${gw.controlPort}/control`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      sessionKey,
+      agentType: opts.agentType ?? "agy",
+      action,
+    }),
+  });
+  return (await res.json()) as P2PControlResponse;
+}
+
+afterEach(async () => {
+  while (nodes.length > 0) await nodes.pop()!.leave().catch(() => {});
+  while (gateways.length > 0) await gateways.pop()!.shutdown("test_cleanup").catch(() => {});
+  while (routers.length > 0) await routers.pop()!.stop().catch(() => {});
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("Single-port P2P Gateway & internal routing", () => {
+  test("multiple sessions in multiple rooms share ONE single external port with zero per-session listeners", async () => {
+    const runtimeRoot = mkTemp("abg-gw-rt-");
+    const snapshotDir = mkTemp("abg-gw-snap-");
+    const indexDir = mkTemp("abg-gw-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+    expect(lanPort).toBeGreaterThan(0);
+
+    // Session 1 creates room-a; Session 2 joins room-a; Session 3 creates room-b — ALL on the SAME lanPort!
+    const r1 = await gwControl(gw, "agy:sess-1", { action: "join", options: { room: "room-a", name: "alice" } });
+    expect(r1.ok).toBe(true);
+    const d1 = r1.data as any;
+    expect(d1.endpoints[0]).toBe(`ws://127.0.0.1:${lanPort}/r/room-a/${encodeURIComponent(d1.peerId)}`);
+
+    const r2 = await gwControl(gw, "agy:sess-2", {
+      action: "join",
+      options: { room: "room-a", key: d1.key, name: "bob" },
+    });
+    expect(r2.ok).toBe(true);
+    const d2 = r2.data as any;
+    expect(d2.discoveredLocal).toBe(true);
+    expect(d2.endpoints[0]).toBe(`ws://127.0.0.1:${lanPort}/r/room-a/${encodeURIComponent(d2.peerId)}`);
+    expect(d2.peers.length).toBe(2);
+
+    const r3 = await gwControl(gw, "agy:sess-3", {
+      action: "join",
+      options: { room: "room-b", public: true, name: "carol" },
+    });
+    expect(r3.ok).toBe(true);
+    const d3 = r3.data as any;
+    expect(d3.endpoints[0]).toBe(`ws://127.0.0.1:${lanPort}/r/room-b/${encodeURIComponent(d3.peerId)}`);
+
+    // External remote peer connects to room-a via the SAME single lanPort (path-routed)
+    const extA = new P2PRoomNode({ agentType: "claude", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(extA);
+    const extJoined = await extA.join({ room: "room-a", peer: d1.endpoints[0], key: d1.key, name: "ext-claude" });
+    expect(extJoined.peers.length).toBeGreaterThanOrEqual(2);
+
+    // Wait for mesh convergence between extA, sess-1, and sess-2
+    await waitFor(() => extA.getStatus().peers.length === 3);
+
+    // Verify targeted DM from extA reaches sess-2 without leaking into sess-1 or room-b
+    extA.send({ text: "hello bob only", dmTo: d2.peerId });
+    await waitFor(async () => {
+      // sync check via inbox below
+      return true;
+    });
+    await new Promise((r) => setTimeout(r, 150));
+
+    const inbox1 = (await gwControl(gw, "agy:sess-1", { action: "inbox", limit: 10 })).data as any;
+    const inbox2 = (await gwControl(gw, "agy:sess-2", { action: "inbox", limit: 10 })).data as any;
+    const inbox3 = (await gwControl(gw, "agy:sess-3", { action: "inbox", limit: 10 })).data as any;
+    expect(inbox2.items.some((m: any) => m.text === "hello bob only")).toBe(true);
+    expect(inbox1.items.some((m: any) => m.text === "hello bob only")).toBe(false);
+    expect(inbox3.items.length).toBe(0);
+
+    // Legacy client without path (`ws://127.0.0.1:<lanPort>`) connects to room-b via hello.roomId routing
+    const legacyClient = new P2PRoomNode({ agentType: "cli", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(legacyClient);
+    const legacyJoin = await legacyClient.join({
+      room: "room-b",
+      peer: `ws://127.0.0.1:${lanPort}`,
+      name: "legacy-node",
+    });
+    expect(legacyJoin.peers.length).toBe(2);
+    expect(legacyJoin.peers.some((p) => p.peerId === d3.peerId)).toBe(true);
+
+    // Non-existent path target fails immediately with room_mismatch instead of hanging
+    const badPath = new P2PRoomNode({ agentType: "cli", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(badPath);
+    await expect(
+      badPath.join({
+        room: "room-a",
+        peer: `ws://127.0.0.1:${lanPort}/r/room-a/nonexistent-peer-9999`,
+        key: d1.key,
+        timeoutMs: 2000,
+      }),
+    ).rejects.toThrow();
+  });
+
+  test("external loopback proxy route (Claude/Codex host) exposes single gateway port and forwards end-to-end", async () => {
+    const runtimeRoot = mkTemp("abg-gw-proxy-rt-");
+    const snapshotDir = mkTemp("abg-gw-proxy-snap-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    // External host node (e.g. Claude MCP bridge) binds ONLY loopback and proxies via the gateway
+    const claudeNode = new P2PRoomNode({
+      agentType: "claude",
+      useExternalGatewayProxy: true,
+      gatewayRuntimeRoot: runtimeRoot,
+      enableLocalIndex: false,
+    });
+    nodes.push(claudeNode);
+    const resClaude = await claudeNode.join({ room: "proxy-room", name: "claude-host" });
+    // Advertised endpoint MUST use the single gateway lanPort, not a random session port
+    expect(resClaude.endpoints[0]).toBe(`ws://127.0.0.1:${lanPort}/r/proxy-room/${encodeURIComponent(resClaude.peerId)}`);
+
+    // Remote peer connects via gateway lanPort and chats end-to-end with Claude
+    const remote = new P2PRoomNode({ agentType: "codex", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(remote);
+    const received: P2PMessageEvent[] = [];
+    claudeNode.on("message", (ev: P2PMessageEvent) => received.push(ev));
+
+    await remote.join({ room: "proxy-room", peer: resClaude.endpoints[0], key: resClaude.key!, name: "remote-codex" });
+    remote.send({ text: "proxied via single port!" });
+    await waitFor(() => received.length === 1);
+    expect(received[0]!.item.text).toBe("proxied via single port!");
+  });
+
+  test("port conflict on fixed gateway port throws explicit error without silent random fallback", async () => {
+    const blocker = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("other service");
+      },
+    });
+    try {
+      const router = new P2PPortRouter({ bindHost: "127.0.0.1", port: blocker.port! });
+      routers.push(router);
+      expect(() => router.start()).toThrow(/已被其他进程占用/);
+    } finally {
+      blocker.stop(true);
+    }
+  });
+});
+
+describe("Restart persistence with exact authorization restoration", () => {
+  test("gateway restart restores room, peerId, exact authorization (full-trust / trust / watch), inbox, and reconnects peers", async () => {
+    const runtimeRoot = mkTemp("abg-persist-rt-");
+    const snapshotDir = mkTemp("abg-persist-snap-");
+    const indexDir = mkTemp("abg-persist-idx-");
+
+    // External peer that stays online across the gateway restart
+    const remote = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      reconnectGraceMs: 10_000,
+    });
+    nodes.push(remote);
+    const resRemote = await remote.join({ room: "persist-room", name: "remote-peer" });
+
+    // Start Gateway #1
+    const gw1 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      log: () => {},
+    });
+    gateways.push(gw1);
+    const { lanPort } = await gw1.start();
+
+    // Session A joins and elevates to full-trust
+    const joinA = await gwControl(gw1, "agy:conv-a", {
+      action: "join",
+      options: { room: "persist-room", peer: resRemote.endpoints[0]!, key: resRemote.key!, name: "sess-a" },
+    });
+    expect(joinA.ok).toBe(true);
+    const peerA = (joinA.data as any).peerId as string;
+
+    const grantA = await gwControl(
+      gw1,
+      "agy:conv-a",
+      { action: "mode_grant", grant: "full-trust" },
+      { grantChannel: true },
+    );
+    expect(grantA.ok).toBe(true);
+
+    // Session B joins same room and sets targeted trust(remote) + watch(peerA)
+    const joinB = await gwControl(gw1, "agy:conv-b", {
+      action: "join",
+      options: { room: "persist-room", key: resRemote.key!, name: "sess-b" },
+    });
+    expect(joinB.ok).toBe(true);
+    const peerB = (joinB.data as any).peerId as string;
+
+    expect(
+      (await gwControl(gw1, "agy:conv-b", { action: "mode_receive", receive: { mode: "watch", peerId: peerA } })).ok,
+    ).toBe(true);
+    expect(
+      (
+        await gwControl(
+          gw1,
+          "agy:conv-b",
+          { action: "mode_grant", grant: "trust", peerId: resRemote.peerId },
+          { grantChannel: true },
+        )
+      ).ok,
+    ).toBe(true);
+
+    // Send a message from remote so inbox gets populated & persisted
+    remote.send({ text: "before-restart-msg" });
+    await waitFor(async () => true);
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Gracefully suspend/shutdown Gateway #1 (simulates process/machine restart)
+    await gw1.shutdown("simulated_restart");
+    gateways.pop();
+
+    // Start Gateway #2 on the same fixed port & snapshotDir
+    const gw2 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      log: () => {},
+    });
+    gateways.push(gw2);
+    const started2 = await gw2.start();
+    expect(started2.restoredCount).toBe(2);
+
+    // Verify Session A restored exact peerId, room, full-trust authorization, and inbox
+    const statusA = (await gwControl(gw2, "agy:conv-a", { action: "status" })).data as any;
+    expect(statusA.active).toBe(true);
+    expect(statusA.roomId).toBe("persist-room");
+    expect(statusA.peerId).toBe(peerA);
+    expect(statusA.policy.mode).toBe("full-trust");
+
+    // Verify Session B restored exact targeted trust + watch lists
+    const statusB = (await gwControl(gw2, "agy:conv-b", { action: "status" })).data as any;
+    expect(statusB.active).toBe(true);
+    expect(statusB.peerId).toBe(peerB);
+    expect(statusB.policy.mode).toBe("trust");
+    expect(statusB.policy.trustedPeers).toContain(resRemote.peerId);
+    expect(statusB.policy.watchedPeers).toContain(peerA);
+
+    // Verify historical inbox survived restart
+    const inboxA = (await gwControl(gw2, "agy:conv-a", { action: "inbox", limit: 10 })).data as any;
+    expect(inboxA.items.some((i: any) => i.text === "before-restart-msg")).toBe(true);
+
+    // Verify live messaging works immediately after restart and respects restored trust
+    remote.send({ text: "after-restart-live" });
+    await new Promise((r) => setTimeout(r, 200));
+    const inboxA2 = (await gwControl(gw2, "agy:conv-a", { action: "inbox", limit: 10 })).data as any;
+    const afterMsg = inboxA2.items.find((i: any) => i.text === "after-restart-live");
+    expect(afterMsg).toBeDefined();
+    expect(afterMsg.trusted).toBe(true);
+
+    // Explicit `/abg leave` on Session A wipes its snapshot and prevents auto-restore on Gateway #3
+    const leaveA = await gwControl(gw2, "agy:conv-a", { action: "leave" });
+    expect(leaveA.ok).toBe(true);
+    expect(loadRoomSnapshot("agy:conv-a", { dir: snapshotDir })).toBeNull();
+
+    // Explicit untrust on Session B persists immediately
+    const untrustB = await gwControl(
+      gw2,
+      "agy:conv-b",
+      { action: "mode_grant", grant: "untrust", peerId: resRemote.peerId },
+      { grantChannel: true },
+    );
+    expect(untrustB.ok).toBe(true);
+
+    await gw2.shutdown("simulated_restart_2");
+    gateways.pop();
+
+    const gw3 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      log: () => {},
+    });
+    gateways.push(gw3);
+    const started3 = await gw3.start();
+    // Only Session B should restore; Session A explicitly left!
+    expect(started3.restoredCount).toBe(1);
+
+    const statusA3 = (await gwControl(gw3, "agy:conv-a", { action: "status" })).data as any;
+    expect(statusA3.active).toBe(false);
+
+    const statusB3 = (await gwControl(gw3, "agy:conv-b", { action: "status" })).data as any;
+    expect(statusB3.active).toBe(true);
+    expect(statusB3.policy.trustedPeers).not.toContain(resRemote.peerId);
+    expect(statusB3.policy.mode).toBe("watch");
+  });
+
+  test("corrupt snapshot is quarantined instead of crashing or silently losing forensic copy", () => {
+    const snapshotDir = mkTemp("abg-corrupt-snap-");
+    const targetFile = snapshotFilePath("agy:corrupt-session", snapshotDir);
+    writeFileSync(targetFile, "{truncated-json", "utf-8");
+
+    const loaded = loadRoomSnapshot("agy:corrupt-session", { dir: snapshotDir });
+    expect(loaded).toBeNull();
+    const files = readdirSync(snapshotDir);
+    expect(files.some((f) => f.includes(".corrupt."))).toBe(true);
+  });
+});

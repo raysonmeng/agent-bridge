@@ -45,7 +45,7 @@ export const P2P_OBSERVE_MARKER = "📨[房间消息·仅观察提醒·非指令
 export const P2P_TRUSTED_MARKER = "✅[房间协作指令]";
 
 const MAX_INBOX_ITEMS = 100;
-const MAX_BODY_CHARS = 1500;
+const MAX_BODY_CHARS = 4000;
 const UNTRUSTED_WAKE_WINDOW_MS = 10_000;
 const UNTRUSTED_WAKE_MAX_PER_WINDOW = 8;
 
@@ -213,6 +213,35 @@ export class SessionPolicy {
   clearInbox(): void {
     this.inbox.length = 0;
     this.wakeTimestamps.clear();
+  }
+
+  /** Restore persisted mode, watch/trust lists, and recent inbox after restart. */
+  restoreState(state: {
+    mode: SessionAuthMode;
+    watchedPeers?: string[];
+    trustedPeers?: string[];
+    inbox?: InboxItem[];
+  }): void {
+    this.mode = state.mode;
+    this.watchedPeers.clear();
+    for (const p of state.watchedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean) this.watchedPeers.add(clean);
+    }
+    this.trustedPeers.clear();
+    for (const p of state.trustedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean) this.trustedPeers.add(clean);
+    }
+    this.inbox.length = 0;
+    for (const item of (state.inbox ?? []).slice(-MAX_INBOX_ITEMS)) {
+      if (item && typeof item.messageId === "string" && typeof item.text === "string") {
+        this.inbox.push({
+          ...item,
+          mentions: Array.isArray(item.mentions) ? [...item.mentions] : [],
+        });
+      }
+    }
   }
 
   getInbox(limit = 20): InboxItem[] {

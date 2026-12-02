@@ -161,7 +161,7 @@ async function probeTcpLoopback(address: string, timeoutMs = 1500): Promise<bool
  *    (HMAC of `ANTIGRAVITY_CSRF_TOKEN` + `conversationId` for agy, or 0600 secret for CLI).
  *  - `mode_grant` requires an explicit `X-ABG-Grant-Channel: p2p-grant` header sent ONLY by the
  *    separate `abg p2p-grant` command (never by normal `abg p2p` model calls).
- *  - Probes `ANTIGRAVITY_LS_ADDRESS` every 10s; 2 consecutive failures -> automatic `leave()` & exit.
+ *  - Probes `ANTIGRAVITY_LS_ADDRESS` every 10s; 2 consecutive failures -> automatic `suspend()` & exit (preserves snapshot).
  */
 export async function runP2PMicroDaemon(args: string[]): Promise<void> {
   let sessionKey = "";
@@ -195,6 +195,7 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
 
   const node = new P2PRoomNode({
     agentType,
+    snapshotKey: sessionKey,
     log: (m) => console.error(`[abg-p2p-daemon:${sessionKey}] ${m}`),
   });
 
@@ -277,7 +278,7 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
   let lsProbeTimer: ReturnType<typeof setInterval> | null = null;
   let idleTimer: ReturnType<typeof setInterval> | null = null;
 
-  const shutdown = async (reason: string) => {
+  const shutdown = async (reason: string, explicitLeave = false) => {
     if (shuttingDown) return;
     shuttingDown = true;
     if (agyFlushTimer) clearTimeout(agyFlushTimer);
@@ -285,7 +286,12 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
     if (idleTimer) clearInterval(idleTimer);
     agyQueue.length = 0;
     try {
-      await node.leave();
+      // Explicit `/abg leave` deletes the snapshot; process restart/SIGTERM/window close suspends & preserves it
+      if (explicitLeave) {
+        await node.leave();
+      } else {
+        await node.suspend();
+      }
     } catch {
       /* ignore */
     }
@@ -334,7 +340,7 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
           case "leave": {
             const res = await node.leave();
             // After explicit leave, shut down the micro-daemon cleanly so no background listener remains
-            setTimeout(() => void shutdown("explicit_leave"), 50);
+            setTimeout(() => void shutdown("explicit_leave", true), 50);
             return Response.json({ ok: true, data: res });
           }
           case "invite": {
@@ -373,14 +379,14 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
             });
           }
           case "mode_observe": {
-            node.policy.setObserve();
+            node.commitPolicy((p) => p.setObserve());
             return Response.json({
               ok: true,
               data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) },
             });
           }
           case "mode_receive": {
-            node.policy.applySafeReceiveMode(body.receive);
+            node.commitPolicy((p) => p.applySafeReceiveMode(body.receive));
             return Response.json({
               ok: true,
               data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) },
@@ -395,13 +401,13 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
               );
             }
             if (body.grant === "full-trust") {
-              node.policy.setFullTrust();
+              node.commitPolicy((p) => p.setFullTrust());
             } else if (body.grant === "trust") {
               if (!body.peerId) return Response.json({ ok: false, error: "缺少要信任的 peerId" }, { status: 400 });
-              node.policy.grantTrust(body.peerId);
+              node.commitPolicy((p) => p.grantTrust(body.peerId!));
             } else if (body.grant === "untrust") {
               if (!body.peerId) return Response.json({ ok: false, error: "缺少要取消信任的 peerId" }, { status: 400 });
-              node.policy.revokeTrust(body.peerId);
+              node.commitPolicy((p) => p.revokeTrust(body.peerId!));
             }
             return Response.json({
               ok: true,
@@ -420,6 +426,16 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
       }
     },
   });
+
+  // Auto-restore cached room snapshot if this session was previously in a room before restart
+  try {
+    const restored = await node.restore({ timeoutMs: 3_000 });
+    if (restored) {
+      console.error(`[abg-p2p-daemon:${sessionKey}] auto-restored room "${restored.roomId}" (peers=${restored.peers.length})`);
+    }
+  } catch (err) {
+    console.error(`[abg-p2p-daemon:${sessionKey}] auto-restore failed: ${String(err)}`);
+  }
 
   writeSessionRecord({
     sessionKey,

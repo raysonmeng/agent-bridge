@@ -117,6 +117,8 @@ export class CodexP2PManager {
       onWakeMessage: (threadId: string, ev: P2PMessageEvent) => void;
       onClearPending?: () => void;
       log: (msg: string) => void;
+      useExternalGatewayProxy?: boolean;
+      snapshotDir?: string;
     },
   ) {}
 
@@ -133,11 +135,19 @@ export class CodexP2PManager {
     return this.nodes.get(this.activeKey()) ?? null;
   }
 
+  private snapshotKeyForThread(key: string): string | undefined {
+    if (!key || key === PENDING_THREAD_KEY) return undefined;
+    return `codex:${key}`;
+  }
+
   private getOrCreateNode(key: string): P2PRoomNode {
     const existing = this.nodes.get(key);
     if (existing) return existing;
     const node = new P2PRoomNode({
       agentType: "codex",
+      useExternalGatewayProxy: this.deps.useExternalGatewayProxy,
+      snapshotKey: this.snapshotKeyForThread(key),
+      snapshotDir: this.deps.snapshotDir,
       log: (m) => this.deps.log(`[CodexP2P:${key}] ${m}`),
     });
     node.on("message", (ev: P2PMessageEvent) => {
@@ -160,7 +170,7 @@ export class CodexP2PManager {
     return null;
   }
 
-  /** Called on Codex `ready` / `threadChanged`. Preserves same-thread reconnects; leaves old thread on switch. */
+  /** Called on Codex `ready` / `threadChanged`. Preserves same-thread reconnects; suspends old thread on switch and restores new thread's snapshot if any. */
   async handleThreadBound(newThreadId: string): Promise<void> {
     if (!newThreadId) return;
     // Migrate pending node if one was created before threadId was known
@@ -181,8 +191,21 @@ export class CodexP2PManager {
       if (prevNode) {
         this.nodes.delete(prev);
         this.deps.onClearPending?.();
-        await prevNode.leave().catch(() => {});
-        this.deps.log(`[CodexP2P] Thread switched (${prev} -> ${newThreadId}); left previous thread's P2P room`);
+        await prevNode.suspend().catch(() => {});
+        this.deps.log(`[CodexP2P] Thread switched (${prev} -> ${newThreadId}); suspended previous thread's P2P room`);
+      }
+    }
+
+    // Attempt to restore a persisted P2P room snapshot for this exact Codex threadId
+    if (!this.nodes.has(newThreadId)) {
+      const candidate = this.getOrCreateNode(newThreadId);
+      const restored = await candidate.restore({ timeoutMs: 2_500 }).catch(() => null);
+      if (!restored) {
+        this.nodes.delete(newThreadId);
+      } else {
+        this.deps.log(
+          `[CodexP2P] Auto-restored thread ${newThreadId} into room "${restored.roomId}" (mode=${candidate.policy.getMode()})`,
+        );
       }
     }
   }
@@ -193,23 +216,25 @@ export class CodexP2PManager {
     if (!node || !node.active) {
       return { ok: false, summary: "当前 Codex 线程未加入任何 P2P 房间" };
     }
-    if (grant.action === "silent") {
-      node.policy.setSilent();
-    } else if (grant.action === "mention") {
-      node.policy.setMention();
-    } else if (grant.action === "observe") {
-      node.policy.setObserve();
-    } else if (grant.action === "watch" && grant.peerId) {
-      node.policy.watchPeer(grant.peerId);
-    } else if (grant.action === "unwatch" && grant.peerId) {
-      node.policy.unwatchPeer(grant.peerId);
-    } else if (grant.action === "full-trust") {
-      node.policy.setFullTrust();
-    } else if (grant.action === "trust" && grant.peerId) {
-      node.policy.grantTrust(grant.peerId);
-    } else if (grant.action === "untrust" && grant.peerId) {
-      node.policy.revokeTrust(grant.peerId);
-    }
+    node.commitPolicy((policy) => {
+      if (grant.action === "silent") {
+        policy.setSilent();
+      } else if (grant.action === "mention") {
+        policy.setMention();
+      } else if (grant.action === "observe") {
+        policy.setObserve();
+      } else if (grant.action === "watch" && grant.peerId) {
+        policy.watchPeer(grant.peerId);
+      } else if (grant.action === "unwatch" && grant.peerId) {
+        policy.unwatchPeer(grant.peerId);
+      } else if (grant.action === "full-trust") {
+        policy.setFullTrust();
+      } else if (grant.action === "trust" && grant.peerId) {
+        policy.grantTrust(grant.peerId);
+      } else if (grant.action === "untrust" && grant.peerId) {
+        policy.revokeTrust(grant.peerId);
+      }
+    });
     const summary = formatModeSummary(node.policy);
     this.deps.log(`[CodexP2P] Human TUI authorized mode change: ${summary}`);
     return { ok: true, summary };
@@ -294,13 +319,13 @@ export class CodexP2PManager {
         case "mode_observe": {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
-          node.policy.setObserve();
+          node.commitPolicy((p) => p.setObserve());
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
         case "mode_receive": {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
-          node.policy.applySafeReceiveMode(action.receive);
+          node.commitPolicy((p) => p.applySafeReceiveMode(action.receive));
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
         case "mode_grant": {
@@ -309,9 +334,9 @@ export class CodexP2PManager {
           }
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
-          if (action.grant === "full-trust") node.policy.setFullTrust();
-          else if (action.grant === "trust" && action.peerId) node.policy.grantTrust(action.peerId);
-          else if (action.grant === "untrust" && action.peerId) node.policy.revokeTrust(action.peerId);
+          if (action.grant === "full-trust") node.commitPolicy((p) => p.setFullTrust());
+          else if (action.grant === "trust" && action.peerId) node.commitPolicy((p) => p.grantTrust(action.peerId!));
+          else if (action.grant === "untrust" && action.peerId) node.commitPolicy((p) => p.revokeTrust(action.peerId!));
           else return { ok: false, error: "缺少 peerId 参数" };
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
@@ -405,5 +430,12 @@ export class CodexP2PManager {
     const all = [...this.nodes.values()];
     this.nodes.clear();
     await Promise.allSettled(all.map((n) => n.leave()));
+  }
+
+  /** Suspend all thread P2P nodes on daemon shutdown so snapshots & authorization survive daemon restart. */
+  async suspendAll(): Promise<void> {
+    const all = [...this.nodes.values()];
+    this.nodes.clear();
+    await Promise.allSettled(all.map((n) => n.suspend()));
   }
 }

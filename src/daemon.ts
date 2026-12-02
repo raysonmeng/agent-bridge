@@ -1982,14 +1982,17 @@ function shutdown(reason: string, exitCode = 0) {
   controlServer?.stop();
   controlServer = null;
   codex.stop();
-  void codexP2P.stopAll();
   codexP2PInbox.stop();
   codexLocalInbox.stop();
   localChat.stop();
   removePidFile();
   removeStatusFile();
   removeControlToken();
-  process.exit(exitCode);
+  // Persist P2P snapshots & release proxy routes briefly before exit so threads auto-restore after restart
+  const suspendPromise = codexP2P.suspendAll().catch(() => {});
+  void Promise.race([suspendPromise, new Promise<void>((r) => setTimeout(r, 350))]).finally(() => {
+    process.exit(exitCode);
+  });
 }
 
 /**
@@ -2094,6 +2097,7 @@ const codexP2P = new CodexP2PManager({
   onClearPending: () => {
     codexP2PInbox.clearPending();
   },
+  useExternalGatewayProxy: true,
   log,
 });
 

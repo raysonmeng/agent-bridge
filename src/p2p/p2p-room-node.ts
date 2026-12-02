@@ -1,6 +1,5 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import type { ServerWebSocket } from "bun";
 import {
   CLOSE_CODE_AUTH_FAILED,
   CLOSE_CODE_DUPLICATE_CONN,
@@ -8,12 +7,14 @@ import {
   CLOSE_CODE_ROOM_MISMATCH,
   DEFAULT_ALL_COOLDOWN_MS,
   DEFAULT_CHAT_HOP,
+  DEFAULT_P2P_GATEWAY_PORT,
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_PONG_TIMEOUT_MS,
   DEFAULT_RECONNECT_GRACE_MS,
   MAX_MESSAGE_CHARS,
   MAX_PEERS_PER_ROOM,
   P2P_PROTO_VERSION,
+  buildRoomRoutePath,
   collectLanEndpoints,
   computeHandshakeProof,
   defaultDisplayName,
@@ -36,14 +37,39 @@ import {
   removeLocalRoomEntry,
   writeLocalRoomEntry,
 } from "./local-index";
+import {
+  clearRoomSnapshot,
+  loadRoomSnapshot,
+  saveRoomSnapshot,
+  type P2PRoomSnapshot,
+} from "./room-snapshot";
+import type { GatewayInboundSocket, P2PPortRouter } from "./port-router";
+import { registerGatewayProxyRoute, unregisterGatewayProxyRoute } from "./gateway-client";
+import { isAllowedWsUpgrade, wsOriginRejectedResponse } from "../ws-origin-guard";
 
 export interface P2PRoomNodeOptions {
   agentType: P2PAgentType;
   displayName?: string;
   bindHost?: string;
   port?: number;
+  /**
+   * Optional shared single-port router (in-process gateway mode).
+   * When provided, this node NEVER binds its own TCP listener — all inbound
+   * traffic arrives via `/r/<roomId>/<peerId>` (or legacy root `/`) on the shared router.
+   */
+  portRouter?: P2PPortRouter;
+  /**
+   * When true (default for Claude/Codex external host processes when `portRouter` is not set),
+   * bind ONLY on `127.0.0.1:0` and register a reverse proxy route on the machine's single-port
+   * P2P gateway so no per-session LAN port is ever opened.
+   */
+  useExternalGatewayProxy?: boolean;
+  gatewayRuntimeRoot?: string;
   localIndexDir?: string;
   enableLocalIndex?: boolean;
+  /** Optional session persistence key; when set, room state survives restarts and is wiped on explicit leave(). */
+  snapshotKey?: string;
+  snapshotDir?: string;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   reconnectGraceMs?: number;
@@ -131,6 +157,14 @@ interface InboundSocketData {
   lastPongAt: number;
 }
 
+interface InboundSession {
+  data: InboundSocketData;
+  sendRaw: (raw: string) => boolean;
+  close: (code?: number, reason?: string) => void;
+  rawHandle: unknown;
+  handshakeTimer: ReturnType<typeof setTimeout> | null;
+}
+
 interface PeerLink {
   peerId: string;
   direction: "in" | "out";
@@ -152,12 +186,23 @@ const SEEN_TTL_MS = 20 * 60 * 1000;
 const MAX_OUTBOX = 50;
 const MAX_AUTH_FAILS = 5;
 const AUTH_LOCKOUT_MS = 60_000;
+const INBOUND_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+function isLoopbackAddress(ip: string): boolean {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost";
+}
+
+function isSameEndpoint(a: string, b: string): boolean {
+  return a.replace(/\/$/, "") === b.replace(/\/$/, "");
+}
 
 /**
  * Single-Session P2P Room Node (zero central broker, zero Tailscale).
  *
  * Enforces:
  *  - Strict single active room per session (switching rooms atomically leaves the old one first).
+ *  - Shared single-port routing via `P2PPortRouter` (in-process) or external gateway loopback proxy,
+ *    ensuring a machine exposes only ONE external P2P LAN port across all sessions.
  *  - Mutual HMAC-SHA256 challenge-response with direction domain separation (Contract #2).
  *  - Multi-IP Happy Eyeballs racing (handles Windows dual-NIC asymmetric reachability).
  *  - Lexicographic tie-breaker full-mesh convergence (`4010 DUPLICATE_CONN` silent dedup).
@@ -174,6 +219,9 @@ export class P2PRoomNode extends EventEmitter {
   private readonly allCooldownMs: number;
 
   private server: ReturnType<typeof Bun.serve> | null = null;
+  private routerRegistered = false;
+  private externalProxyRegistered = false;
+  private advertisedLoopbackUrl: string | null = null;
   private roomId: string | null = null;
   private roomKey: string | null = null; // In-memory only; wiped on leave
   private locked = false;
@@ -181,6 +229,10 @@ export class P2PRoomNode extends EventEmitter {
   private localIndexRegistered = false;
   private opChain: Promise<unknown> = Promise.resolve();
   private nextConnId = 0;
+  private roomEpoch = 0;
+
+  /** Active inbound sessions keyed by connId (works for both standalone Bun.serve and P2PPortRouter). */
+  private readonly inboundSessions = new Map<number, InboundSession>();
 
   /** Active authenticated links keyed by peerId. */
   private readonly links = new Map<string, PeerLink>();
@@ -212,7 +264,7 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   get active(): boolean {
-    return this.roomId !== null && this.server !== null && this.selfPeer !== null;
+    return this.roomId !== null && (this.server !== null || this.routerRegistered) && this.selfPeer !== null;
   }
 
   get currentRoomId(): string | null {
@@ -221,6 +273,15 @@ export class P2PRoomNode extends EventEmitter {
 
   get currentPeerId(): string | null {
     return this.selfPeer?.peerId ?? null;
+  }
+
+  /**
+   * Unified policy mutation entry point: runs `mutate()` and immediately flushes
+   * the fsync'd snapshot to disk so authorization changes are never lost on crash.
+   */
+  commitPolicy(mutate: (policy: SessionPolicy) => void): void {
+    mutate(this.policy);
+    this.persistSnapshotNow();
   }
 
   /** Serialize join/leave transitions to guarantee strict single-room invariant. */
@@ -237,8 +298,283 @@ export class P2PRoomNode extends EventEmitter {
     return this.enqueueOp(() => this.joinInternal(options));
   }
 
+  /**
+   * Explicit user-initiated leave: broadcasts `peer_leaving` and wipes persisted snapshot
+   * so this session does NOT silently re-enter the room on next startup.
+   */
   async leave(): Promise<{ left: boolean; previousRoom: string | null }> {
-    return this.enqueueOp(() => this.leaveInternal());
+    return this.enqueueOp(() => this.leaveInternal({ explicit: true }));
+  }
+
+  /**
+   * Process shutdown / reload / restart: flushes the latest snapshot to disk (0600)
+   * and closes sockets WITHOUT sending `peer_leaving`, allowing peers to hold a 60s
+   * reconnect window until this session restarts and calls `restore()`.
+   */
+  async suspend(): Promise<{ suspended: boolean; roomId: string | null }> {
+    return this.enqueueOp(async () => {
+      const rid = this.roomId;
+      if (!this.active || !rid) return { suspended: false, roomId: null };
+      this.persistSnapshotNow();
+      await this.leaveInternal({ explicit: false });
+      return { suspended: true, roomId: rid };
+    });
+  }
+
+  /**
+   * Auto-restore a previously persisted room snapshot on startup.
+   * Reuses the saved peerId, preferredPort (fallback to random port if busy), room key,
+   * authorization mode, watch/trust lists, and recent inbox, then reconnects to live peers.
+   */
+  async restore(opts: { timeoutMs?: number } = {}): Promise<JoinRoomResult | null> {
+    return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4_000));
+  }
+
+  /** Persist current active room state to the 0600 fsync'd session snapshot file (no-op if snapshotKey unset). */
+  persistSnapshotNow(): void {
+    if (!this.opts.snapshotKey || !this.active || !this.roomId || !this.selfPeer) return;
+    const snap = this.policy.snapshot();
+    const record: P2PRoomSnapshot = {
+      version: 2,
+      snapshotKey: this.opts.snapshotKey,
+      roomId: this.roomId,
+      locked: this.locked,
+      key: this.roomKey,
+      peerId: this.selfPeer.peerId,
+      displayName: this.selfPeer.displayName,
+      agentType: this.selfPeer.agentType,
+      ...(this.server?.port && !this.opts.portRouter && !this.externalProxyRegistered
+        ? { preferredPort: this.server.port }
+        : {}),
+      knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer!.peerId),
+      policy: {
+        mode: snap.mode,
+        watchedPeers: snap.watchedPeers,
+        trustedPeers: snap.trustedPeers,
+      },
+      inbox: this.policy.getInbox(100),
+      savedAt: Date.now(),
+    };
+    try {
+      saveRoomSnapshot(record, this.opts.snapshotDir);
+    } catch (err) {
+      this.log(`snapshot save failed: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Acquire transport endpoints for `(roomId, peerId, locked)`:
+   *  1. In-process `portRouter` (Antigravity / CLI inside single-port gateway): zero extra ports.
+   *  2. External gateway loopback proxy (`useExternalGatewayProxy`): binds ONLY `127.0.0.1:0`
+   *     and exposes `ws://<LAN-IP>:<gatewayPort>/r/<roomId>/<peerId>` via the machine gateway.
+   *  3. Standalone listener (unit tests / explicit `port` override): binds `bindHost:port`.
+   */
+  private async bindTransport(params: {
+    roomId: string;
+    peerId: string;
+    locked: boolean;
+    preferredPort?: number;
+  }): Promise<{ endpoints: string[]; loopbackUrl: string }> {
+    if (this.opts.portRouter) {
+      const router = this.opts.portRouter;
+      if (!router.running) router.start();
+      const self = this;
+      router.registerTarget({
+        kind: "in-process",
+        roomId: params.roomId,
+        peerId: params.peerId,
+        locked: params.locked,
+        registeredAt: Date.now(),
+        onAttach(connId, sock) {
+          self.attachInboundSession(connId, sock);
+        },
+        onMessage(connId, raw) {
+          self.handleInboundFrameByConnId(connId, raw);
+        },
+        onClose(connId, code) {
+          self.handleInboundCloseByConnId(connId, code);
+        },
+      });
+      this.routerRegistered = true;
+      const endpoints = router.endpointsFor(params.roomId, params.peerId);
+      const loopbackUrl = router.loopbackUrlFor(params.roomId, params.peerId);
+      this.advertisedLoopbackUrl = loopbackUrl;
+      return { endpoints, loopbackUrl };
+    }
+
+    if (this.opts.useExternalGatewayProxy) {
+      // Strictly bind loopback only — never open a per-session 0.0.0.0 LAN port!
+      const srv = this.startListener("127.0.0.1", 0);
+      this.server = srv;
+      const localUrl = `ws://127.0.0.1:${srv.port!}`;
+      const reg = await registerGatewayProxyRoute(
+        {
+          roomId: params.roomId,
+          peerId: params.peerId,
+          locked: params.locked,
+          loopbackUrl: localUrl,
+          ownerPid: process.pid,
+          agentType: this.opts.agentType,
+        },
+        { runtimeRoot: this.opts.gatewayRuntimeRoot },
+      );
+      if (!reg.ok) {
+        try {
+          srv.stop(true);
+        } catch {
+          /* ignore */
+        }
+        this.server = null;
+        throw new Error(`无法向本机单端口 P2P 网关登记路由：${reg.error}`);
+      }
+      this.externalProxyRegistered = true;
+      this.advertisedLoopbackUrl = reg.loopbackUrl;
+      return { endpoints: reg.endpoints, loopbackUrl: reg.loopbackUrl };
+    }
+
+    // Standalone direct listener (tests / isolated bindHost)
+    const bindHost = this.opts.bindHost ?? "0.0.0.0";
+    let srv: ReturnType<typeof Bun.serve>;
+    if (params.preferredPort && params.preferredPort > 0) {
+      try {
+        srv = this.startListener(bindHost, params.preferredPort);
+      } catch {
+        srv = this.startListener(bindHost, 0);
+      }
+    } else {
+      srv = this.startListener(bindHost, this.opts.port ?? 0);
+    }
+    this.server = srv;
+    const port = srv.port!;
+    const endpoints = collectLanEndpoints(port, {
+      includeLoopback: true,
+      bindHost: bindHost === "0.0.0.0" || bindHost === "::" ? undefined : bindHost,
+    });
+    const loopbackUrl = `ws://127.0.0.1:${port}`;
+    this.advertisedLoopbackUrl = loopbackUrl;
+    return { endpoints, loopbackUrl };
+  }
+
+  private async restoreInternal(timeoutMs: number): Promise<JoinRoomResult | null> {
+    if (!this.opts.snapshotKey || this.active) return null;
+    const snap = loadRoomSnapshot(this.opts.snapshotKey, { dir: this.opts.snapshotDir, log: this.log });
+    if (!snap) return null;
+
+    const epoch = ++this.roomEpoch;
+    const { endpoints, loopbackUrl } = await this.bindTransport({
+      roomId: snap.roomId,
+      peerId: snap.peerId,
+      locked: snap.locked,
+      preferredPort: snap.preferredPort,
+    });
+
+    this.roomId = snap.roomId;
+    this.roomKey = snap.key;
+    this.locked = snap.locked;
+    this.selfPeer = {
+      peerId: snap.peerId,
+      displayName: snap.displayName,
+      agentType: this.opts.agentType,
+      endpoints,
+      seq: Date.now(),
+    };
+    this.knownPeers.clear();
+    this.knownPeers.set(snap.peerId, this.selfPeer);
+    this.seenMessages.clear();
+    this.outbox.length = 0;
+
+    // Exact authorization & inbox restoration (including trust / full-trust as requested by user)
+    this.policy.restoreState({
+      mode: snap.policy.mode,
+      watchedPeers: snap.policy.watchedPeers,
+      trustedPeers: snap.policy.trustedPeers,
+      inbox: snap.inbox,
+    });
+
+    const selfEndpointSet = new Set(endpoints.map((e) => e.replace(/\/$/, "")));
+    const seedSet = new Set<string>();
+    let discoveredLocal = false;
+
+    // 1. Same-gateway peers in the same room (instant zero-hop discovery)
+    if (this.opts.portRouter) {
+      for (const seed of this.opts.portRouter.findLocalSeedsForRoom(snap.roomId, snap.peerId)) {
+        if (!selfEndpointSet.has(seed.loopbackUrl.replace(/\/$/, ""))) {
+          seedSet.add(seed.loopbackUrl);
+          discoveredLocal = true;
+        }
+      }
+    }
+
+    // 2. Local room index discovery
+    if (this.opts.enableLocalIndex !== false) {
+      const local = await discoverLiveLocalRoom(snap.roomId, { indexDir: this.opts.localIndexDir });
+      if (local && local.peerId !== snap.peerId && !selfEndpointSet.has(local.loopbackUrl.replace(/\/$/, ""))) {
+        seedSet.add(local.loopbackUrl);
+        discoveredLocal = true;
+      }
+    }
+
+    // 3. Saved peer endpoints + upgrade fallback to default single-port gateway (18765) on same peer IP
+    const defaultGwPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) || DEFAULT_P2P_GATEWAY_PORT;
+    for (const p of snap.knownPeers) {
+      if (p.peerId === snap.peerId) continue;
+      for (const ep of p.endpoints ?? []) {
+        const clean = ep.replace(/\/$/, "");
+        if (!selfEndpointSet.has(clean)) {
+          seedSet.add(clean);
+          // Upgrade-day bridge: if saved peer endpoint was an old random port, also try its IP on default gateway port
+          try {
+            const u = new URL(clean);
+            if (u.port && Number(u.port) !== defaultGwPort) {
+              const gwFallback = `${u.protocol}//${u.hostname}:${defaultGwPort}${buildRoomRoutePath(snap.roomId, p.peerId)}`;
+              const gwRootFallback = `${u.protocol}//${u.hostname}:${defaultGwPort}`;
+              if (!selfEndpointSet.has(gwFallback)) seedSet.add(gwFallback);
+              if (!selfEndpointSet.has(gwRootFallback)) seedSet.add(gwRootFallback);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
+    if (seedSet.size > 0) {
+      try {
+        await this.dialSeedRace([...seedSet], timeoutMs, epoch);
+      } catch (err) {
+        // Peers may also be restarting right now; keep our restored room alive & listening
+        // and queue saved peers for background reconnect grace.
+        this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
+        for (const p of snap.knownPeers) {
+          if (p.peerId !== snap.peerId && !this.links.has(p.peerId)) {
+            this.knownPeers.set(p.peerId, p);
+            this.startReconnectGrace(p);
+          }
+        }
+      }
+    }
+
+    if (this.opts.enableLocalIndex !== false && !discoveredLocal) {
+      this.registerLocalIndex(loopbackUrl);
+    }
+
+    this.startHeartbeat();
+    this.persistSnapshotNow();
+    const peers = this.listKnownPeers();
+    const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
+    this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
+    return {
+      roomId: snap.roomId,
+      peerId: snap.peerId,
+      displayName: snap.displayName,
+      locked: snap.locked,
+      key: snap.key,
+      created: false,
+      discoveredLocal,
+      endpoints,
+      peers,
+      inviteCommand,
+    };
   }
 
   private async joinInternal(options: JoinRoomOptions): Promise<JoinRoomResult> {
@@ -248,13 +584,21 @@ export class P2PRoomNode extends EventEmitter {
 
     // Strict single active room: atomically leave any previous room first
     if (this.active) {
-      await this.leaveInternal();
+      await this.leaveInternal({ explicit: true });
     }
 
     // Local zero-config discovery when no --peer was supplied
     let seedUrls = explicitPeers;
     let discoveredLocal = false;
     let discoveredLocked: boolean | null = null;
+    if (seedUrls.length === 0 && this.opts.portRouter) {
+      const sameGw = this.opts.portRouter.findLocalSeedsForRoom(roomId);
+      if (sameGw.length > 0) {
+        seedUrls = sameGw.map((s) => s.loopbackUrl);
+        discoveredLocal = true;
+        discoveredLocked = sameGw[0]!.locked;
+      }
+    }
     if (seedUrls.length === 0 && this.opts.enableLocalIndex !== false) {
       const local = await discoverLiveLocalRoom(roomId, { indexDir: this.opts.localIndexDir });
       if (local) {
@@ -294,18 +638,10 @@ export class P2PRoomNode extends EventEmitter {
 
     const peerId = generatePeerId(this.opts.agentType, customName);
     const displayName = defaultDisplayName(this.opts.agentType, customName);
-    const bindHost = this.opts.bindHost ?? "0.0.0.0";
-    const requestedPort = this.opts.port ?? 0;
+    const epoch = ++this.roomEpoch;
 
-    // Bind local P2P listener
-    const srv = this.startListener(bindHost, requestedPort);
-    const port = srv.port!;
-    const endpoints = collectLanEndpoints(port, {
-      includeLoopback: true,
-      bindHost: bindHost === "0.0.0.0" || bindHost === "::" ? undefined : bindHost,
-    });
+    const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
 
-    this.server = srv;
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
@@ -325,16 +661,17 @@ export class P2PRoomNode extends EventEmitter {
     // If joining an existing room, race all candidate seed URLs before committing
     if (joiningExisting) {
       try {
-        await this.dialSeedRace(seedUrls, options.timeoutMs ?? 8_000);
+        await this.dialSeedRace(seedUrls, options.timeoutMs ?? 8_000, epoch);
       } catch (err) {
-        await this.leaveInternal();
+        await this.leaveInternal({ explicit: true });
         throw err;
       }
     } else if (this.opts.enableLocalIndex !== false) {
-      this.registerLocalIndex(port);
+      this.registerLocalIndex(loopbackUrl);
     }
 
     this.startHeartbeat();
+    this.persistSnapshotNow();
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
 
@@ -353,9 +690,10 @@ export class P2PRoomNode extends EventEmitter {
     };
   }
 
-  private async leaveInternal(): Promise<{ left: boolean; previousRoom: string | null }> {
+  private async leaveInternal(opts: { explicit: boolean } = { explicit: true }): Promise<{ left: boolean; previousRoom: string | null }> {
     const previousRoom = this.roomId;
     const selfId = this.selfPeer?.peerId ?? null;
+    this.roomEpoch++;
 
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
@@ -372,8 +710,9 @@ export class P2PRoomNode extends EventEmitter {
     this.reconnecting.clear();
     this.dialingPeers.clear();
 
-    // Notify all active peers before closing so they never waste time reconnecting to us
-    if (previousRoom && selfId) {
+    // Only notify peers of permanent leave on explicit `/abg leave`; on suspend/restart,
+    // close quietly so peers enter 60s reconnect grace instead of evicting us.
+    if (opts.explicit && previousRoom && selfId) {
       const leaving: P2PFrame = { type: "peer_leaving", roomId: previousRoom, peerId: selfId };
       for (const link of this.links.values()) {
         try {
@@ -386,20 +725,43 @@ export class P2PRoomNode extends EventEmitter {
 
     for (const link of this.links.values()) {
       try {
-        link.close(1000, "peer_leaving");
+        link.close(opts.explicit ? 1000 : 1001, opts.explicit ? "peer_leaving" : "restarting");
       } catch {
         /* ignore */
       }
     }
     this.links.clear();
 
+    for (const sess of this.inboundSessions.values()) {
+      if (sess.handshakeTimer) clearTimeout(sess.handshakeTimer);
+      try {
+        sess.close(opts.explicit ? 1000 : 1001, opts.explicit ? "peer_leaving" : "restarting");
+      } catch {
+        /* ignore */
+      }
+    }
+    this.inboundSessions.clear();
+
     if (this.localIndexRegistered && previousRoom && selfId && this.opts.enableLocalIndex !== false) {
       removeLocalRoomEntry(previousRoom, selfId, this.opts.localIndexDir);
       this.localIndexRegistered = false;
     }
 
+    if (this.routerRegistered && this.opts.portRouter && previousRoom && selfId) {
+      this.opts.portRouter.unregisterTarget(previousRoom, selfId);
+      this.routerRegistered = false;
+    }
+
+    if (this.externalProxyRegistered && previousRoom && selfId) {
+      this.externalProxyRegistered = false;
+      await unregisterGatewayProxyRoute(previousRoom, selfId, { runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(
+        () => {},
+      );
+    }
+
     const srv = this.server;
     this.server = null;
+    this.advertisedLoopbackUrl = null;
     if (srv) {
       try {
         await Promise.race([
@@ -409,6 +771,10 @@ export class P2PRoomNode extends EventEmitter {
       } catch {
         /* ignore */
       }
+    }
+
+    if (opts.explicit && this.opts.snapshotKey) {
+      clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
     }
 
     this.roomId = null;
@@ -422,13 +788,13 @@ export class P2PRoomNode extends EventEmitter {
     this.policy.setObserve();
 
     if (previousRoom) {
-      this.emit("roomLeft", { roomId: previousRoom });
+      if (opts.explicit) this.emit("roomLeft", { roomId: previousRoom });
       return { left: true, previousRoom };
     }
     return { left: false, previousRoom: null };
   }
 
-  private registerLocalIndex(port: number): void {
+  private registerLocalIndex(loopbackUrl: string): void {
     if (!this.roomId || !this.selfPeer) return;
     try {
       writeLocalRoomEntry(
@@ -436,7 +802,7 @@ export class P2PRoomNode extends EventEmitter {
           roomId: this.roomId,
           peerId: this.selfPeer.peerId,
           pid: process.pid,
-          loopbackUrl: `ws://127.0.0.1:${port}`,
+          loopbackUrl,
           locked: this.locked,
           updatedAt: Date.now(),
         },
@@ -454,93 +820,149 @@ export class P2PRoomNode extends EventEmitter {
       hostname,
       port,
       fetch(req, srv) {
-        const remoteIp = srv.requestIP(req)?.address ?? "unknown";
-        if (
-          srv.upgrade(req, {
-            data: {
-              connId: ++self.nextConnId,
-              remoteIp,
-              state: "await_hello",
-              lastPongAt: Date.now(),
-            },
-          })
-        ) {
-          return undefined;
+        if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+          if (!isAllowedWsUpgrade(req)) {
+            return wsOriginRejectedResponse();
+          }
+          const remoteIp = srv.requestIP(req)?.address ?? "unknown";
+          const connId = ++self.nextConnId;
+          if (
+            srv.upgrade(req, {
+              data: {
+                connId,
+                remoteIp,
+                state: "await_hello",
+                lastPongAt: Date.now(),
+              },
+            })
+          ) {
+            return undefined;
+          }
         }
         return new Response("AgentBridge P2P node", { status: 200 });
       },
       websocket: {
+        open(ws) {
+          self.attachInboundSession(ws.data.connId, {
+            remoteIp: ws.data.remoteIp,
+            send: (raw) => {
+              try {
+                return ws.send(raw) !== 0;
+              } catch {
+                return false;
+              }
+            },
+            close: (code, reason) => {
+              try {
+                ws.close(code, reason);
+              } catch {
+                /* ignore */
+              }
+            },
+          });
+        },
         message(ws, raw) {
-          self.handleInboundFrame(ws, typeof raw === "string" ? raw : Buffer.from(raw).toString("utf-8"));
+          self.handleInboundFrameByConnId(ws.data.connId, typeof raw === "string" ? raw : Buffer.from(raw).toString("utf-8"));
         },
         close(ws, code) {
-          self.handleInboundClose(ws, code);
+          self.handleInboundCloseByConnId(ws.data.connId, code);
         },
       },
     });
   }
 
+  private attachInboundSession(connId: number, sock: GatewayInboundSocket): void {
+    const data: InboundSocketData = {
+      connId,
+      remoteIp: sock.remoteIp,
+      state: "await_hello",
+      lastPongAt: Date.now(),
+    };
+    const sess: InboundSession = {
+      data,
+      sendRaw: sock.send,
+      close: sock.close,
+      rawHandle: sock,
+      handshakeTimer: setTimeout(() => {
+        if (sess.data.state !== "authed") {
+          this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "握手超时" });
+          sess.close(CLOSE_CODE_AUTH_FAILED, "handshake_timeout");
+        }
+      }, INBOUND_HANDSHAKE_TIMEOUT_MS),
+    };
+    this.inboundSessions.set(connId, sess);
+  }
+
   // ── Handshake: Inbound (Server Role) ──────────────────────────────────────
 
-  private handleInboundFrame(ws: ServerWebSocket<InboundSocketData>, raw: string): void {
+  private handleInboundFrameByConnId(connId: number, raw: string): void {
+    const sess = this.inboundSessions.get(connId);
+    if (!sess) return;
+
     let frame: P2PFrame;
     try {
       frame = JSON.parse(raw) as P2PFrame;
     } catch {
-      this.sendInbound(ws, { type: "auth_error", code: "bad_frame", reason: "invalid JSON" });
-      ws.close(CLOSE_CODE_AUTH_FAILED);
+      this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "invalid JSON" });
+      sess.close(CLOSE_CODE_AUTH_FAILED);
       return;
     }
 
     if (!this.roomId || !this.selfPeer) {
-      ws.close(1001, "node inactive");
+      sess.close(1001, "node inactive");
       return;
     }
 
-    if (ws.data.state === "await_hello") {
+    if (sess.data.state === "await_hello") {
       if (frame.type !== "hello" || frame.proto !== P2P_PROTO_VERSION) {
-        this.sendInbound(ws, { type: "auth_error", code: "bad_frame", reason: "expected hello v1" });
-        ws.close(CLOSE_CODE_AUTH_FAILED);
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "expected hello v1" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
 
       const now = Date.now();
-      const throttle = this.authThrottle.get(ws.data.remoteIp);
-      if (throttle && throttle.until > now) {
-        this.sendInbound(ws, { type: "auth_error", code: "rate_limited", reason: "尝试次数过多，请稍后再试" });
-        ws.close(CLOSE_CODE_AUTH_FAILED);
+      const throttle = this.authThrottle.get(sess.data.remoteIp);
+      if (!isLoopbackAddress(sess.data.remoteIp) && throttle && throttle.until > now) {
+        this.sendInboundSession(sess, { type: "auth_error", code: "rate_limited", reason: "尝试次数过多，请稍后再试" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
 
       if (frame.roomId !== this.roomId) {
-        this.sendInbound(ws, {
+        // Security: never echo our own roomId back to an unauthenticated caller
+        this.sendInboundSession(sess, {
           type: "auth_error",
           code: "room_mismatch",
-          reason: `房间名不匹配（对方当前房间为「${this.roomId}」）`,
+          reason: "房间名不匹配",
         });
-        ws.close(CLOSE_CODE_ROOM_MISMATCH);
+        sess.close(CLOSE_CODE_ROOM_MISMATCH);
         return;
       }
 
       if (Boolean(frame.locked) !== this.locked) {
-        this.sendInbound(ws, {
+        this.sendInboundSession(sess, {
           type: "auth_error",
           code: "lock_mismatch",
           reason: this.locked ? "该房间已加密，需要提供 --key <密钥>" : "该房间为公开无锁房间，无需密钥",
         });
-        ws.close(CLOSE_CODE_LOCK_MISMATCH);
+        sess.close(CLOSE_CODE_LOCK_MISMATCH);
         return;
       }
 
       const peer = sanitizePeerInfo(frame.peer);
       if (!peer) {
-        this.sendInbound(ws, { type: "auth_error", code: "bad_frame", reason: "invalid peer info" });
-        ws.close(CLOSE_CODE_AUTH_FAILED);
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "invalid peer info" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
 
       if (peer.peerId === "__probe__") {
-        // Local index liveness probe — answer challenge without mutating peer table
+        // Local index liveness probe — restrict strictly to loopback callers
+        if (!isLoopbackAddress(sess.data.remoteIp)) {
+          this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "probe forbidden" });
+          sess.close(CLOSE_CODE_AUTH_FAILED);
+          return;
+        }
         const serverNonce = generateNonce();
         const serverProof = computeHandshakeProof({
           key: this.roomKey ?? "",
@@ -550,7 +972,7 @@ export class P2PRoomNode extends EventEmitter {
           serverNonce,
           peerId: this.selfPeer.peerId,
         });
-        this.sendInbound(ws, {
+        this.sendInboundSession(sess, {
           type: "challenge",
           proto: P2P_PROTO_VERSION,
           roomId: this.roomId,
@@ -559,21 +981,25 @@ export class P2PRoomNode extends EventEmitter {
           serverProof,
           peer: this.selfPeer,
         });
-        ws.close(1000, "probe_done");
+        sess.close(1000, "probe_done");
         return;
       }
 
       if (this.knownPeers.size >= MAX_PEERS_PER_ROOM && !this.knownPeers.has(peer.peerId)) {
-        this.sendInbound(ws, { type: "auth_error", code: "room_full", reason: `房间人数已达上限 (${MAX_PEERS_PER_ROOM})` });
-        ws.close(CLOSE_CODE_AUTH_FAILED);
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "room_full",
+          reason: `房间人数已达上限 (${MAX_PEERS_PER_ROOM})`,
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
 
       const serverNonce = generateNonce();
-      ws.data.clientNonce = frame.clientNonce;
-      ws.data.serverNonce = serverNonce;
-      ws.data.peer = peer;
-      ws.data.state = "await_auth";
+      sess.data.clientNonce = frame.clientNonce;
+      sess.data.serverNonce = serverNonce;
+      sess.data.peer = peer;
+      sess.data.state = "await_auth";
 
       const serverProof = computeHandshakeProof({
         key: this.roomKey ?? "",
@@ -584,7 +1010,7 @@ export class P2PRoomNode extends EventEmitter {
         peerId: this.selfPeer.peerId,
       });
 
-      this.sendInbound(ws, {
+      this.sendInboundSession(sess, {
         type: "challenge",
         proto: P2P_PROTO_VERSION,
         roomId: this.roomId,
@@ -596,48 +1022,54 @@ export class P2PRoomNode extends EventEmitter {
       return;
     }
 
-    if (ws.data.state === "await_auth") {
-      if (frame.type !== "auth" || !ws.data.peer || !ws.data.clientNonce || !ws.data.serverNonce) {
-        this.sendInbound(ws, { type: "auth_error", code: "bad_frame", reason: "expected auth" });
-        ws.close(CLOSE_CODE_AUTH_FAILED);
+    if (sess.data.state === "await_auth") {
+      if (frame.type !== "auth" || !sess.data.peer || !sess.data.clientNonce || !sess.data.serverNonce) {
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "expected auth" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
       const expected = computeHandshakeProof({
         key: this.roomKey ?? "",
         role: "client",
         roomId: this.roomId,
-        clientNonce: ws.data.clientNonce,
-        serverNonce: ws.data.serverNonce,
-        peerId: ws.data.peer.peerId,
+        clientNonce: sess.data.clientNonce,
+        serverNonce: sess.data.serverNonce,
+        peerId: sess.data.peer.peerId,
       });
       if (!verifyHandshakeProof(expected, frame.clientProof)) {
-        this.recordAuthFail(ws.data.remoteIp);
-        this.sendInbound(ws, { type: "auth_error", code: "bad_key", reason: "房间密钥校验失败" });
-        ws.close(CLOSE_CODE_AUTH_FAILED);
+        if (!isLoopbackAddress(sess.data.remoteIp)) {
+          this.recordAuthFail(sess.data.remoteIp);
+        }
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_key", reason: "房间密钥校验失败" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
 
-      this.authThrottle.delete(ws.data.remoteIp);
-      ws.data.state = "authed";
-      ws.data.lastPongAt = Date.now();
+      if (sess.handshakeTimer) {
+        clearTimeout(sess.handshakeTimer);
+        sess.handshakeTimer = null;
+      }
+      this.authThrottle.delete(sess.data.remoteIp);
+      sess.data.state = "authed";
+      sess.data.lastPongAt = Date.now();
 
-      const peer = ws.data.peer;
+      const peer = sess.data.peer;
       const link: PeerLink = {
         peerId: peer.peerId,
         direction: "in",
-        send: (msg) => this.sendInbound(ws, msg),
-        close: (code, reason) => ws.close(code, reason),
+        send: (msg) => this.sendInboundSession(sess, msg),
+        close: (code, reason) => sess.close(code, reason),
         lastPongAt: Date.now(),
-        rawSocket: ws,
+        rawSocket: sess.rawHandle,
       };
 
       const admitted = this.registerPeerLink(peer, link);
       if (!admitted) {
-        ws.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
+        sess.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
         return;
       }
 
-      this.sendInbound(ws, {
+      this.sendInboundSession(sess, {
         type: "welcome",
         roomId: this.roomId,
         peers: this.listKnownPeers(),
@@ -648,20 +1080,27 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     // Authenticated traffic
-    const peerId = ws.data.peer?.peerId;
+    const peerId = sess.data.peer?.peerId;
     if (!peerId) return;
-    this.handleAuthedFrame(peerId, frame, ws);
+    this.handleAuthedFrame(peerId, frame, sess.rawHandle);
   }
 
-  private handleInboundClose(ws: ServerWebSocket<InboundSocketData>, code: number): void {
-    const peerId = ws.data.peer?.peerId;
+  private handleInboundCloseByConnId(connId: number, code: number): void {
+    const sess = this.inboundSessions.get(connId);
+    if (!sess) return;
+    this.inboundSessions.delete(connId);
+    if (sess.handshakeTimer) {
+      clearTimeout(sess.handshakeTimer);
+      sess.handshakeTimer = null;
+    }
+    const peerId = sess.data.peer?.peerId;
     if (!peerId) return;
-    this.handleLinkClosed(peerId, ws, code);
+    this.handleLinkClosed(peerId, sess.rawHandle, code);
   }
 
   // ── Handshake: Outbound (Client Role, Multi-IP Racing) ───────────────────
 
-  private async dialSeedRace(urls: string[], timeoutMs: number): Promise<void> {
+  private async dialSeedRace(urls: string[], timeoutMs: number, expectedEpoch = this.roomEpoch): Promise<void> {
     if (urls.length === 0) throw new Error("未提供可连接的节点地址");
 
     // Happy Eyeballs staggered race (80ms stagger across candidate LAN IPs)
@@ -681,12 +1120,12 @@ export class P2PRoomNode extends EventEmitter {
       const settledErrors: string[] = [];
       urls.forEach((url, idx) => {
         const launch = () => {
-          if (settled) return;
-          const { promise, cancel } = this.dialSingleUrl(url, timeoutMs);
+          if (settled || this.roomEpoch !== expectedEpoch) return;
+          const { promise, cancel } = this.dialSingleUrl(url, timeoutMs, expectedEpoch);
           aborters[idx] = cancel;
           promise.then(
             () => {
-              if (settled) {
+              if (settled || this.roomEpoch !== expectedEpoch) {
                 cancel();
                 return;
               }
@@ -731,6 +1170,7 @@ export class P2PRoomNode extends EventEmitter {
   private dialSingleUrl(
     url: string,
     timeoutMs: number,
+    expectedEpoch = this.roomEpoch,
   ): { promise: Promise<PeerInfo>; cancel: () => void } {
     let ws: WebSocket | null = null;
     let settled = false;
@@ -865,7 +1305,7 @@ export class P2PRoomNode extends EventEmitter {
           return;
         }
         if (frame.type === "welcome" && remotePeer) {
-          if (settled) {
+          if (settled || this.roomEpoch !== expectedEpoch) {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "race_lost");
             return;
           }
@@ -964,6 +1404,7 @@ export class P2PRoomNode extends EventEmitter {
     } else if (wasReconnecting) {
       this.emit("peerReconnected", peer);
     }
+    this.persistSnapshotNow();
     return true;
   }
 
@@ -1079,6 +1520,7 @@ export class P2PRoomNode extends EventEmitter {
 
     // Deliver locally through SessionPolicy
     const evaluation = this.policy.evaluateIncoming(payload, this.selfPeer.peerId);
+    this.persistSnapshotNow();
     this.emit("message", evaluation);
 
     // 1-hop broadcast relay for non-DM messages when hop > 1
@@ -1235,11 +1677,12 @@ export class P2PRoomNode extends EventEmitter {
     this.policy.revokeTrust(peerId);
 
     // Contract #6: If another local peer left, refresh local index so new local sessions can still discover this room
-    if (this.server && this.opts.enableLocalIndex !== false && this.roomId) {
-      this.registerLocalIndex(this.server.port!);
+    if (this.advertisedLoopbackUrl && this.opts.enableLocalIndex !== false && this.roomId) {
+      this.registerLocalIndex(this.advertisedLoopbackUrl);
     }
 
     if (peer) {
+      this.persistSnapshotNow();
       this.emit("peerLeft", { peer, graceful: true });
     }
   }
@@ -1376,9 +1819,9 @@ export class P2PRoomNode extends EventEmitter {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  private sendInbound(ws: ServerWebSocket<InboundSocketData>, frame: P2PFrame): boolean {
+  private sendInboundSession(sess: InboundSession, frame: P2PFrame): boolean {
     try {
-      return ws.send(JSON.stringify(frame)) !== 0;
+      return sess.sendRaw(JSON.stringify(frame));
     } catch {
       return false;
     }

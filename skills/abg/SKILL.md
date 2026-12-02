@@ -19,8 +19,14 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg inbox [条数]                                                                 # 查看房间收件箱消息
 /abg mode [observe | watch <id> | unwatch <id> | mention | silent]                # 接收模式（只看不干，默认 observe）
 /abg mode [trust <id> | untrust <id> | full-trust]                                # 执行授权（仅人类确认可提权）
-/abg leave                                                                        # 退出当前房间并关闭监听端口
+/abg gateway [status | start | stop]                                              # 查看/启停本机单端口常驻网关（默认端口 18765）
+/abg leave                                                                        # 退出当前房间并清除持久化快照
 ```
+
+## Single-Port Gateway & Restart Persistence
+- One resident gateway process per machine binds **one single external P2P port** (default `18765`, override via `AGENTBRIDGE_P2P_PORT`); all sessions and rooms share that port via internal routing (`/r/<roomId>/<peerId>`).
+- Active rooms, peer identity, inbox history, and **exact authorization mode** (including `trust` / `full-trust` / `watch` / `observe` / `mention` / `silent`) are persisted to disk (`fsync`) and auto-restored on restart.
+- Only explicit `/abg leave` removes the session from the room and wipes its persisted snapshot.
 
 ## Locate the Bundled Runner
 

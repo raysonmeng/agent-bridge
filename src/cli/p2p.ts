@@ -1,15 +1,12 @@
-import { spawn } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
-import {
-  deriveAgyControlSecret,
-  readSessionRecord,
-  type P2PControlAction,
-  type P2PControlResponse,
-  type P2PDaemonRecord,
-} from "../p2p/p2p-daemon";
+import type { P2PControlAction, P2PControlResponse } from "../p2p/p2p-daemon";
 import type { InviteInfo, JoinRoomResult, RoomStatusSnapshot } from "../p2p/p2p-room-node";
 import { listLiveLocalRooms } from "../p2p/local-index";
 import { formatInboxItemLine, type InboxItem } from "../p2p/session-policy";
+import { ensureGatewayRunning, getLiveGateway, listGatewayRooms } from "../p2p/gateway-client";
+import { readGatewayRecord, type GatewayRecord } from "../p2p/port-router";
+import type { AgyDeliveryRegistration } from "../p2p/p2p-gateway";
+import { clearRoomSnapshot, loadRoomSnapshot } from "../p2p/room-snapshot";
 import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
 import { fetchDaemonStatus } from "../daemon-status";
 import { localChatIdentity, localChatUrl } from "../local-chat-client";
@@ -22,84 +19,49 @@ function isAgySession(env = process.env): boolean {
 function resolveSessionContext(explicitSession?: string): {
   sessionKey: string;
   agentType: "agy" | "cli";
-  secretOverride?: string;
+  agyContext?: AgyDeliveryRegistration;
 } {
   if (!explicitSession && isAgySession()) {
     const cid = process.env.ANTIGRAVITY_CONVERSATION_ID!;
     const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN!;
+    const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS!;
     return {
       sessionKey: `agy:${cid}`,
       agentType: "agy",
-      secretOverride: deriveAgyControlSecret(csrf, cid),
+      agyContext: {
+        conversationId: cid,
+        lsAddress,
+        csrfToken: csrf,
+        pathEnv: process.env.PATH,
+      },
     };
   }
   const key = explicitSession?.trim() || `cli:${process.cwd()}`;
   return { sessionKey: key, agentType: "cli" };
 }
 
-async function isDaemonAlive(record: P2PDaemonRecord): Promise<boolean> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${record.controlPort}/healthz`, {
-      signal: AbortSignal.timeout(1000),
-    });
-    if (!res.ok) return false;
-    const body = (await res.json()) as { ok?: boolean; pid?: number };
-    return body.ok === true && body.pid === record.pid;
-  } catch {
-    return false;
-  }
-}
-
-async function ensureMicroDaemon(ctx: {
-  sessionKey: string;
-  agentType: "agy" | "cli";
-}): Promise<P2PDaemonRecord> {
-  const existing = readSessionRecord(ctx.sessionKey);
-  if (existing && (await isDaemonAlive(existing))) {
-    return existing;
-  }
-
-  const cliEntry = resolvePath(process.argv[1]!);
-  const child = spawn(
-    process.execPath,
-    [cliEntry, "p2p-daemon", "--session-key", ctx.sessionKey, "--agent-type", ctx.agentType],
-    {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env: { ...process.env },
-    },
-  );
-  child.unref();
-
-  const deadline = Date.now() + 8_000;
-  while (Date.now() < deadline) {
-    const rec = readSessionRecord(ctx.sessionKey);
-    if (rec && (await isDaemonAlive(rec))) {
-      return rec;
-    }
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  throw new Error("启动本会话 P2P 后台监听节点超时（如在 Antigravity 沙盒中，请允许放行出沙盒执行）");
-}
-
-async function sendMicroDaemonControl(
-  record: P2PDaemonRecord,
-  secret: string,
-  payload: P2PControlAction,
+async function sendGatewayControl(
+  gateway: GatewayRecord,
+  ctx: { sessionKey: string; agentType: "agy" | "cli"; agyContext?: AgyDeliveryRegistration },
+  action: P2PControlAction,
   opts: { grantChannel?: boolean; timeoutMs?: number } = {},
 ): Promise<P2PControlResponse> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "X-ABG-P2P-Secret": secret,
+    "X-ABG-Gateway-Secret": gateway.controlSecret,
   };
   if (opts.grantChannel) {
     headers["X-ABG-Grant-Channel"] = "p2p-grant";
   }
-  const res = await fetch(`http://127.0.0.1:${record.controlPort}/control`, {
+  const res = await fetch(`http://127.0.0.1:${gateway.controlPort}/control`, {
     method: "POST",
     headers,
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      sessionKey: ctx.sessionKey,
+      agentType: ctx.agentType,
+      action,
+      ...(ctx.agyContext ? { agyContext: ctx.agyContext } : {}),
+    }),
     signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
   });
   return (await res.json()) as P2PControlResponse;
@@ -248,26 +210,56 @@ async function dispatchControl(
   }
 
   const ctx = resolveSessionContext(sessionFlag);
-  let record: P2PDaemonRecord | null;
+  let gateway: GatewayRecord | null = null;
+  let staleRecord: GatewayRecord | null = null;
   try {
-    record = readSessionRecord(ctx.sessionKey);
+    staleRecord = readGatewayRecord();
+    gateway = await getLiveGateway();
   } catch (err: any) {
     return { ok: false, error: err?.message ?? String(err) };
   }
-  if (!record || !(await isDaemonAlive(record))) {
-    if (!opts.spawnIfMissing) {
-      if (record) {
+
+  if (!gateway) {
+    // Explicit offline leave: wipe persisted snapshot so this session does NOT auto-restore later
+    if (action.action === "leave") {
+      try {
+        const snap = loadRoomSnapshot(ctx.sessionKey);
+        if (snap) {
+          clearRoomSnapshot(ctx.sessionKey);
+          return { ok: true, data: { left: true, previousRoom: snap.roomId } };
+        }
+        return { ok: true, data: { left: false, previousRoom: null } };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    }
+
+    // If a persisted snapshot exists for this session, auto-start the shared single-port gateway to restore it!
+    let hasSavedSnapshot = false;
+    try {
+      hasSavedSnapshot = loadRoomSnapshot(ctx.sessionKey) !== null;
+    } catch {
+      /* ignore */
+    }
+
+    if (!opts.spawnIfMissing && !hasSavedSnapshot) {
+      if (staleRecord) {
         return {
           ok: false,
-          error: `无法连接本会话后台监听节点 (127.0.0.1:${record.controlPort})：若在沙盒内执行，请使用 BypassSandbox: true 重试`,
+          error: `无法连接本机单端口 P2P 常驻网关 (127.0.0.1:${staleRecord.controlPort})：若在沙盒内执行，请使用 BypassSandbox: true 重试`,
         };
       }
       return { ok: false, error: "当前会话未加入任何 P2P 房间（请先执行 abg p2p join <房间名>）" };
     }
-    record = await ensureMicroDaemon(ctx);
+
+    try {
+      gateway = await ensureGatewayRunning({ cliEntry: resolvePath(process.argv[1]!) });
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? String(err) };
+    }
   }
-  const secret = ctx.secretOverride ?? record.controlSecret ?? "";
-  return await sendMicroDaemonControl(record, secret, action, {
+
+  return await sendGatewayControl(gateway, ctx, action, {
     grantChannel: opts.grantChannel,
   });
 }
@@ -367,7 +359,31 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "rooms" || sub === "list") {
-    const rooms = await listLiveLocalRooms();
+    const [gwRooms, indexRooms] = await Promise.all([listGatewayRooms(), listLiveLocalRooms()]);
+    const merged = new Map<
+      string,
+      { roomId: string; peerId: string; locked: boolean; loopbackUrl: string; peerCount?: number }
+    >();
+    for (const r of gwRooms) {
+      merged.set(r.roomId, {
+        roomId: r.roomId,
+        peerId: r.peerId,
+        locked: r.locked,
+        loopbackUrl: r.loopbackUrl,
+        peerCount: r.peerCount,
+      });
+    }
+    for (const r of indexRooms) {
+      if (!merged.has(r.roomId)) {
+        merged.set(r.roomId, {
+          roomId: r.roomId,
+          peerId: r.peerId,
+          locked: r.locked,
+          loopbackUrl: r.loopbackUrl,
+        });
+      }
+    }
+    const rooms = [...merged.values()].sort((a, b) => a.roomId.localeCompare(b.roomId));
     if (jsonOutput) {
       console.log(JSON.stringify({ ok: true, data: { rooms } }));
       return;
@@ -379,9 +395,41 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     console.log(`🏠 本机活跃 P2P 房间（${rooms.length}）：`);
     for (const r of rooms) {
       const lockIcon = r.locked ? "🔒 已加密" : "🔓 公开";
-      console.log(`  - ${r.roomId} [${lockIcon}] · 节点 ${r.peerId} (${r.loopbackUrl})`);
+      const countTag = r.peerCount && r.peerCount > 1 ? ` · 本机 ${r.peerCount} 会话` : "";
+      console.log(`  - ${r.roomId} [${lockIcon}${countTag}] · 节点 ${r.peerId} (${r.loopbackUrl})`);
     }
     console.log("\n加入本机房间：/abg join <房间名> [--key <密钥>]");
+    return;
+  }
+
+  if (sub === "gateway") {
+    const gwSub = rest[1]?.toLowerCase() ?? "status";
+    if (gwSub === "start") {
+      const gw = await ensureGatewayRunning({ cliEntry: resolvePath(process.argv[1]!) });
+      console.log(`✅ 单端口 P2P 常驻网关运行中：PID=${gw.pid} · 对外端口 ${gw.lanPort} · 本地控制端口 ${gw.controlPort}`);
+      return;
+    }
+    if (gwSub === "stop") {
+      const gw = await getLiveGateway();
+      if (!gw) {
+        console.log("单端口 P2P 常驻网关当前未运行。");
+        return;
+      }
+      await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/shutdown`, {
+        method: "POST",
+        headers: { "X-ABG-Gateway-Secret": gw.controlSecret },
+        signal: AbortSignal.timeout(3_000),
+      }).catch(() => {});
+      console.log("✅ 已通知单端口 P2P 常驻网关优雅暂停并退出（所有活跃房间快照与原授权已持久化，下次启动将自动恢复）。");
+      return;
+    }
+    const gw = await getLiveGateway();
+    if (!gw) {
+      console.log("单端口 P2P 常驻网关当前未运行（使用 `abg p2p gateway start` 或 `/abg join` 自动启动）。");
+      return;
+    }
+    const rooms = await listGatewayRooms();
+    console.log(`🌐 单端口 P2P 常驻网关运行中：PID=${gw.pid} · 对外固定端口 ${gw.lanPort} · 活跃房间 ${rooms.length} 个`);
     return;
   }
 
