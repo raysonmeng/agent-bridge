@@ -38,9 +38,23 @@ describe("ack_resume MCP tool — registration", () => {
     const result = await listTools(adapter);
     const names = result.tools.map((t: any) => t.name);
 
-    // Snapshot: reply, get_messages, get_budget, ack_resume + the room tools (room_members, room_say).
-    expect(names).toEqual(["reply", "get_messages", "get_budget", "ack_resume", "room_members", "room_say"]);
-    expect(result.tools).toHaveLength(6);
+    // Snapshot: core tools + Session-scoped P2P room tools (no trust-elevation tool exposed to model) + legacy aliases.
+    expect(names).toEqual([
+      "reply",
+      "get_messages",
+      "get_budget",
+      "ack_resume",
+      "abg_room_join",
+      "abg_room_invite",
+      "abg_room_say",
+      "abg_room_status",
+      "abg_room_inbox",
+      "abg_room_mode_observe",
+      "abg_room_leave",
+      "room_members",
+      "room_say",
+    ]);
+    expect(names.some((n: string) => n.includes("trust") || n.includes("grant"))).toBe(false);
   });
 
   test("ack_resume schema requires resume_id and constrains status enum", async () => {

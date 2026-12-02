@@ -1570,6 +1570,16 @@ export class CodexAdapter extends EventEmitter {
     try {
       const parsed = JSON.parse(data);
       detectedMethod = typeof parsed.method === "string" ? parsed.method : undefined;
+      // Contract #1: intercept human-typed `/abg mode ...` directly on the TUI socket
+      // (physically distinct from model tool calls / app-server requests).
+      if (detectedMethod === "turn/start" && Array.isArray(parsed.params?.input)) {
+        const textParts = parsed.params.input
+          .filter((item: any) => item?.type === "text" && typeof item.text === "string")
+          .map((item: any) => item.text as string);
+        if (textParts.length > 0) {
+          this.emit("tuiUserText", textParts.join("\n"));
+        }
+      }
     } catch {}
 
     // When TUI sends `initialize`, reconnect app-server to give it a fresh

@@ -23,6 +23,9 @@ import {
 } from "./control-protocol";
 import type { ControlClientIdentity } from "./control-protocol";
 import type { BridgeMessage } from "./types";
+import { P2PRoomNode, type P2PMessageEvent } from "./p2p/p2p-room-node";
+import { consumeHumanModeGrant } from "./p2p/mode-grant";
+import { formatModeSummary } from "./p2p/session-policy";
 
 const originalEnv = { ...process.env };
 const localSessionId = randomUUID();
@@ -145,6 +148,83 @@ claude.setRoomMessageSender(async (text: string, mentions?: string[]) => {
   return daemonClient.sendRoomMessage(text, mentions);
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
+
+// Session-scoped P2P room node (Contracts #1 & #3):
+// Completely decoupled from daemonClient/daemonDisabled so Claude sessions can join,
+// host, invite, chat, and leave P2P rooms even without Codex or a running daemon.
+const p2pNode = new P2PRoomNode({
+  agentType: "claude",
+  displayName: process.env.AGENTBRIDGE_CLAUDE_NAME || undefined,
+  log: (msg) => log(`[P2P] ${msg}`),
+});
+
+function applyPendingHumanModeGrant(): void {
+  const grant = consumeHumanModeGrant(process.cwd());
+  if (!grant) return;
+  try {
+    if (grant.action === "observe") {
+      p2pNode.policy.setObserve();
+    } else if (grant.action === "full-trust") {
+      p2pNode.policy.setFullTrust();
+    } else if (grant.action === "trust" && grant.peerId) {
+      p2pNode.policy.grantTrust(grant.peerId);
+    } else if (grant.action === "untrust" && grant.peerId) {
+      p2pNode.policy.revokeTrust(grant.peerId);
+    }
+    log(`[P2P] Applied human-authorized mode grant: ${grant.action}${grant.peerId ? ` (${grant.peerId})` : ""}`);
+  } catch (err: any) {
+    log(`[P2P] Failed to apply human mode grant: ${err?.message ?? err}`);
+  }
+}
+
+p2pNode.on("message", (ev: P2PMessageEvent) => {
+  applyPendingHumanModeGrant();
+  if (!ev.shouldWake) return;
+  void claude.pushNotification({
+    id: `p2p_msg_${ev.item.messageId}`,
+    source: "room",
+    content: ev.renderedText,
+    timestamp: ev.item.ts,
+  });
+});
+
+p2pNode.on("peerJoined", (peer: { peerId: string; displayName: string; agentType: string }) => {
+  log(`[P2P] Peer joined: ${peer.displayName} (${peer.peerId})`);
+});
+
+p2pNode.on("peerLeft", ({ peer, graceful }: { peer: { peerId: string; displayName: string }; graceful: boolean }) => {
+  log(`[P2P] Peer left (${graceful ? "leave" : "timeout"}): ${peer.displayName} (${peer.peerId})`);
+});
+
+const modeGrantPoller = setInterval(() => {
+  if (p2pNode.active) applyPendingHumanModeGrant();
+}, 400);
+modeGrantPoller.unref();
+
+claude.setP2PRoomHandler({
+  join: async (options) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.join(options);
+  },
+  leave: async () => p2pNode.leave(),
+  invite: () => p2pNode.getInviteInfo("/abg"),
+  status: () => {
+    applyPendingHumanModeGrant();
+    return p2pNode.getStatus();
+  },
+  inbox: (limit) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.getInbox(limit);
+  },
+  say: (options) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.send(options);
+  },
+  setObserve: () => {
+    p2pNode.policy.setObserve();
+    return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
+  },
+});
 
 // PR4: forward Claude's budget-resume ack to the daemon's ResumeAckTracker.
 // DELIBERATELY separate from setReplySender — an ack is a Claude→bridge
@@ -297,6 +377,12 @@ daemonClient.on("rejected", async (code: number) => {
 
 claude.on("ready", async () => {
   log("MCP server ready (push delivery) — ensuring AgentBridge daemon...");
+  if (process.env.AGENTBRIDGE_P2P_ONLY === "1") {
+    daemonDisabled = true;
+    daemonDisabledReason = "killed";
+    log("AGENTBRIDGE_P2P_ONLY=1 — skipping local Codex daemon startup; P2P tools remain active");
+    return;
+  }
   if (daemonLifecycle.wasKilled()) {
     await enterDisabledState(
       "Killed sentinel found — bridge staying idle",
@@ -654,13 +740,18 @@ function shutdown(reason: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   log(`Shutting down Claude frontend (${reason})...`);
+  clearInterval(modeGrantPoller);
   stopDisabledRecoveryPoller();
   const hardExit = setTimeout(() => {
     log("Shutdown timed out waiting for daemon disconnect; forcing exit");
     process.exit(0);
   }, 3000);
 
-  void daemonClient.disconnect().finally(() => {
+  // Contract #3: leave P2P room promptly (broadcasts peer_leaving + closes listener)
+  void Promise.allSettled([
+    Promise.race([p2pNode.leave(), new Promise<void>((r) => setTimeout(r, 500))]),
+    daemonClient.disconnect(),
+  ]).finally(() => {
     clearTimeout(hardExit);
     process.exit(0);
   });

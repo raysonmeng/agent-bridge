@@ -1,8 +1,36 @@
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
+import { win32 } from "node:path";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Resolve `agy` on Windows without failing on `.cmd` shims. */
+export function resolveAgyCommand(env: NodeJS.ProcessEnv = process.env): { file: string; prefixArgs: string[] } {
+  if (process.platform !== "win32") return { file: "agy", prefixArgs: [] };
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path");
+  const dirs = (pathKey ? env[pathKey] ?? "" : "")
+    .split(";")
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of ["agy.exe", "agy.cmd"]) {
+      const candidate = win32.join(dir, name);
+      try {
+        if (statSync(candidate).isFile()) {
+          if (name.endsWith(".cmd")) {
+            return { file: "cmd.exe", prefixArgs: ["/c", candidate] };
+          }
+          return { file: candidate, prefixArgs: [] };
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { file: "agy", prefixArgs: [] };
+}
 
 /** Obtain this from an agy run_command child, not an MCP/hook process or a
  * guessed PID/port. Keep the native runtime credentials in memory only. */
@@ -42,7 +70,9 @@ export async function sendAntigravityMessage(context: Context, text: string, run
   }
   let stdout: string;
   try {
-    ({ stdout } = await run("agy", [
+    const resolved = run === execute ? resolveAgyCommand(context.env) : { file: "agy", prefixArgs: [] };
+    ({ stdout } = await run(resolved.file, [
+      ...resolved.prefixArgs,
       "agentapi", "send-message", "--title=AgentBridge", context.conversationId, text,
     ], { env: context.env, timeout: 15000, maxBuffer: 65536, encoding: "utf8" }));
   } catch {

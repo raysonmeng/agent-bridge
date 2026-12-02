@@ -60,8 +60,10 @@ import { ConnectionSession, type ControlSocketData } from "./connection-session"
 import { AgentRegistry } from "./agent-registry";
 import { RoomManager } from "./room-manager";
 import { LocalChatHub } from "./local-chat";
-import { startRoomBridge, type RoomBridgeHandle } from "./room-bridge";
-import { CodexRoomInbox, CODEX_LOCAL_TOOLS, callRoomTool, roomToolResult } from "./codex-room";
+import { CodexRoomInbox, CODEX_LOCAL_TOOLS, roomToolResult } from "./codex-room";
+import { CODEX_P2P_TOOLS, CODEX_P2P_TOOL_NAMES, CodexP2PManager } from "./p2p/codex-p2p-manager";
+import { parseHumanModeCommand } from "./p2p/mode-grant";
+import type { P2PControlAction } from "./p2p/p2p-daemon";
 
 const stateDir = new StateDirResolver();
 stateDir.ensure();
@@ -234,8 +236,6 @@ const pendingSteerDispatches = new Map<number, PendingSteerDispatch>();
 // exists, so this is a suggested poll interval, not a promise.
 let shuttingDown = false;
 let bootDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
-/** v3 last-mile: forwards broker room events into this Claude session (§11.1). Null until bootstrapped / when inert. */
-let roomBridge: RoomBridgeHandle | null = null;
 let lastAttachStatusSentTs = 0;
 const ATTACH_STATUS_COOLDOWN_MS = 30_000; // Don't re-send status on rapid reattach
 
@@ -766,7 +766,7 @@ codex.on("steerAccepted", ({ requestId }: { requestId: number }) => {
   // A successful local request makes this turn's subsequent replies explicit.
   // Bind to the dispatch target, never a possibly newer active turn.
   if (dispatch?.turnId) {
-    codexRoomInbox.allowLocalRelay(dispatch.turnId);
+    codexP2PInbox.allowLocalRelay(dispatch.turnId);
     codexLocalInbox.allowLocalRelay(dispatch.turnId);
   }
   if (dispatch?.requireReply) {
@@ -796,7 +796,7 @@ codex.on("bridgeTurnStarted", ({ requestId, turnId }: { requestId: number; turnI
     return;
   }
   pendingTurnStarts.delete(requestId);
-  codexRoomInbox.allowLocalRelay(turnId); // an accepted local task may have joined a just-starting room turn
+  codexP2PInbox.allowLocalRelay(turnId); // an accepted local task may have joined a just-starting room turn
   codexLocalInbox.allowLocalRelay(turnId);
   log(`Bridge turn started: injection ${requestId} → turn ${turnId} (request ${pending.requestId})`);
   if (pending.idempotencyKey) {
@@ -953,6 +953,7 @@ codex.on("ready", (threadId: string) => {
   tuiConnectionState.markBridgeReady();
   log(`Codex ready — thread ${threadId}`);
   log("Bridge fully operational");
+  void codexP2P.handleThreadBound(threadId);
 
   emitToClaude(
     systemMessage("system_ready", currentReadyMessage()),
@@ -966,6 +967,7 @@ codex.on("ready", (threadId: string) => {
 codex.on("threadChanged", (event: { threadId: string; previousThreadId: string | null; reason: string }) => {
   localChat.leaveAgent("codex");
   codexLocalInbox.clearPending();
+  void codexP2P.handleThreadBound(event.threadId);
   // Tier overrides are sticky PER THREAD — the new thread runs at defaults.
   budgetCoordinator?.resetAppliedTier();
   broadcastStatus();
@@ -1159,6 +1161,7 @@ function handleControlMessage(ws: ServerWebSocket<ControlSocketData>, raw: strin
     const text = typeof raw === "string" ? raw : raw.toString();
     message = JSON.parse(text);
     if (localChat.handle(ws, message)) return;
+    if (handleP2PControlFrame(ws, message as Record<string, unknown>)) return;
   } catch (e: any) {
     log(`Failed to parse control message: ${e.message}`);
     return;
@@ -1529,76 +1532,62 @@ async function handleRequestBudgetRefresh(ws: ServerWebSocket<ControlSocketData>
 async function handleClaudeToRoom(
   ws: ServerWebSocket<ControlSocketData>,
   requestId: string,
-  text: string,
-  mentions?: string[],
+  _text: string,
+  _mentions?: string[],
 ) {
-  if (!roomBridge) {
-    sendProtocolMessage(ws, {
-      type: "claude_to_room_result",
-      requestId,
-      success: false,
-      error: "未接入房间（room bridge 未启动）",
-    });
-    return;
-  }
-  const r = roomBridge.send(text, mentions);
-  log(`claude_to_room from #${ws.data.clientId}: ${r.ok ? "queued" : "rejected"} (${r.info})`);
   sendProtocolMessage(ws, {
     type: "claude_to_room_result",
     requestId,
-    success: r.ok,
-    ...(r.ok ? {} : { error: r.info }),
+    success: false,
+    error: "房间已升级为 Session 级 P2P 模式，请直接在会话内使用 `/abg join <房间名>` 与 `abg_room_say`。",
   });
 }
 
-/**
- * Agent → room roster (§5): ask the room bridge (→ broker, members-only) for the member list +
- * owner so the agent knows who it can @. An absent/inert bridge → members:null with a reason; a
- * broker/connection error → error string. The broker is the authority on the roster.
- */
 async function handleRequestRoomMembers(ws: ServerWebSocket<ControlSocketData>, requestId: string) {
-  if (!roomBridge) {
-    sendProtocolMessage(ws, {
-      type: "room_members_result",
-      requestId,
-      members: null,
-      ownerId: null,
-      self: null,
-      error: "未接入房间（room bridge 未启动）",
-    });
-    return;
+  sendProtocolMessage(ws, {
+    type: "room_members_result",
+    requestId,
+    members: null,
+    ownerId: null,
+    self: null,
+    error: "房间已升级为 Session 级 P2P 模式，请使用 `/abg who` 或 `abg_room_status`。",
+  });
+}
+
+function handleP2PControlFrame(
+  ws: ServerWebSocket<ControlSocketData>,
+  raw: Record<string, unknown>,
+): boolean {
+  if (raw?.type !== "p2p_control") return false;
+  const requestId = typeof raw.requestId === "string" ? raw.requestId : "";
+  const admission = validateClaudeClientIdentity({
+    expectedPairId: process.env.AGENTBRIDGE_PAIR_ID ?? null,
+    daemonCwd: process.cwd(),
+    identity: raw.identity as ControlClientIdentity | undefined,
+    allowIdentityless: ALLOW_IDENTITYLESS_CLIENT,
+    expectedControlToken: controlToken,
+    expectedContractVersion: BUILD_INFO.contractVersion,
+  });
+  if (!admission.ok) {
+    try {
+      ws.send(JSON.stringify({ type: "p2p_control_result", requestId, ok: false, error: admission.reason }));
+    } catch {}
+    return true;
   }
-  try {
-    const roster = await roomBridge.listMembers();
-    if (!roster) {
-      sendProtocolMessage(ws, {
-        type: "room_members_result",
-        requestId,
-        members: null,
-        ownerId: null,
-        self: null,
-        error: "未接入房间（未登录或当前目录未映射到房间）",
-      });
-      return;
-    }
-    log(`request_room_members from #${ws.data.clientId}: ${roster.members.length} members`);
-    sendProtocolMessage(ws, {
-      type: "room_members_result",
-      requestId,
-      members: roster.members,
-      ownerId: roster.ownerId,
-      self: roster.self,
-    });
-  } catch (e: any) {
-    sendProtocolMessage(ws, {
-      type: "room_members_result",
-      requestId,
-      members: null,
-      ownerId: null,
-      self: null,
-      error: `房间名单获取失败：${e?.message ?? e}`,
-    });
+  const action = raw.action as P2PControlAction | undefined;
+  if (!action || typeof action !== "object" || typeof (action as { action?: unknown }).action !== "string") {
+    try {
+      ws.send(JSON.stringify({ type: "p2p_control_result", requestId, ok: false, error: "Invalid P2P control action" }));
+    } catch {}
+    return true;
   }
+  const allowGrant = raw.grantChannel === "p2p-grant";
+  void codexP2P.handleControl(action, { allowGrant }).then((resp) => {
+    try {
+      ws.send(JSON.stringify({ type: "p2p_control_result", requestId, ...resp }));
+    } catch {}
+  });
+  return true;
 }
 
 /**
@@ -1993,11 +1982,10 @@ function shutdown(reason: string, exitCode = 0) {
   controlServer?.stop();
   controlServer = null;
   codex.stop();
-  roomBridge?.stop();
-  codexRoomInbox.stop();
+  void codexP2P.stopAll();
+  codexP2PInbox.stop();
   codexLocalInbox.stop();
   localChat.stop();
-  roomBridge = null;
   removePidFile();
   removeStatusFile();
   removeControlToken();
@@ -2082,52 +2070,70 @@ writeControlTokenPostBind();
 // the only thing that releases the control port. bootCodex clears it on success.
 armBootDeadline();
 
-// v3 房间接入：连接 broker，将事件以 system_room_event、source:"room" 注入 Claude，
-// 通道显示为 user="Room"。缺少登录凭据或目录房间映射时不启动房间连接。
-// 默认只把成员的 chat 发言作为本机用户指令；task_completed、进出房间和白板始终是 📨 通报。
-// 限制模式下只有本机名单成员的 chat 可信。可信属性由 room-bridge 判定，通道名称仅标识消息来源。
-// 房间事件不进入 Claude→Codex 自动回复路径，避免循环转发。
-const codexRoomInbox = new CodexRoomInbox(codex, () =>
-  !shuttingDown && tuiConnectionState.snapshot().tuiConnected && tuiConnectionState.canReply() && !!roomBridge?.roomId &&
-  evaluateInjectionBudgetGate().allow, log);
-let roomRefresh: Promise<void> | null = null;
-function refreshRoomBridge(): Promise<void> {
-  if (roomRefresh) return roomRefresh;
-  roomBridge?.stop();
-  roomBridge = null;
-  codexRoomInbox.clearPending();
-  roomRefresh = startRoomBridge({
-    cwd: process.cwd(),
-    emit: (text) => emitToClaude(systemMessage("system_room_event", text, "room")),
-    onEvent: (event, text, trusted) => {
-      if (event.kind === "chat" || event.kind === "task_completed") codexRoomInbox.enqueue(text, trusted);
-    },
-    log,
-  }).then(handle => {
-    if (shuttingDown) handle.stop();
-    else {
-      roomBridge = handle;
-      log(`Codex room tools ${handle.roomId ? `enabled for ${handle.roomId}` : "inactive: no mapped room"}`);
+// Session-scoped P2P rooms for Codex (Contracts #1 & #4):
+//  - Independent inbox gated on CodexP2PManager (no legacy Broker roomBridge dependency).
+//  - CODEX_P2P_TOOLS are unconditionally registered on every new thread/start.
+//  - Human `/abg mode ...` typed directly in Codex TUI is intercepted on `tuiUserText`.
+const codexP2PInbox = new CodexRoomInbox(
+  codex,
+  () =>
+    !shuttingDown &&
+    tuiConnectionState.snapshot().tuiConnected &&
+    tuiConnectionState.canReply() &&
+    codexP2P.hasActiveRoomForCurrentThread() &&
+    evaluateInjectionBudgetGate().allow,
+  log,
+  "",
+);
+
+const codexP2P = new CodexP2PManager({
+  getActiveThreadId: () => codex.activeThreadId,
+  onWakeMessage: (_threadId, ev) => {
+    codexP2PInbox.enqueue(ev.renderedText, ev.trusted);
+  },
+  onClearPending: () => {
+    codexP2PInbox.clearPending();
+  },
+  log,
+});
+
+codex.on("tuiUserText", (text: string) => {
+  const grant = parseHumanModeCommand(text);
+  if (!grant) return;
+  codexP2P.applyHumanTuiMode(grant);
+});
+
+codex.configureRoomTools(
+  () => false,
+  async (name, args, valid) => {
+    if (CODEX_P2P_TOOL_NAMES.has(name)) {
+      return codexP2P.callDynamicTool(name, args, valid);
     }
-  }).finally(() => { roomRefresh = null; });
-  return roomRefresh;
-}
-codex.configureRoomTools(() => !!roomBridge?.roomId, async (name, args, valid) => {
-  if (name === "agentbridge_local_inbox") return valid()
-    ? roomToolResult(true, localChat.inbox.slice(-20).map(item => ({ ...item, text: item.text.slice(0, 500) })))
-    : roomToolResult(false, "Session changed before read");
-  if (name !== "agentbridge_local_send") return callRoomTool(roomBridge, name, args, valid);
-  if (!valid()) return roomToolResult(false, "Session changed before send");
-  if (!args || typeof args !== "object" || Array.isArray(args)) return roomToolResult(false, "Expected an object");
-  if (Object.keys(args).some(key => !["text", "to", "in_reply_to"].includes(key))) return roomToolResult(false, "Invalid local message fields");
-  const { text, to, in_reply_to } = args as Record<string, unknown>;
-  if (typeof text !== "string" || !text.trim() || text.length > 4000 ||
-    typeof to !== "string" || !to.trim() || to.length > 128 ||
-    (in_reply_to !== undefined && (typeof in_reply_to !== "string" || !in_reply_to.trim() || in_reply_to.length > 128))) return roomToolResult(false, "Explicit recipient and valid text are required");
-  const result = typeof in_reply_to === "string"
-    ? await localChat.replyMessage("codex", to, in_reply_to, text)
-    : await localChat.sendMessage("codex", to, text);
-  return roomToolResult(result.accepted, result.info ?? "Submitted to daemon; not a read receipt");
-}, refreshRoomBridge, CODEX_LOCAL_TOOLS);
+    if (name === "agentbridge_local_inbox") {
+      return valid()
+        ? roomToolResult(true, localChat.inbox.slice(-20).map((item) => ({ ...item, text: item.text.slice(0, 500) })))
+        : roomToolResult(false, "Session changed before read");
+    }
+    if (name !== "agentbridge_local_send") return roomToolResult(false, `Unknown tool: ${name}`);
+    if (!valid()) return roomToolResult(false, "Session changed before send");
+    if (!args || typeof args !== "object" || Array.isArray(args)) return roomToolResult(false, "Expected an object");
+    if (Object.keys(args).some((key) => !["text", "to", "in_reply_to"].includes(key))) {
+      return roomToolResult(false, "Invalid local message fields");
+    }
+    const { text, to, in_reply_to } = args as Record<string, unknown>;
+    if (
+      typeof text !== "string" || !text.trim() || text.length > 4000 ||
+      typeof to !== "string" || !to.trim() || to.length > 128 ||
+      (in_reply_to !== undefined && (typeof in_reply_to !== "string" || !in_reply_to.trim() || in_reply_to.length > 128))
+    ) {
+      return roomToolResult(false, "Explicit recipient and valid text are required");
+    }
+    const result = typeof in_reply_to === "string"
+      ? await localChat.replyMessage("codex", to, in_reply_to, text)
+      : await localChat.sendMessage("codex", to, text);
+    return roomToolResult(result.accepted, result.info ?? "Submitted to daemon; not a read receipt");
+  },
+  undefined,
+  [...CODEX_LOCAL_TOOLS, ...CODEX_P2P_TOOLS],
+);
 void bootCodex();
-void refreshRoomBridge().catch(e => log(`room bridge start failed: ${String(e)}`));

@@ -1,0 +1,311 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { hostname, networkInterfaces, userInfo } from "node:os";
+
+export const P2P_PROTO_VERSION = 1;
+export const MAX_PEERS_PER_ROOM = 32;
+export const MAX_MESSAGE_CHARS = 4000;
+export const DEFAULT_CHAT_HOP = 2;
+export const DEFAULT_PING_INTERVAL_MS = 15_000;
+export const DEFAULT_PONG_TIMEOUT_MS = 30_000;
+export const DEFAULT_RECONNECT_GRACE_MS = 60_000;
+export const DEFAULT_ALL_COOLDOWN_MS = 30_000;
+export const CLOSE_CODE_AUTH_FAILED = 4401;
+export const CLOSE_CODE_DUPLICATE_CONN = 4010;
+export const CLOSE_CODE_LOCK_MISMATCH = 4403;
+export const CLOSE_CODE_ROOM_MISMATCH = 4404;
+
+export type P2PAgentType = "claude" | "codex" | "agy" | "cli";
+
+export interface PeerInfo {
+  peerId: string;
+  displayName: string;
+  agentType: P2PAgentType;
+  endpoints: string[];
+  seq: number;
+}
+
+export interface ChatPayload {
+  messageId: string;
+  roomId: string;
+  originPeerId: string;
+  originName: string;
+  originAgentType: P2PAgentType;
+  text: string;
+  mentions?: string[];
+  dmTo?: string;
+  hop: number;
+  ts: number;
+}
+
+export type P2PFrame =
+  | {
+      type: "hello";
+      proto: number;
+      roomId: string;
+      locked: boolean;
+      clientNonce: string;
+      peer: PeerInfo;
+    }
+  | {
+      type: "challenge";
+      proto: number;
+      roomId: string;
+      locked: boolean;
+      serverNonce: string;
+      serverProof: string;
+      peer: PeerInfo;
+    }
+  | {
+      type: "auth";
+      clientProof: string;
+    }
+  | {
+      type: "welcome";
+      roomId: string;
+      peers: PeerInfo[];
+    }
+  | {
+      type: "auth_error";
+      code: "room_mismatch" | "lock_mismatch" | "bad_key" | "rate_limited" | "room_full" | "bad_frame";
+      reason: string;
+    }
+  | {
+      type: "peer_list";
+      roomId: string;
+      peers: PeerInfo[];
+    }
+  | {
+      type: "chat";
+      payload: ChatPayload;
+    }
+  | {
+      type: "peer_leaving";
+      roomId: string;
+      peerId: string;
+    }
+  | {
+      type: "ping";
+      ts: number;
+    }
+  | {
+      type: "pong";
+      ts: number;
+    };
+
+/**
+ * Normalize a human room name into a unique room identifier.
+ * Keeps Unicode letters/numbers (Chinese supported) and dashes.
+ */
+export function normalizeRoomName(name: string): string {
+  const slug = String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/[^\p{L}\p{N}-]/gu, "")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (slug === "") {
+    throw new Error(`无效的房间名称「${name}」（需包含字母、数字或中文字符）`);
+  }
+  if (slug.length > 64) {
+    return slug.slice(0, 64);
+  }
+  return slug;
+}
+
+/** Generate an easy-to-share, high-entropy room key like `k9x7-2m4p-8q3n`. */
+export function generateRoomKey(): string {
+  const alphabet = "23456789abcdefghjkmnpqrstuvwxyz";
+  const bytes = randomBytes(12);
+  let raw = "";
+  for (let i = 0; i < 12; i++) {
+    raw += alphabet[bytes[i]! % alphabet.length];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+export function generateNonce(): string {
+  return randomBytes(16).toString("hex");
+}
+
+export function generatePeerId(agentType: P2PAgentType, customName?: string): string {
+  const suffix = randomBytes(2).toString("hex");
+  const clean = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 20);
+  const label = customName ? clean(customName) : "";
+  if (label) return `${agentType}:${label}-${suffix}`;
+  let host = "host";
+  try {
+    host = clean(hostname().split(".")[0] || "host") || "host";
+  } catch {
+    /* ignore */
+  }
+  return `${agentType}@${host}-${suffix}`;
+}
+
+export function defaultDisplayName(agentType: P2PAgentType, customName?: string): string {
+  const trimmed = customName?.trim();
+  if (trimmed) return sanitizeInline(trimmed, 40);
+  let user = "";
+  try {
+    user = userInfo().username;
+  } catch {
+    /* ignore */
+  }
+  const tag = agentType === "claude" ? "Claude" : agentType === "codex" ? "Codex" : agentType === "agy" ? "Antigravity" : "ABG";
+  return user ? `${user}/${tag}` : tag;
+}
+
+/** Strip control chars, format/bidi chars, and newlines. */
+export function sanitizeInline(value: unknown, maxLen = 200): string {
+  const cleaned = String(value ?? "")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ")
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return Array.from(cleaned).slice(0, maxLen).join("");
+}
+
+/**
+ * Compute directional HMAC-SHA256 handshake proof (Contract #2).
+ * Role separation ("server" vs "client") prevents reflection attacks.
+ * For unlocked/public rooms (key === ""), returns a fixed domain-separated marker.
+ */
+export function computeHandshakeProof(params: {
+  key: string;
+  role: "server" | "client";
+  roomId: string;
+  clientNonce: string;
+  serverNonce: string;
+  peerId: string;
+}): string {
+  const msg = `abg-p2p-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`;
+  if (!params.key) {
+    return createHmac("sha256", "abg-p2p-public-room").update(msg).digest("hex");
+  }
+  return createHmac("sha256", params.key).update(msg).digest("hex");
+}
+
+export function verifyHandshakeProof(expectedHex: string, presentedHex: string): boolean {
+  if (typeof presentedHex !== "string" || presentedHex.length !== expectedHex.length) return false;
+  try {
+    const a = Buffer.from(expectedHex, "hex");
+    const b = Buffer.from(presentedHex, "hex");
+    if (a.length !== b.length || a.length === 0) return false;
+    return timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function isLinkLocal(ip: string): boolean {
+  return ip.startsWith("169.254.") || ip.startsWith("127.");
+}
+
+function isLikelyVirtualOrWsl(ifaceName: string, ip: string): boolean {
+  const lower = ifaceName.toLowerCase();
+  if (
+    lower.includes("vethernet") ||
+    lower.includes("wsl") ||
+    lower.includes("docker") ||
+    lower.includes("utun") ||
+    lower.includes("vmnet") ||
+    lower.includes("vbox") ||
+    lower.includes("bridge")
+  ) {
+    return true;
+  }
+  // 172.16.0.0/12 is commonly WSL/Docker virtual bridges; keep as lower priority fallback
+  const m = /^172\.(\d+)\./.exec(ip);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+/**
+ * Collect candidate IPv4 addresses sorted by LAN reachability:
+ * physical LAN IPs (10.x / 192.168.x / other non-virtual) first,
+ * virtual/WSL bridges second, loopback appended last when includeLoopback is true.
+ */
+export function collectLanEndpoints(port: number, opts: { includeLoopback?: boolean; bindHost?: string } = {}): string[] {
+  const physical: string[] = [];
+  const secondary: string[] = [];
+  const seen = new Set<string>();
+
+  if (opts.bindHost && opts.bindHost !== "0.0.0.0" && opts.bindHost !== "::") {
+    const url = `ws://${opts.bindHost}:${port}`;
+    return [url];
+  }
+
+  try {
+    const ifaces = networkInterfaces();
+    for (const [name, entries] of Object.entries(ifaces)) {
+      for (const entry of entries ?? []) {
+        if (entry.internal || entry.family !== "IPv4") continue;
+        const ip = entry.address;
+        if (!ip || isLinkLocal(ip) || seen.has(ip)) continue;
+        seen.add(ip);
+        if (isLikelyVirtualOrWsl(name, ip)) {
+          secondary.push(`ws://${ip}:${port}`);
+        } else {
+          physical.push(`ws://${ip}:${port}`);
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  const out = [...physical, ...secondary];
+  if (opts.includeLoopback !== false) {
+    out.push(`ws://127.0.0.1:${port}`);
+  }
+  return out;
+}
+
+export function parsePeerUrls(raw: string | string[] | undefined): string[] {
+  if (!raw) return [];
+  const parts = Array.isArray(raw) ? raw : raw.split(",");
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    let normalized = trimmed;
+    if (!/^wss?:\/\//i.test(normalized)) {
+      normalized = `ws://${normalized}`;
+    }
+    try {
+      const u = new URL(normalized);
+      if (u.protocol !== "ws:" && u.protocol !== "wss:") continue;
+      const canonical = u.toString().replace(/\/$/, "");
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        out.push(canonical);
+      }
+    } catch {
+      /* ignore malformed URL */
+    }
+  }
+  return out;
+}
+
+export function formatInviteCommand(opts: {
+  roomId: string;
+  endpoints: string[];
+  key?: string | null;
+  commandPrefix?: string;
+}): string {
+  const prefix = opts.commandPrefix ?? "/abg";
+  const lanOnly = opts.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
+  const chosen = lanOnly.length > 0 ? lanOnly.slice(0, 4) : opts.endpoints.slice(0, 2);
+  const peerArg = chosen.length > 0 ? ` --peer ${chosen.join(",")}` : "";
+  const keyArg = opts.key ? ` --key ${opts.key}` : " --public";
+  return `${prefix} join ${opts.roomId}${peerArg}${keyArg}`;
+}

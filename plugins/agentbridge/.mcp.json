@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "agentbridge": {
-      "command": "bun",
-      "args": ["run", "${CLAUDE_PLUGIN_ROOT}/server/bridge-server.js"],
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/run-with-bun.mjs",
+        "${CLAUDE_PLUGIN_ROOT}/server/bridge-server.js"
+      ],
       "env": {
         "AGENTBRIDGE_DAEMON_ENTRY": "./daemon.js"
       }
