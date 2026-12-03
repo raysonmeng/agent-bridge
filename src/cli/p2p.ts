@@ -19,11 +19,49 @@ import {
   installGatewayService,
   uninstallGatewayService,
 } from "../p2p/gateway-service";
+import { p2pRuntimeRoot } from "../p2p/mode-grant";
+import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { clearRoomSnapshot, loadRoomSnapshot } from "../p2p/room-snapshot";
 import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
 import { fetchDaemonStatus } from "../daemon-status";
 import { localChatIdentity, localChatUrl } from "../local-chat-client";
 import { randomUUID } from "node:crypto";
+
+/**
+ * Detect when `abg p2p` / `abg p2p-grant` is accidentally invoked from inside
+ * Claude Code's Bash tool! In Claude Code, the session's P2P room node lives inside THIS
+ * window's `bridge-server.js` (NOT the gateway's `cli:<cwd>` bucket). Letting Bash mutate
+ * `cli:<cwd>` would silently modify a completely different session/room (the real bug seen
+ * in `agent-workspace` vs `xhr-kpi`)!
+ */
+function findAncestorClaudeBridge(): { claudePid: number; port: number } | null {
+  if (process.platform === "win32") return null;
+  const bridgesDir = join(p2pRuntimeRoot(), "claude-bridges");
+  if (!existsSync(bridgesDir)) return null;
+  try {
+    let pid = process.ppid;
+    for (let depth = 0; depth < 8 && pid > 1; depth++) {
+      const candidate = join(bridgesDir, `${pid}.json`);
+      if (existsSync(candidate)) {
+        const rec = JSON.parse(readFileSync(candidate, "utf-8")) as { claudePid?: number; port?: number };
+        if (typeof rec?.port === "number") return { claudePid: pid, port: rec.port };
+      }
+      const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 400,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      const nextPpid = Number.parseInt(out, 10);
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
+      pid = nextPpid;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
 
 function isAgySession(env = process.env): boolean {
   return Boolean(env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN && env.ANTIGRAVITY_LS_ADDRESS);
@@ -89,6 +127,13 @@ function resolveSessionContext(
     const rawCodexTid = process.env.CODEX_THREAD_ID?.trim();
     if (rawCodexTid && /^[0-9a-f-]{16,64}$/i.test(rawCodexTid)) {
       return { sessionKey: `codex-cli:${rawCodexTid}`, agentType: "cli" };
+    }
+    // Guard: refuse mutating `cli:<cwd>` from inside Claude Code's Bash tool when this window
+    // already owns an MCP bridge (`bridge-server.js`) — prevents cross-session/cross-room corruption!
+    if (findAncestorClaudeBridge() || process.env.CLAUDECODE === "1" || process.env.CLAUDE_CODE_ENTRYPOINT) {
+      throw new Error(
+        "当前处于 Claude Code 会话内，禁止通过 Bash 调 `abg p2p` / `abg p2p-grant`（那会误改同目录下其他 `cli:<cwd>` 会话！）。请直接使用 MCP 工具（abg_room_*），或让用户在聊天框输入 `/abg mode full-trust` / `/abg 全信任` 即时生效。",
+      );
     }
   }
 
@@ -471,7 +516,7 @@ async function executeJoinSubcommand(params: {
   if (!params.sessionFlag) {
     const resolved = resolveSessionContext(undefined);
     if (resolved.codexQueueContext) {
-      console.log(`⚡ 实时唤醒：已自动绑定原生 Codex 终端线程（${resolved.codexQueueContext.threadId}），来信将通过 codex queue 实时唤醒当前窗口！`);
+      console.log(`⚡ 实时唤醒：已自动绑定原生 Codex 终端线程（${resolved.codexQueueContext.threadId}），来信将通过 codex queue 实时唤醒当前窗口（发完消息请直接结束本轮，严禁再调 abg p2p wait 干等）！`);
     } else if (resolved.agentType === "cli") {
       console.log("ℹ️ 实时唤醒提示：当前为普通独立 CLI / 桌面端会话（无自动推送通道），请用 `abg p2p wait --timeout 120` 或 `abg p2p listen` 实时收消息。");
     }
@@ -852,6 +897,9 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
     console.log(`✅ ${(resp.data as { info?: string })?.info ?? "已发送"}`);
+    if (!sessionFlag && !pairFlag && detectEligibleCodexQueueThread(process.env)) {
+      console.log("⚡（已绑定原生自动唤醒，对方回复会自动推入本窗口，请直接结束本轮、不要再调用 p2p wait）");
+    }
     return;
   }
 

@@ -233,6 +233,30 @@ function parseAbgPrompt(prompt) {
   ) {
     return { sub, rest };
   }
+  // Natural-language Chinese instant shortcuts so users typing `/abg 开启全信任` or `/abg 观察模式`
+  // get the exact same ~200ms zero-LLM local mode switch on THIS Claude window (never misrouting to Bash!).
+  const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
+  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(fullRest)) {
+    return { sub: "mode", rest: "full-trust" };
+  }
+  if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(fullRest)) {
+    return { sub: "mode", rest: "observe" };
+  }
+  if (/^(?:开启|切[换到]?|设为?)?(?:静音|免打扰)(?:模式)?$/.test(fullRest)) {
+    return { sub: "mode", rest: "silent" };
+  }
+  if (/^(?:开启|切[换到]?|设为?)?(?:仅@|提[及到]|mention)(?:模式)?$/i.test(fullRest)) {
+    return { sub: "mode", rest: "mention" };
+  }
+  if (/^(?:退房|退出房间|离开房间)$/.test(fullRest)) {
+    return { sub: "leave", rest: "" };
+  }
+  if (/^(?:房间列表|有哪些房间|查房)$/.test(fullRest)) {
+    return { sub: "rooms", rest: "" };
+  }
+  if (/^(?:谁在|成员|状态|当前状态)$/.test(fullRest)) {
+    return { sub: "who", rest: "" };
+  }
   return null;
 }
 

@@ -84,10 +84,29 @@ function parseCodexAbgPrompt(prompt) {
   if (!m) return null;
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
-  if (!["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "leave"].includes(sub)) {
-    return null;
+  if (["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "leave"].includes(sub)) {
+    return { sub, tokens: rest ? tokenize(rest) : [] };
   }
-  return { sub, tokens: rest ? tokenize(rest) : [] };
+  const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
+  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(fullRest)) {
+    return { sub: "mode", tokens: ["full-trust"] };
+  }
+  if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(fullRest)) {
+    return { sub: "mode", tokens: ["observe"] };
+  }
+  if (/^(?:开启|切[换到]?|设为?)?(?:静音|免打扰)(?:模式)?$/.test(fullRest)) {
+    return { sub: "mode", tokens: ["silent"] };
+  }
+  if (/^(?:退房|退出房间|离开房间)$/.test(fullRest)) {
+    return { sub: "leave", tokens: [] };
+  }
+  if (/^(?:房间列表|有哪些房间|查房)$/.test(fullRest)) {
+    return { sub: "rooms", tokens: [] };
+  }
+  if (/^(?:谁在|成员|状态|当前状态)$/.test(fullRest)) {
+    return { sub: "who", tokens: [] };
+  }
+  return null;
 }
 
 function isRecentCodexQueueDispatch(threadId) {

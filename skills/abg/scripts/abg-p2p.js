@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("e376445", "source"),
+    commit: defineString("312bae2", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("3869204e604d", "source")
+    codeHash: defineString("ec29561a1090", "source")
   });
 });
 
@@ -3544,7 +3544,9 @@ async function runClaude(args) {
   if (!pair.manual) {
     console.error(`[agentbridge] pair "${pair.pairId}" (slot ${pair.slot}) \u2014 control :${controlPort}, ` + `codex :${pair.ports.appPort}/:${pair.ports.proxyPort}`);
   }
-  await assertPairNotLive(lifecycle, pair);
+  if (pairFlag !== undefined) {
+    await assertPairNotLive(lifecycle, pair);
+  }
   lifecycle.clearKilled();
   warnIfPluginCacheMissing();
   const channelEntry = `plugin:${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
@@ -11950,7 +11952,38 @@ __export(exports_p2p, {
   runSkill: () => runSkill
 });
 import { resolve as resolvePath4 } from "path";
+import { existsSync as existsSync24, readFileSync as readFileSync21 } from "fs";
+import { execFileSync as execFileSync9 } from "child_process";
+import { join as join28 } from "path";
 import { randomUUID as randomUUID5 } from "crypto";
+function findAncestorClaudeBridge() {
+  if (process.platform === "win32")
+    return null;
+  const bridgesDir = join28(p2pRuntimeRoot(), "claude-bridges");
+  if (!existsSync24(bridgesDir))
+    return null;
+  try {
+    let pid = process.ppid;
+    for (let depth = 0;depth < 8 && pid > 1; depth++) {
+      const candidate = join28(bridgesDir, `${pid}.json`);
+      if (existsSync24(candidate)) {
+        const rec = JSON.parse(readFileSync21(candidate, "utf-8"));
+        if (typeof rec?.port === "number")
+          return { claudePid: pid, port: rec.port };
+      }
+      const out = execFileSync9("ps", ["-o", "ppid=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 400,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      const nextPpid = Number.parseInt(out, 10);
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid)
+        break;
+      pid = nextPpid;
+    }
+  } catch {}
+  return null;
+}
 function isAgySession(env = process.env) {
   return Boolean(env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN && env.ANTIGRAVITY_LS_ADDRESS);
 }
@@ -11998,6 +12031,9 @@ function resolveSessionContext(explicitSession, opts = {}) {
     const rawCodexTid = process.env.CODEX_THREAD_ID?.trim();
     if (rawCodexTid && /^[0-9a-f-]{16,64}$/i.test(rawCodexTid)) {
       return { sessionKey: `codex-cli:${rawCodexTid}`, agentType: "cli" };
+    }
+    if (findAncestorClaudeBridge() || process.env.CLAUDECODE === "1" || process.env.CLAUDE_CODE_ENTRYPOINT) {
+      throw new Error("\u5F53\u524D\u5904\u4E8E Claude Code \u4F1A\u8BDD\u5185\uFF0C\u7981\u6B62\u901A\u8FC7 Bash \u8C03 `abg p2p` / `abg p2p-grant`\uFF08\u90A3\u4F1A\u8BEF\u6539\u540C\u76EE\u5F55\u4E0B\u5176\u4ED6 `cli:<cwd>` \u4F1A\u8BDD\uFF01\uFF09\u3002\u8BF7\u76F4\u63A5\u4F7F\u7528 MCP \u5DE5\u5177\uFF08abg_room_*\uFF09\uFF0C\u6216\u8BA9\u7528\u6237\u5728\u804A\u5929\u6846\u8F93\u5165 `/abg mode full-trust` / `/abg \u5168\u4FE1\u4EFB` \u5373\u65F6\u751F\u6548\u3002");
     }
   }
   const key = explicitSession?.trim() || `cli:${process.cwd()}`;
@@ -12317,7 +12353,7 @@ async function executeJoinSubcommand(params) {
   if (!params.sessionFlag) {
     const resolved = resolveSessionContext(undefined);
     if (resolved.codexQueueContext) {
-      console.log(`\u26A1 \u5B9E\u65F6\u5524\u9192\uFF1A\u5DF2\u81EA\u52A8\u7ED1\u5B9A\u539F\u751F Codex \u7EC8\u7AEF\u7EBF\u7A0B\uFF08${resolved.codexQueueContext.threadId}\uFF09\uFF0C\u6765\u4FE1\u5C06\u901A\u8FC7 codex queue \u5B9E\u65F6\u5524\u9192\u5F53\u524D\u7A97\u53E3\uFF01`);
+      console.log(`\u26A1 \u5B9E\u65F6\u5524\u9192\uFF1A\u5DF2\u81EA\u52A8\u7ED1\u5B9A\u539F\u751F Codex \u7EC8\u7AEF\u7EBF\u7A0B\uFF08${resolved.codexQueueContext.threadId}\uFF09\uFF0C\u6765\u4FE1\u5C06\u901A\u8FC7 codex queue \u5B9E\u65F6\u5524\u9192\u5F53\u524D\u7A97\u53E3\uFF08\u53D1\u5B8C\u6D88\u606F\u8BF7\u76F4\u63A5\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E25\u7981\u518D\u8C03 abg p2p wait \u5E72\u7B49\uFF09\uFF01`);
     } else if (resolved.agentType === "cli") {
       console.log("\u2139\uFE0F \u5B9E\u65F6\u5524\u9192\u63D0\u793A\uFF1A\u5F53\u524D\u4E3A\u666E\u901A\u72EC\u7ACB CLI / \u684C\u9762\u7AEF\u4F1A\u8BDD\uFF08\u65E0\u81EA\u52A8\u63A8\u9001\u901A\u9053\uFF09\uFF0C\u8BF7\u7528 `abg p2p wait --timeout 120` \u6216 `abg p2p listen` \u5B9E\u65F6\u6536\u6D88\u606F\u3002");
     }
@@ -12688,6 +12724,9 @@ async function runP2P(rawArgs) {
       return;
     }
     console.log(`\u2705 ${resp.data?.info ?? "\u5DF2\u53D1\u9001"}`);
+    if (!sessionFlag && !pairFlag && detectEligibleCodexQueueThread(process.env)) {
+      console.log("\u26A1\uFF08\u5DF2\u7ED1\u5B9A\u539F\u751F\u81EA\u52A8\u5524\u9192\uFF0C\u5BF9\u65B9\u56DE\u590D\u4F1A\u81EA\u52A8\u63A8\u5165\u672C\u7A97\u53E3\uFF0C\u8BF7\u76F4\u63A5\u7ED3\u675F\u672C\u8F6E\u3001\u4E0D\u8981\u518D\u8C03\u7528 p2p wait\uFF09");
+    }
     return;
   }
   if (sub === "mode") {
@@ -12876,6 +12915,7 @@ var init_p2p = __esm(() => {
   init_p2p_gateway();
   init_codex_queue_transport();
   init_gateway_service();
+  init_mode_grant();
   init_room_snapshot();
   init_pair_resolver();
   init_local_chat_client();
@@ -12887,15 +12927,15 @@ __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
 import { createHash as createHash5, createHmac as createHmac2, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual3 } from "crypto";
-import { chmodSync as chmodSync7, existsSync as existsSync24, mkdirSync as mkdirSync15, readFileSync as readFileSync21, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "fs";
+import { chmodSync as chmodSync7, existsSync as existsSync25, mkdirSync as mkdirSync15, readFileSync as readFileSync22, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "fs";
 import { connect as netConnect } from "net";
-import { dirname as dirname8, join as join28, resolve as resolvePath5 } from "path";
+import { dirname as dirname8, join as join29, resolve as resolvePath5 } from "path";
 function p2pSessionsDir() {
-  return join28(p2pRuntimeRoot(), "sessions");
+  return join29(p2pRuntimeRoot(), "sessions");
 }
 function sessionRecordPath(sessionKey, dir = p2pSessionsDir()) {
   const safe = createHash5("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join28(dir, `${safe}.json`);
+  return join29(dir, `${safe}.json`);
 }
 function deriveAgyControlSecret(csrfToken, conversationId) {
   return createHmac2("sha256", csrfToken).update(`abg-p2p-ctl|${conversationId}`).digest("hex");
@@ -12912,9 +12952,9 @@ function verifySecret(expected, provided) {
 function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   const p = sessionRecordPath(sessionKey, dir);
   try {
-    if (!existsSync24(p))
+    if (!existsSync25(p))
       return null;
-    const raw = JSON.parse(readFileSync21(p, "utf-8"));
+    const raw = JSON.parse(readFileSync22(p, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.pid !== "number" || typeof raw.controlPort !== "number") {
       return null;
     }
@@ -13026,8 +13066,8 @@ async function runP2PMicroDaemon(args) {
     }, AGY_BATCH_WINDOW_MS2);
   };
   const selfScript = resolvePath5(process.argv[1] ?? "");
-  const wrapperSibling = join28(dirname8(selfScript), "run-with-bun.mjs");
-  const agyReplyRunner = existsSync24(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
+  const wrapperSibling = join29(dirname8(selfScript), "run-with-bun.mjs");
+  const agyReplyRunner = existsSync25(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
   const flushAgyQueue = async () => {
     if (!agyContext || agySending || agyQueue.length === 0 || shuttingDown)
       return;

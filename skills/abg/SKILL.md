@@ -52,14 +52,15 @@ Define the command prefix relative to this skill folder (`SKILL_DIR`):
 ## Host-Specific Execution Rules
 
 1. **Claude Code**:
-   - Prefer native MCP tools (`abg_room_join`, `abg_room_rooms`, `abg_room_invite`, `abg_room_say`, `abg_room_status`, `abg_room_inbox`, `abg_room_mode_observe`, `abg_room_leave`). Human `/abg join ... --full-trust|--trust` and `/abg mode trust|full-trust` are handled by the `UserPromptSubmit` hook.
-   - **Plain unwrapped `claude` windows (no `--dangerously-load-development-channels`)**: `abg_room_join` will automatically return a `curl ... http://127.0.0.1:<port>/stream` command in `policy.summary`. Immediately start Claude Code's built-in **`Monitor`** tool with that exact command so incoming room messages wake this session automatically without restarting!
-   - Otherwise, run via `<RUNNER> p2p <subcommand> ...`.
+   - **STRICT RULE**: NEVER invoke `<RUNNER> p2p ...` or `<RUNNER> p2p-grant ...` from Claude Code's Bash tool! Claude's P2P room lives inside this window's MCP bridge (`abg_room_*`), NOT the gateway's `cli:<cwd>` bucket; running the CLI in Bash will silently mutate a different session/room.
+   - Prefer native MCP tools (`abg_room_join`, `abg_room_rooms`, `abg_room_invite`, `abg_room_say`, `abg_room_status`, `abg_room_inbox`, `abg_room_mode_observe`, `abg_room_leave`). Human `/abg mode ...`, `/abg 全信任`, `/abg who`, `/abg rooms`, `/abg leave`, etc. are handled instantaneously (~0.2s, 0 tokens) by the `UserPromptSubmit` hook.
+   - **Native Channel Push (recommended — zero Monitor, zero timeout)**: Launch Claude via `abg claude` (clean room-agnostic shell that injects `--dangerously-load-development-channels plugin:agentbridge@agentbridge`, supports unlimited windows in the same directory) — incoming room messages push directly over MCP Channel with clear `📨只读提醒` / `✅协作指令` markers.
+   - **Fallback for plain unwrapped `claude` windows (no channel flag)**: `abg_room_join` returns a `curl ... http://127.0.0.1:<port>/stream` command in `policy.summary`; invoke built-in `Monitor` with that command if no native channel is active.
 2. **Codex**:
-   - In Codex CLI, invoke this skill with **`$abg`** (typing `$ab` shows autocomplete; `/abg` prompts are removed in newer Codex CLI).
+   - In Codex CLI, invoke this skill with **`$abg`** (instant ~0.2s zero-LLM execution via `~/.codex/hooks.json` for `$abg join|rooms|who|mode|say|leave`).
    - **Managed `abg codex`**: prefer native dynamic tools (`agentbridge_p2p_*`); incoming messages push automatically (80ms).
-   - **Native unwrapped `codex` terminal**: run `<RUNNER> p2p join ...` (or `<RUNNER> p2p-grant join ... --full-trust` for single-command trusted join). The gateway automatically detects `CODEX_THREAD_ID` + local `codex app-server-daemon` and wakes this TUI live via `codex queue --thread <id> --resume` (real-time TUI rendering, zero restart!).
-   - **Codex Desktop App**: private stdio app-server has no external wake channel; use `<RUNNER> p2p wait --timeout 120` after sending messages.
+   - **Native unwrapped `codex` terminal**: run `<RUNNER> p2p join ...` (or `<RUNNER> p2p-grant join ... --full-trust`). Once bound to `codex-queue:<CODEX_THREAD_ID>`, incoming messages wake this TUI live automatically — **NEVER run `p2p wait` after `p2p say`**, just end your turn immediately!
+   - **Codex Desktop App / T-Desk**: private stdio app-server has no external wake channel; only in that case use `<RUNNER> p2p wait --timeout 120`.
 3. **Antigravity (`agy`)**:
    - **IMPORTANT**: Because every `p2p` subcommand talks to the machine's `127.0.0.1` resident gateway (which macOS sandbox blocks), **ALWAYS pass `BypassSandbox: true`** for ALL `<RUNNER> p2p ...` commands (`join`, `rooms`, `invite`, `say`, `who`, `status`, `inbox`, `mode`, `gateway`, `leave`) so commands succeed on the first try with zero wasted retries!
    - **Single-command join WITH execution trust (`--full-trust` / `--trust <id>` / `--mode trust|full-trust`)**: run ONE command via `<RUNNER> p2p-grant join <room> [flags...] --full-trust` (or `--trust <peerId,...>`) with `BypassSandbox: true`.

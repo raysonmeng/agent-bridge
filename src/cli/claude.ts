@@ -77,12 +77,14 @@ export async function runClaude(args: string[]) {
     );
   }
 
-  // Conflict guard: refuse to launch a SECOND Claude frontend into a pair that
-  // already has a LIVE one (the confirmed "smart" behaviour: live → error here,
-  // stale/none → fall through and let admission take over). Also applies in
-  // explicit manual mode so manual sessions do not silently fight over attach.
-  // Fail-open on any probe error.
-  await assertPairNotLive(lifecycle, pair);
+  // Conflict guard: ONLY enforce strict 1v1 pair exclusivity when the user explicitly
+  // passed `--pair <name>` (classic 1v1 Claude↔Codex bridge mode). Plain `abg claude`
+  // is a clean room-agnostic shell that can open unlimited windows in the same directory
+  // so every window gets native MCP Channel Push (no Monitor fallback!) and joins P2P
+  // rooms on demand via `/abg join`.
+  if (pairFlag !== undefined) {
+    await assertPairNotLive(lifecycle, pair);
+  }
 
   lifecycle.clearKilled();
 

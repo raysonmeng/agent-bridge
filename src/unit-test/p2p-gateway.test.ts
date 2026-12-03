@@ -1318,5 +1318,14 @@ describe("Restart persistence with exact authorization restoration", () => {
     const joinOut = JSON.parse(joinProc.stdout.toString("utf-8"));
     expect(joinOut.continue).toBeUndefined();
     expect(joinOut.hookSpecificOutput?.additionalContext).toContain('room="fast-room"');
+
+    // 3. Chinese natural-language shortcut `/abg 开启全信任模型` maps directly to `mode=full-trust` grant (never misrouted to Bash!)
+    const zhModeProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "/abg 开启全信任模型", cwd: runtimeRoot })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(zhModeProc.exitCode).toBe(0);
+    const zhOut = JSON.parse(zhModeProc.stdout.toString("utf-8"));
+    expect(zhOut.hookSpecificOutput?.additionalContext).toContain("mode=full-trust");
   });
 });

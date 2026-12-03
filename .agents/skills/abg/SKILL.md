@@ -28,12 +28,11 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 ## Host-Specific Execution Rules
 
 1. **Claude Code**:
-   - Prefer native MCP tools (`abg_room_join`, `abg_room_rooms`, `abg_room_invite`, `abg_room_say`, `abg_room_status`, `abg_room_inbox`, `abg_room_mode_observe`, `abg_room_leave`). Human `/abg join ... --full-trust|--trust` and `/abg mode trust|full-trust` are handled by the `UserPromptSubmit` hook.
-   - **Plain unwrapped `claude` windows (no `--dangerously-load-development-channels`)**: `abg_room_join` returns a `curl ... http://127.0.0.1:<port>/stream` command in `policy.summary`. Immediately invoke Claude Code's built-in **`Monitor`** tool with that exact command so incoming room messages wake this session automatically without restarting!
+   - **STRICT RULE**: NEVER invoke `abg p2p ...` or `abg p2p-grant ...` from Claude Code's Bash tool (that mutates a different `cli:<cwd>` session!). Always use native MCP tools (`abg_room_*`), and tell the user to type `/abg mode full-trust` (or `/abg 全信任`) directly in chat for instant ~0.2s mode changes.
+   - **Native Channel Push (recommended)**: Launch via `abg claude` (room-agnostic shell, unlimited windows per cwd, zero Monitor). Plain unwrapped `claude` falls back to built-in `Monitor` if `policy.summary` returns a `/stream` command.
 2. **Codex**:
-   - In Codex CLI, invoke this skill with **`$abg`** (typing `$ab` shows autocomplete; `/abg` prompts were removed in newer Codex CLI).
-   - **Managed `abg codex`**: prefer native dynamic tools (`agentbridge_p2p_*`); incoming messages push automatically (80ms).
-   - **Native unwrapped `codex` terminal**: run `abg p2p join ...` (or `abg p2p-grant join ... --full-trust` for single-command trusted join). The gateway automatically detects `CODEX_THREAD_ID` + local `codex app-server-daemon` and wakes this TUI live via `codex queue --thread <id> --resume` (zero restart!).
-   - **Codex Desktop App**: private stdio app-server has no external wake channel; use `abg p2p wait --timeout 120` after sending messages.
+   - Invoke with **`$abg`** (instant ~0.2s zero-LLM execution via `~/.codex/hooks.json`).
+   - **Native unwrapped `codex` terminal**: binds `codex-queue:<CODEX_THREAD_ID>` automatically; **NEVER call `p2p wait` after `p2p say`**, just end the turn and wait for live push!
+   - **Codex Desktop App / T-Desk**: private stdio app-server has no external wake channel; only then use `abg p2p wait --timeout 120`.
 3. **Antigravity (`agy`)**:
    - Always pass `BypassSandbox: true` when running `node "$HOME/.agents/skills/abg/scripts/run-with-bun.mjs" "$HOME/.agents/skills/abg/scripts/abg-p2p.js" p2p <subcommand> ...`; for human-requested single-command trusted join or elevation, run `p2p-grant join <room> ... --full-trust|--trust <id>` or `p2p-grant <trust|full-trust|unpin>` (do NOT set `p2p-grant` to Always Allow).
