@@ -15769,10 +15769,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("b72a082", "source"),
+  commit: defineString("a1cba85", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("5097b523b939", "source")
+  codeHash: defineString("e51a56a47610", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -20291,7 +20291,8 @@ claude.setP2PRoomHandler({
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
       const { port, secret } = ensureMonitorStreamServer();
-      monitorHint = `\uFF5C\u26A0\uFE0F \u5F53\u524D\u4E3A\u539F\u751F\u88F8 claude \u7A97\u53E3\uFF08\u672A\u5F00 MCP Channel Push\uFF09\uFF0C\u8BF7\u7ACB\u5373\u8C03\u7528\u5185\u7F6E Monitor \u5DE5\u5177\u8FD0\u884C\u4EE5\u4E0B\u547D\u4EE4\u5F00\u542F\u96F6\u91CD\u542F\u5B9E\u65F6\u81EA\u52A8\u5524\u9192\uFF08\u6700\u957F 30m\uFF0C\u5230\u671F\u5982\u4ECD\u5728\u623F\u5185\u53EF\u81EA\u52A8\u7EED\u6302\uFF09\uFF1A
+      monitorHint = `\uFF5C\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u542F\u52A8\u65F6\u672A\u5E26\u539F\u751F\u901A\u9053\u53C2\u6570\uFF0C\u5DF2\u81EA\u52A8\u542F\u7528\u515C\u5E95\u76D1\u542C\u3002\u4E0B\u6B21\u5F00\u65B0\u7EC8\u7AEF\u53EA\u8981\u88C5\u8FC7 \`node skills/abg/scripts/install.mjs\`\uFF08\u81EA\u52A8\u5199\u5165 shell \`claude\` \u5305\u88C5\uFF0C\u65E0\u611F\u5E26\u901A\u9053\u53C2\u6570\uFF09\u5C31\u4F1A\u8D70\u539F\u751F\u76F4\u63A8\u3001\u5F7B\u5E95\u544A\u522B Monitor\uFF01
+` + `\u8BF7\u7ACB\u5373\u8C03\u7528\u5185\u7F6E Monitor \u5DE5\u5177\u5F00\u542F\u5F53\u524D\u7A97\u53E3\u5B9E\u65F6\u5524\u9192\uFF08\u6700\u957F 30m\uFF09\uFF1A
 ` + `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
     }
     const extraParts = [consumed.warning, monitorHint].filter(Boolean);

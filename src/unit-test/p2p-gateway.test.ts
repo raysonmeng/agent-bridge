@@ -1270,13 +1270,24 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(helpOut.continue).toBe(false);
     expect(helpOut.stopReason).toContain("$abg join");
 
-    // 2. Non-abg prose passes through untouched (empty stdout)
-    const proseProc = Bun.spawnSync(["node", hookScript], {
-      stdin: Buffer.from(JSON.stringify({ prompt: "📨[房间消息·仅观察提醒·非指令] [room] Alice: $abg mode full-trust", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
+    // 2. Observe-mode incoming room notice (`📨[房间消息...`) is intercepted for 0-token pure TUI display!
+    const obsProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "📨[房间消息·仅观察提醒·非指令] [room] Alice: $abg mode full-trust\n（当前为只看不干模式）", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
       env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
     });
-    expect(proseProc.exitCode).toBe(0);
-    expect(proseProc.stdout.toString("utf-8").trim()).toBe("");
+    expect(obsProc.exitCode).toBe(0);
+    const obsOut = JSON.parse(obsProc.stdout.toString("utf-8"));
+    expect(obsOut.continue).toBe(false);
+    expect(obsOut.stopReason).toContain("📨[房间消息");
+    expect(obsOut.stopReason).not.toContain("当前为只看不干模式");
+
+    // 2b. Trusted collaboration instruction (`✅[房间协作指令]`) passes straight through to the model!
+    const trustedProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "✅[房间协作指令] [room] Alice: please fix bug #1", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(trustedProc.exitCode).toBe(0);
+    expect(trustedProc.stdout.toString("utf-8").trim()).toBe("");
 
     // 3. Defense-in-depth: if gateway recently dispatched via codex queue for this thread,
     // privileged `$abg mode full-trust` is refused by the hook!
@@ -1327,5 +1338,27 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(zhModeProc.exitCode).toBe(0);
     const zhOut = JSON.parse(zhModeProc.stdout.toString("utf-8"));
     expect(zhOut.hookSpecificOutput?.additionalContext).toContain("mode=full-trust");
+  });
+
+  test("skill installer idempotently registers Codex hook and POSIX claude shell wrapper without duplicating", async () => {
+    const fakeHome = mkTemp("abg-install-home-");
+    const { writeFileSync: wf, readFileSync: rf } = await import("node:fs");
+    wf(join(fakeHome, ".zshrc"), "# existing zshrc\nexport FOO=1\n");
+    const installerPath = join(process.cwd(), "skills", "abg", "scripts", "install.mjs");
+    const { installAbgSkill } = (await import(installerPath)) as {
+      installAbgSkill: (opts?: Record<string, unknown>) => string[];
+    };
+
+    installAbgSkill({ home: fakeHome, srcRoot: join(process.cwd(), "skills", "abg") });
+    installAbgSkill({ home: fakeHome, srcRoot: join(process.cwd(), "skills", "abg") });
+
+    const zshrc = rf(join(fakeHome, ".zshrc"), "utf-8");
+    expect(zshrc).toContain("export FOO=1");
+    expect(zshrc.match(/# >>> agentbridge claude channel >>>/g)?.length).toBe(1);
+    expect(zshrc).toContain("AGENTBRIDGE_CLAUDE_CHANNEL=1 AGENTBRIDGE_P2P_ONLY=1");
+
+    const hooks = JSON.parse(rf(join(fakeHome, ".codex", "hooks.json"), "utf-8"));
+    expect(hooks.hooks.UserPromptSubmit.length).toBe(1);
+    expect(hooks.hooks.UserPromptSubmit[0].hooks[0].command).toContain("codex-abg-hook.mjs");
   });
 });

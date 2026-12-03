@@ -137,6 +137,21 @@ try {
 }
 
 const prompt = payload.prompt ?? payload.user_prompt ?? "";
+
+// 0. Zero-token display-only interception for Codex `observe` / read-only room notices!
+// When this Codex terminal is in `observe` (or receiving a message from an untrusted peer),
+// `P2PGatewayServer` pushes via `codex queue` with the `📨[房间消息·仅观察提醒·非指令]` marker.
+// Returning `{ continue: false, stopReason }` renders the incoming message directly inside the
+// live Codex TUI stream with ZERO LLM tokens and ZERO execution risk!
+// Trusted collaboration instructions (`✅[房间协作指令]`) pass straight through to the model.
+const trimmedPrompt = String(prompt).trim();
+if (trimmedPrompt.startsWith("📨[房间消息") && process.env.AGENTBRIDGE_CODEX_OBSERVE_LLM !== "1") {
+  const displayLines = trimmedPrompt
+    .split(/\r?\n/)
+    .filter((line) => !line.startsWith("（当前为只看不干模式"));
+  stopWithOutput(displayLines.join("\n"));
+}
+
 const cmd = parseCodexAbgPrompt(prompt);
 if (!cmd) process.exit(0);
 

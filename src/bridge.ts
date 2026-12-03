@@ -615,7 +615,8 @@ claude.setP2PRoomHandler({
     if (!claudeHasNativeChannel) {
       const { port, secret } = ensureMonitorStreamServer();
       monitorHint =
-        `｜⚠️ 当前为原生裸 claude 窗口（未开 MCP Channel Push），请立即调用内置 Monitor 工具运行以下命令开启零重启实时自动唤醒（最长 30m，到期如仍在房内可自动续挂）：\n` +
+        `｜⚠️ 当前窗口启动时未带原生通道参数，已自动启用兜底监听。下次开新终端只要装过 \`node skills/abg/scripts/install.mjs\`（自动写入 shell \`claude\` 包装，无感带通道参数）就会走原生直推、彻底告别 Monitor！\n` +
+        `请立即调用内置 Monitor 工具开启当前窗口实时唤醒（最长 30m）：\n` +
         `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
     }
     const extraParts = [consumed.warning, monitorHint].filter(Boolean);

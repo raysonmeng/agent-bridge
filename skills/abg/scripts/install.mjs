@@ -56,6 +56,55 @@ function registerCodexInstantHook(home, dryRun) {
   return hooksJsonPath;
 }
 
+const CLAUDE_WRAPPER_START = "# >>> agentbridge claude channel >>>";
+const CLAUDE_WRAPPER_END = "# <<< agentbridge claude channel <<<";
+
+function buildPosixClaudeWrapper() {
+  return [
+    CLAUDE_WRAPPER_START,
+    "claude() {",
+    "  local _abg_passthrough=0",
+    '  for _abg_arg in "$@"; do',
+    '    case "$_abg_arg" in',
+    "      -p|--print|-v|--version|-h|--help|--channels|--channels=*|--dangerously-load-development-channels|--dangerously-load-development-channels=*|mcp|plugin|config|doctor|update|install|migrate-installer|setup-token|auth|api|agents|auto-mode)",
+    "        _abg_passthrough=1; break ;;",
+    "    esac",
+    "  done",
+    '  if [ "$_abg_passthrough" = "1" ] || [ "${AGENTBRIDGE_NO_CHANNEL_WRAPPER:-0}" = "1" ]; then',
+    '    command claude "$@"',
+    "  else",
+    '    AGENTBRIDGE_CLAUDE_CHANNEL=1 AGENTBRIDGE_P2P_ONLY=1 command claude --dangerously-load-development-channels plugin:agentbridge@agentbridge "$@"',
+    "  fi",
+    "}",
+    CLAUDE_WRAPPER_END,
+  ].join("\n");
+}
+
+function registerShellClaudeWrapper(home, dryRun) {
+  if (process.platform === "win32") return [];
+  const block = buildPosixClaudeWrapper();
+  const candidates = [join(home, ".zshrc"), join(home, ".bashrc")];
+  const updated = [];
+  for (const rcPath of candidates) {
+    if (!existsSync(rcPath)) continue;
+    const content = readFileSync(rcPath, "utf-8");
+    let next;
+    const startIdx = content.indexOf(CLAUDE_WRAPPER_START);
+    const endIdx = content.indexOf(CLAUDE_WRAPPER_END);
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+      next = content.slice(0, startIdx) + block + content.slice(endIdx + CLAUDE_WRAPPER_END.length);
+    } else {
+      const sep = content.endsWith("\n") ? "\n" : "\n\n";
+      next = `${content}${sep}${block}\n`;
+    }
+    if (next !== content && !dryRun) {
+      writeFileSync(rcPath, next, "utf-8");
+    }
+    updated.push(rcPath);
+  }
+  return updated;
+}
+
 function targetSkillDirs(home = homedir()) {
   const dirs = [
     join(home, ".agents", "skills", "abg"),
@@ -106,6 +155,9 @@ export function installAbgSkill(opts = {}) {
   }
   if (opts.registerCodexHook !== false) {
     registerCodexInstantHook(home, dryRun);
+  }
+  if (opts.registerShellWrapper !== false) {
+    registerShellClaudeWrapper(home, dryRun);
   }
   return installed;
 }
