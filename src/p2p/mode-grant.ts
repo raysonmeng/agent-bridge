@@ -428,7 +428,8 @@ export function consumeHumanJoinPolicyGrant(
         warning: "⚠️ 进房授权文件内容非法（策略校验失败），已丢弃并按默认 observe 模式加入",
       };
     }
-    // M3: If grant is bound to a specific sessionId, consumer MUST present the matching sessionId
+    // M3: If BOTH grant and consumer know their sessionId, require exact match;
+    // also if grant was explicitly env-bound (both sides share env) and consumer has none, reject.
     if (parsed.sessionId && opts.sessionId !== parsed.sessionId) {
       return {
         grant: null,

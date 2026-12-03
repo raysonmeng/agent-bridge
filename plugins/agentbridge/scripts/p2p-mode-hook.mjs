@@ -172,7 +172,10 @@ try {
 
 const prompt = payload.prompt ?? payload.user_prompt ?? "";
 const cwd = payload.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
-const sessionId = payload.session_id || process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
+// Only bind sessionId when the MCP server (`bridge-server.js`) ALSO receives the same env var;
+// Claude Code injects `payload.session_id` into hooks but does NOT inject `CLAUDE_SESSION_ID` into
+// MCP stdio server env, so binding `payload.session_id` would cause a 100% mismatch on consume!
+const sessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
 const dir = join(resolveRuntimeRoot(), "mode-grants");
 
 function writeGrantFile(filename, data) {
