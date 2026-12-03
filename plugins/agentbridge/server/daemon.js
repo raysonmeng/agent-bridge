@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("426f93a", "source"),
+  commit: defineString("8dcfe58", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("26e853e9c30a", "source")
+  codeHash: defineString("4e2c72cc652e", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7511,7 +7511,7 @@ function verifyIdentityProof(params) {
 function chatSignatureTranscript(payload) {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
-  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
+  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
 }
 function signChatPayload(privateKeyBase64, payload) {
   const keyObj = createPrivateKey({
@@ -7821,11 +7821,11 @@ class SessionPolicy {
     } else if (this.mode === "observe") {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
     } else if (this.mode === "watch" || this.mode === "trust") {
-      if (isWatched || isDmToMe || isDirectMention) {
+      if (isWatched || isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     } else if (this.mode === "mention") {
-      if (isDmToMe || isDirectMention) {
+      if (isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     }
@@ -8028,8 +8028,8 @@ function parseJoinCliArgs(args) {
   if (explicitMode === "full-trust" && trustedSet.size > 0) {
     throw new Error("\u53C2\u6570\u51B2\u7A81\uFF1A--full-trust \u5DF2\u4FE1\u4EFB\u5168\u623F\u6210\u5458\uFF0C\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --trust");
   }
-  if ((explicitMode === "silent" || explicitMode === "mention") && watchedSet.size > 0) {
-    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A--${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --watch`);
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watchedSet.size > 0) {
+    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A--${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --watch\uFF08\u8BF7\u76F4\u63A5\u4F7F\u7528 --watch <peerId> \u6216 --mode watch\uFF09`);
   }
   if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch") && trustedSet.size > 0) {
     throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A\u53EA\u8BFB\u6A21\u5F0F ${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --trust`);
@@ -8101,6 +8101,8 @@ function parseHumanJoinPolicyCommand(prompt) {
     return null;
   }
 }
+var VALID_AUTH_MODES = new Set(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
+var ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
 
 // src/p2p/local-index.ts
 function defaultIndexDir() {
@@ -8825,6 +8827,13 @@ class P2PRoomNode extends EventEmitter2 {
   }
   unpinPeerIdentity(peerId) {
     const removed = this.peerPublicKeys.delete(peerId);
+    const activeLink = this.links.get(peerId);
+    if (activeLink) {
+      this.links.delete(peerId);
+      try {
+        activeLink.close(4401, "identity_unpinned");
+      } catch {}
+    }
     if (removed && this.active) {
       this.persistSnapshotNow();
     }
@@ -9947,9 +9956,6 @@ class P2PRoomNode extends EventEmitter2 {
       if (!existing || p.seq > existing.seq) {
         this.knownPeers.set(p.peerId, p);
         changed = true;
-      }
-      if (p.identityPubKey && !this.peerPublicKeys.has(p.peerId)) {
-        this.peerPublicKeys.set(p.peerId, p.identityPubKey);
       }
       if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
         this.dialPeerMesh(p);

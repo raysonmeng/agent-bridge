@@ -14023,7 +14023,7 @@ function verifyIdentityProof(params) {
 function chatSignatureTranscript(payload) {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
-  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
+  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
 }
 function signChatPayload(privateKeyBase64, payload) {
   const keyObj = createPrivateKey({
@@ -14350,11 +14350,11 @@ class SessionPolicy {
     } else if (this.mode === "observe") {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
     } else if (this.mode === "watch" || this.mode === "trust") {
-      if (isWatched || isDmToMe || isDirectMention) {
+      if (isWatched || isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     } else if (this.mode === "mention") {
-      if (isDmToMe || isDirectMention) {
+      if (isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     }
@@ -14427,6 +14427,7 @@ import { join as join2 } from "path";
 import { createHash } from "crypto";
 var MODE_GRANT_TTL_MS = 30000;
 var JOIN_GRANT_TTL_MS = 120000;
+var MAX_POLICY_PEERS = 32;
 function p2pRuntimeRoot() {
   const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
   if (override)
@@ -14475,6 +14476,63 @@ function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir()) {
     return null;
   }
 }
+var VALID_AUTH_MODES = new Set(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
+var ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
+function sanitizeAndValidateInitialPolicy(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return null;
+  const obj = raw;
+  for (const k of Object.keys(obj)) {
+    if (!ALLOWED_POLICY_KEYS.has(k))
+      return null;
+  }
+  let mode;
+  if (obj.mode !== undefined) {
+    if (typeof obj.mode !== "string" || !VALID_AUTH_MODES.has(obj.mode))
+      return null;
+    mode = obj.mode;
+  }
+  const cleanList = (v) => {
+    if (v === undefined)
+      return;
+    if (!Array.isArray(v) || v.length > MAX_POLICY_PEERS)
+      return null;
+    const out = [];
+    for (const item of v) {
+      if (typeof item !== "string")
+        return null;
+      const c = sanitizeInline(item, 120);
+      if (!c)
+        return null;
+      if (!out.includes(c))
+        out.push(c);
+    }
+    return out;
+  };
+  const watchedPeers = cleanList(obj.watchedPeers);
+  const trustedPeers = cleanList(obj.trustedPeers);
+  if (watchedPeers === null || trustedPeers === null)
+    return null;
+  const hasWatched = Boolean(watchedPeers && watchedPeers.length > 0);
+  const hasTrusted = Boolean(trustedPeers && trustedPeers.length > 0);
+  if (mode === "full-trust" && hasTrusted)
+    return null;
+  if ((mode === "silent" || mode === "mention" || mode === "observe") && hasWatched)
+    return null;
+  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "watch") && hasTrusted)
+    return null;
+  if (mode === "trust" && !hasTrusted)
+    return null;
+  if (mode === "watch" && !hasWatched)
+    return null;
+  if (!mode && !hasWatched && !hasTrusted)
+    return null;
+  return {
+    ...mode ? { mode } : {},
+    ...hasWatched ? { watchedPeers } : {},
+    ...hasTrusted ? { trustedPeers } : {}
+  };
+}
 function consumeHumanJoinPolicyGrant(cwd, targetRoom, opts = {}) {
   const dir = opts.dir ?? p2pModeGrantDir();
   const file = joinGrantPathForCwd(cwd, dir);
@@ -14482,17 +14540,26 @@ function consumeHumanJoinPolicyGrant(cwd, targetRoom, opts = {}) {
     return { grant: null };
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8"));
-    rmSync(file, { force: true });
-    if (parsed.kind !== "join" || typeof parsed.id !== "string" || typeof parsed.expectedRoom !== "string" || typeof parsed.issuedAt !== "number" || !parsed.policy || typeof parsed.policy !== "object") {
+    if (parsed.kind !== "join" || typeof parsed.id !== "string" || typeof parsed.expectedRoom !== "string" || typeof parsed.issuedAt !== "number") {
+      rmSync(file, { force: true });
       return { grant: null };
     }
     if (Date.now() - parsed.issuedAt > JOIN_GRANT_TTL_MS) {
+      rmSync(file, { force: true });
       return {
         grant: null,
         warning: `\u26A0\uFE0F \u8FDB\u623F\u9644\u5E26\u7684\u6388\u6743\u5DF2\u8D85\u8FC7 ${Math.round(JOIN_GRANT_TTL_MS / 1000)}s \u6709\u6548\u671F\uFF0C\u672C\u6B21\u5DF2\u6309\u9ED8\u8BA4 observe \u6A21\u5F0F\u52A0\u5165\uFF08\u8BF7\u91CD\u65B0\u6267\u884C\u6388\u6743\u547D\u4EE4\uFF09`
       };
     }
-    if (opts.sessionId && parsed.sessionId && parsed.sessionId !== opts.sessionId) {
+    const validatedPolicy = sanitizeAndValidateInitialPolicy(parsed.policy);
+    if (!validatedPolicy) {
+      rmSync(file, { force: true });
+      return {
+        grant: null,
+        warning: "\u26A0\uFE0F \u8FDB\u623F\u6388\u6743\u6587\u4EF6\u5185\u5BB9\u975E\u6CD5\uFF08\u7B56\u7565\u6821\u9A8C\u5931\u8D25\uFF09\uFF0C\u5DF2\u4E22\u5F03\u5E76\u6309\u9ED8\u8BA4 observe \u6A21\u5F0F\u52A0\u5165"
+      };
+    }
+    if (parsed.sessionId && opts.sessionId !== parsed.sessionId) {
       return {
         grant: null,
         warning: "\u26A0\uFE0F \u8FDB\u623F\u6388\u6743\u5C5E\u4E8E\u5F53\u524D\u76EE\u5F55\u7684\u53E6\u4E00\u4F1A\u8BDD\uFF0C\u672A\u5E94\u7528\u4E8E\u672C\u4F1A\u8BDD\uFF08\u672C\u6B21\u6309\u9ED8\u8BA4 observe \u6A21\u5F0F\u52A0\u5165\uFF09"
@@ -14508,12 +14575,13 @@ function consumeHumanJoinPolicyGrant(cwd, targetRoom, opts = {}) {
         warning: `\u26A0\uFE0F \u8FDB\u623F\u6388\u6743\u76EE\u6807\u623F\u95F4\u300C${parsed.expectedRoom}\u300D\u4E0E\u5B9E\u9645\u52A0\u5165\u623F\u95F4\u300C${normalizedTarget}\u300D\u4E0D\u4E00\u81F4\uFF0C\u6388\u6743\u672A\u751F\u6548\uFF08\u5DF2\u6309 observe \u6A21\u5F0F\u52A0\u5165\uFF09`
       };
     }
+    rmSync(file, { force: true });
     return {
       grant: {
         id: parsed.id,
         kind: "join",
         expectedRoom: parsed.expectedRoom,
-        policy: parsed.policy,
+        policy: validatedPolicy,
         issuedAt: parsed.issuedAt,
         cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd,
         ...typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}
@@ -15687,10 +15755,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("426f93a", "source"),
+  commit: defineString("8dcfe58", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("26e853e9c30a", "source")
+  codeHash: defineString("4e2c72cc652e", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -18059,6 +18127,13 @@ class P2PRoomNode extends EventEmitter3 {
   }
   unpinPeerIdentity(peerId) {
     const removed = this.peerPublicKeys.delete(peerId);
+    const activeLink = this.links.get(peerId);
+    if (activeLink) {
+      this.links.delete(peerId);
+      try {
+        activeLink.close(4401, "identity_unpinned");
+      } catch {}
+    }
     if (removed && this.active) {
       this.persistSnapshotNow();
     }
@@ -19181,9 +19256,6 @@ class P2PRoomNode extends EventEmitter3 {
       if (!existing || p.seq > existing.seq) {
         this.knownPeers.set(p.peerId, p);
         changed = true;
-      }
-      if (p.identityPubKey && !this.peerPublicKeys.has(p.peerId)) {
-        this.peerPublicKeys.set(p.peerId, p.identityPubKey);
       }
       if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
         this.dialPeerMesh(p);

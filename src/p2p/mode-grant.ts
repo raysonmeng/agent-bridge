@@ -171,8 +171,8 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
   if (explicitMode === "full-trust" && trustedSet.size > 0) {
     throw new Error("参数冲突：--full-trust 已信任全房成员，不能同时指定 --trust");
   }
-  if ((explicitMode === "silent" || explicitMode === "mention") && watchedSet.size > 0) {
-    throw new Error(`参数冲突：--${explicitMode} 不能同时指定 --watch`);
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watchedSet.size > 0) {
+    throw new Error(`参数冲突：--${explicitMode} 不能同时指定 --watch（请直接使用 --watch <peerId> 或 --mode watch）`);
   }
   if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch") && trustedSet.size > 0) {
     throw new Error(`参数冲突：只读模式 ${explicitMode} 不能同时指定 --trust`);
@@ -343,10 +343,56 @@ export function writeHumanJoinPolicyGrant(grant: JoinPolicyGrant, dir = p2pModeG
   return file;
 }
 
+const VALID_AUTH_MODES = new Set<SessionAuthMode>(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
+const ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
+
+function sanitizeAndValidateInitialPolicy(raw: unknown): InitialRoomPolicy | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (!ALLOWED_POLICY_KEYS.has(k)) return null;
+  }
+  let mode: SessionAuthMode | undefined;
+  if (obj.mode !== undefined) {
+    if (typeof obj.mode !== "string" || !VALID_AUTH_MODES.has(obj.mode as SessionAuthMode)) return null;
+    mode = obj.mode as SessionAuthMode;
+  }
+  const cleanList = (v: unknown): string[] | null | undefined => {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || v.length > MAX_POLICY_PEERS) return null;
+    const out: string[] = [];
+    for (const item of v) {
+      if (typeof item !== "string") return null;
+      const c = sanitizeInline(item, 120);
+      if (!c) return null;
+      if (!out.includes(c)) out.push(c);
+    }
+    return out;
+  };
+  const watchedPeers = cleanList(obj.watchedPeers);
+  const trustedPeers = cleanList(obj.trustedPeers);
+  if (watchedPeers === null || trustedPeers === null) return null;
+
+  const hasWatched = Boolean(watchedPeers && watchedPeers.length > 0);
+  const hasTrusted = Boolean(trustedPeers && trustedPeers.length > 0);
+  if (mode === "full-trust" && hasTrusted) return null;
+  if ((mode === "silent" || mode === "mention" || mode === "observe") && hasWatched) return null;
+  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "watch") && hasTrusted) return null;
+  if (mode === "trust" && !hasTrusted) return null;
+  if (mode === "watch" && !hasWatched) return null;
+  if (!mode && !hasWatched && !hasTrusted) return null;
+
+  return {
+    ...(mode ? { mode } : {}),
+    ...(hasWatched ? { watchedPeers } : {}),
+    ...(hasTrusted ? { trustedPeers } : {}),
+  };
+}
+
 /**
  * Consume a pending human-issued join policy grant for `cwd` + `expectedRoom` (one-shot, 120s TTL).
- * Returns `{ grant, warning? }` so expired or room-mismatched grants surface an explicit notice
- * instead of silently downgrading to observe.
+ * Preserves the grant file on room/session mismatch (so a typo or another session doesn't burn it),
+ * and strictly validates the InitialRoomPolicy schema before applying.
  */
 export function consumeHumanJoinPolicyGrant(
   cwd: string,
@@ -358,24 +404,32 @@ export function consumeHumanJoinPolicyGrant(
   if (!existsSync(file)) return { grant: null };
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8")) as Partial<JoinPolicyGrant>;
-    rmSync(file, { force: true });
     if (
       parsed.kind !== "join" ||
       typeof parsed.id !== "string" ||
       typeof parsed.expectedRoom !== "string" ||
-      typeof parsed.issuedAt !== "number" ||
-      !parsed.policy ||
-      typeof parsed.policy !== "object"
+      typeof parsed.issuedAt !== "number"
     ) {
+      rmSync(file, { force: true });
       return { grant: null };
     }
     if (Date.now() - parsed.issuedAt > JOIN_GRANT_TTL_MS) {
+      rmSync(file, { force: true });
       return {
         grant: null,
         warning: `⚠️ 进房附带的授权已超过 ${Math.round(JOIN_GRANT_TTL_MS / 1000)}s 有效期，本次已按默认 observe 模式加入（请重新执行授权命令）`,
       };
     }
-    if (opts.sessionId && parsed.sessionId && parsed.sessionId !== opts.sessionId) {
+    const validatedPolicy = sanitizeAndValidateInitialPolicy(parsed.policy);
+    if (!validatedPolicy) {
+      rmSync(file, { force: true });
+      return {
+        grant: null,
+        warning: "⚠️ 进房授权文件内容非法（策略校验失败），已丢弃并按默认 observe 模式加入",
+      };
+    }
+    // M3: If grant is bound to a specific sessionId, consumer MUST present the matching sessionId
+    if (parsed.sessionId && opts.sessionId !== parsed.sessionId) {
       return {
         grant: null,
         warning: "⚠️ 进房授权属于当前目录的另一会话，未应用于本会话（本次按默认 observe 模式加入）",
@@ -387,18 +441,20 @@ export function consumeHumanJoinPolicyGrant(
     } catch {
       /* compare raw */
     }
+    // M2: Do NOT burn a valid grant on room mismatch — leave it intact for the intended room join
     if (parsed.expectedRoom !== normalizedTarget) {
       return {
         grant: null,
         warning: `⚠️ 进房授权目标房间「${parsed.expectedRoom}」与实际加入房间「${normalizedTarget}」不一致，授权未生效（已按 observe 模式加入）`,
       };
     }
+    rmSync(file, { force: true });
     return {
       grant: {
         id: parsed.id,
         kind: "join",
         expectedRoom: parsed.expectedRoom,
-        policy: parsed.policy,
+        policy: validatedPolicy,
         issuedAt: parsed.issuedAt,
         cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd,
         ...(typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}),

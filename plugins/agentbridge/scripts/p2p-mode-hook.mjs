@@ -142,7 +142,7 @@ function parseJoinPolicyCommand(prompt) {
   if (!room) return null;
   if (!explicitMode && watched.size === 0 && trusted.size === 0) return null;
   if (explicitMode === "full-trust" && trusted.size > 0) return null;
-  if ((explicitMode === "silent" || explicitMode === "mention") && watched.size > 0) return null;
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watched.size > 0) return null;
   if (["silent", "mention", "observe", "watch"].includes(explicitMode) && trusted.size > 0) return null;
   if (explicitMode === "trust" && trusted.size === 0) return null;
   if (explicitMode === "watch" && watched.size === 0) return null;

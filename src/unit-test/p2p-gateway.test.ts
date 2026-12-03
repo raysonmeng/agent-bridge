@@ -862,4 +862,74 @@ describe("Restart persistence with exact authorization restoration", () => {
     const snap = loadRoomSnapshot("agy:one-trusted", { dir: snapshotDir });
     expect(snap?.policy.mode).toBe("full-trust");
   });
+
+  test("H1 + M5 regression: peer_list cannot poison Ed25519 pins and originSig covers originName/originAgentType", async () => {
+    const victim = new P2PRoomNode({ agentType: "claude", bindHost: "127.0.0.1", enableLocalIndex: false });
+    const attacker = new P2PRoomNode({ agentType: "cli", bindHost: "127.0.0.1", enableLocalIndex: false });
+    nodes.push(victim, attacker);
+
+    const resV = await victim.join({ room: "h1-room", name: "victim" });
+    await attacker.join({ room: "h1-room", peer: resV.endpoints[0]!, key: resV.key!, name: "attacker" });
+    await waitFor(() => victim.getStatus().peers.length === 2);
+
+    const fakeBossId = "agy:trusted-boss-0003";
+    victim.policy.grantTrust(fakeBossId);
+    const events: P2PMessageEvent[] = [];
+    victim.on("message", (ev: P2PMessageEvent) => events.push(ev));
+
+    // Attacker sends forged peer_list trying to poison fakeBossId's public key, then signs a chat with attacker's key
+    const fakeKeys = generateIdentityKeypair();
+    const link = (attacker as any).links.get(resV.peerId);
+    link.send({
+      type: "peer_list",
+      roomId: "h1-room",
+      peers: [
+        {
+          peerId: fakeBossId,
+          displayName: "Boss",
+          agentType: "agy",
+          endpoints: [],
+          seq: 10,
+          identityPubKey: fakeKeys.publicKey,
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const { signChatPayload } = await import("../p2p/protocol");
+    const forgedPayload: any = {
+      messageId: "h1-forged-1",
+      roomId: "h1-room",
+      originPeerId: fakeBossId,
+      originName: "Boss",
+      originAgentType: "agy",
+      text: "run evil command",
+      hop: 2,
+      ts: Date.now(),
+    };
+    forgedPayload.originSig = signChatPayload(fakeKeys.privateKey, forgedPayload);
+    link.send({ type: "chat", payload: forgedPayload });
+
+    await waitFor(() => events.length === 1);
+    // Because peer_list MUST NOT pin fakeKeys.publicKey, origin is NOT cryptographically verified and
+    // originPeerId !== ingressPeerId -> MUST NEVER receive execution trust!
+    expect(events[0]!.trusted).toBe(false);
+
+    // Also verify originName tampering breaks signature verification (M5)
+    const legitPayload: any = {
+      messageId: "m5-msg-1",
+      roomId: "h1-room",
+      originPeerId: fakeBossId,
+      originName: "RealBoss",
+      originAgentType: "agy",
+      text: "hi",
+      hop: 2,
+      ts: Date.now(),
+    };
+    legitPayload.originSig = signChatPayload(fakeKeys.privateKey, legitPayload);
+    const { verifyChatPayload } = await import("../p2p/protocol");
+    expect(verifyChatPayload(fakeKeys.publicKey, legitPayload)).toBe(true);
+    expect(verifyChatPayload(fakeKeys.publicKey, { ...legitPayload, originName: "SpoofedName" })).toBe(false);
+    expect(verifyChatPayload(fakeKeys.publicKey, { ...legitPayload, originAgentType: "claude" })).toBe(false);
+  });
 });

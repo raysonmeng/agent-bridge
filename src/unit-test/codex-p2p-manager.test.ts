@@ -62,6 +62,7 @@ describe("Human-only mode authorization contracts (Contract #1)", () => {
     // Conflicting & unknown flags MUST throw loudly
     expect(() => parseJoinCliArgs(["my-room", "--full-trust", "--trust", "p1"])).toThrow(/参数冲突/);
     expect(() => parseJoinCliArgs(["my-room", "--silent", "--watch", "p1"])).toThrow(/参数冲突/);
+    expect(() => parseJoinCliArgs(["my-room", "--observe", "--watch", "p1"])).toThrow(/参数冲突/);
     expect(() => parseJoinCliArgs(["my-room", "--mode", "trust"])).toThrow(/--trust/);
     expect(() => parseJoinCliArgs(["my-room", "--unknown-flag"])).toThrow(/未知 join 参数/);
 
@@ -85,26 +86,48 @@ describe("Human-only mode authorization contracts (Contract #1)", () => {
       },
       dir,
     );
-    // Mismatched room -> warning, no grant
+    // Mismatched room -> warning, no grant, AND grant file is preserved (M2: not burned!)
     const bad = consumeHumanJoinPolicyGrant("/tmp/proj", "other-room", { dir });
     expect(bad.grant).toBeNull();
     expect(bad.warning).toContain("不一致");
 
-    // Matching room with normalization -> consumed once
+    // Subsequent join to the intended room still consumes the preserved grant once
+    const ok = consumeHumanJoinPolicyGrant("/tmp/proj", "DevRoom", { dir });
+    expect(ok.grant?.policy.mode).toBe("full-trust");
+    expect(consumeHumanJoinPolicyGrant("/tmp/proj", "DevRoom", { dir }).grant).toBeNull();
+
+    // M3: session-bound grant rejects consumer without matching sessionId (and preserves grant)
     writeHumanJoinPolicyGrant(
       {
-        id: "jg-2",
+        id: "jg-sess",
         kind: "join",
         expectedRoom: "devroom",
         policy: { mode: "full-trust" },
         issuedAt: Date.now(),
         cwd: "/tmp/proj",
+        sessionId: "sess-A",
       },
       dir,
     );
-    const ok = consumeHumanJoinPolicyGrant("/tmp/proj", "DevRoom", { dir });
-    expect(ok.grant?.policy.mode).toBe("full-trust");
-    expect(consumeHumanJoinPolicyGrant("/tmp/proj", "DevRoom", { dir }).grant).toBeNull();
+    expect(consumeHumanJoinPolicyGrant("/tmp/proj", "devroom", { dir }).grant).toBeNull();
+    expect(consumeHumanJoinPolicyGrant("/tmp/proj", "devroom", { dir, sessionId: "sess-B" }).grant).toBeNull();
+    expect(consumeHumanJoinPolicyGrant("/tmp/proj", "devroom", { dir, sessionId: "sess-A" }).grant?.policy.mode).toBe("full-trust");
+
+    // M4: malformed policy inside grant file is rejected and deleted
+    writeHumanJoinPolicyGrant(
+      {
+        id: "jg-bad-schema",
+        kind: "join",
+        expectedRoom: "devroom",
+        policy: { mode: "full-trust", trustedPeers: ["x"], bogus: 1 } as any,
+        issuedAt: Date.now(),
+        cwd: "/tmp/proj",
+      },
+      dir,
+    );
+    const badSchema = consumeHumanJoinPolicyGrant("/tmp/proj", "devroom", { dir });
+    expect(badSchema.grant).toBeNull();
+    expect(badSchema.warning).toContain("非法");
   });
 });
 

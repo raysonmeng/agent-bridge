@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("426f93a", "source"),
+    commit: defineString("8dcfe58", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("26e853e9c30a", "source")
+    codeHash: defineString("4e2c72cc652e", "source")
   });
 });
 
@@ -7118,7 +7118,7 @@ function verifyIdentityProof(params) {
 function chatSignatureTranscript(payload) {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
-  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
+  return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
 }
 function signChatPayload(privateKeyBase64, payload) {
   const keyObj = createPrivateKey({
@@ -7455,11 +7455,11 @@ class SessionPolicy {
     } else if (this.mode === "observe") {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
     } else if (this.mode === "watch" || this.mode === "trust") {
-      if (isWatched || isDmToMe || isDirectMention) {
+      if (isWatched || isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     } else if (this.mode === "mention") {
-      if (isDmToMe || isDirectMention) {
+      if (isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     }
@@ -7632,8 +7632,8 @@ function parseJoinCliArgs(args) {
   if (explicitMode === "full-trust" && trustedSet.size > 0) {
     throw new Error("\u53C2\u6570\u51B2\u7A81\uFF1A--full-trust \u5DF2\u4FE1\u4EFB\u5168\u623F\u6210\u5458\uFF0C\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --trust");
   }
-  if ((explicitMode === "silent" || explicitMode === "mention") && watchedSet.size > 0) {
-    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A--${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --watch`);
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watchedSet.size > 0) {
+    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A--${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --watch\uFF08\u8BF7\u76F4\u63A5\u4F7F\u7528 --watch <peerId> \u6216 --mode watch\uFF09`);
   }
   if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch") && trustedSet.size > 0) {
     throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A\u53EA\u8BFB\u6A21\u5F0F ${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --trust`);
@@ -7655,10 +7655,12 @@ function parseJoinCliArgs(args) {
   }
   return { room, key, keyStdin, isPublic, peer, name, initialPolicy };
 }
-var MAX_POLICY_PEERS = 32;
+var MAX_POLICY_PEERS = 32, VALID_AUTH_MODES, ALLOWED_POLICY_KEYS;
 var init_mode_grant = __esm(() => {
   init_protocol();
   init_session_policy();
+  VALID_AUTH_MODES = new Set(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
+  ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
 });
 
 // src/p2p/local-index.ts
@@ -8095,6 +8097,9 @@ class P2PPortRouter {
                 proxyUpstream: null,
                 proxyBuffer: [],
                 proxyReady: false,
+                challengeSent: false,
+                authFailRecorded: false,
+                isProbe: false,
                 authenticated: false,
                 handshakeTimer: null,
                 resolved: false
@@ -8310,12 +8315,15 @@ class P2PPortRouter {
       this.sendErrorAndClose(ws, "bad_frame", "\u63E1\u624B\u5E27\u8FC7\u5927", CLOSE_CODE_AUTH_FAILED);
       return;
     }
-    if (!ws.data.authenticated && !isLoopbackIp(ws.data.remoteIp)) {
+    if (!ws.data.authenticated) {
       try {
         const peek = JSON.parse(raw);
         if (peek.type === "hello" && peek.peer?.peerId === "__probe__") {
-          this.sendErrorAndClose(ws, "bad_frame", "\u7981\u6B62\u5916\u90E8\u63A2\u6D4B", CLOSE_CODE_AUTH_FAILED);
-          return;
+          if (!isLoopbackIp(ws.data.remoteIp)) {
+            this.sendErrorAndClose(ws, "bad_frame", "\u7981\u6B62\u5916\u90E8\u63A2\u6D4B", CLOSE_CODE_AUTH_FAILED);
+            return;
+          }
+          ws.data.isProbe = true;
         }
       } catch {}
     }
@@ -8435,10 +8443,15 @@ class P2PPortRouter {
       return;
     try {
       const f = JSON.parse(raw);
-      if (f.type === "welcome") {
+      if (f.type === "challenge") {
+        ws.data.challengeSent = true;
+      } else if (f.type === "welcome") {
         this.markAuthenticated(ws);
-      } else if (f.type === "auth_error" && f.code === "bad_key") {
-        this.recordAuthFailure(ws.data.remoteIp);
+      } else if (f.type === "auth_error" && (f.code === "bad_key" || f.code === "identity_mismatch")) {
+        if (!ws.data.authFailRecorded) {
+          ws.data.authFailRecorded = true;
+          this.recordAuthFailure(ws.data.remoteIp);
+        }
       }
     } catch {}
   }
@@ -8453,6 +8466,10 @@ class P2PPortRouter {
         this.unauthByIp.delete(ws.data.remoteIp);
       else
         this.unauthByIp.set(ws.data.remoteIp, cur - 1);
+      if (ws.data.challengeSent && !ws.data.authFailRecorded && code !== 4010 && !ws.data.isProbe) {
+        ws.data.authFailRecorded = true;
+        this.recordAuthFailure(ws.data.remoteIp);
+      }
     }
     if (ws.data.attachedTarget) {
       ws.data.attachedTarget.onClose(ws.data.connId, code);
@@ -9175,6 +9192,13 @@ var init_p2p_room_node = __esm(() => {
     }
     unpinPeerIdentity(peerId) {
       const removed = this.peerPublicKeys.delete(peerId);
+      const activeLink = this.links.get(peerId);
+      if (activeLink) {
+        this.links.delete(peerId);
+        try {
+          activeLink.close(4401, "identity_unpinned");
+        } catch {}
+      }
       if (removed && this.active) {
         this.persistSnapshotNow();
       }
@@ -10297,9 +10321,6 @@ var init_p2p_room_node = __esm(() => {
         if (!existing || p.seq > existing.seq) {
           this.knownPeers.set(p.peerId, p);
           changed = true;
-        }
-        if (p.identityPubKey && !this.peerPublicKeys.has(p.peerId)) {
-          this.peerPublicKeys.set(p.peerId, p.identityPubKey);
         }
         if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
           this.dialPeerMesh(p);

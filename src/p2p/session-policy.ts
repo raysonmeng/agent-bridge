@@ -319,9 +319,9 @@ export class SessionPolicy {
     //  - trusted peers always wake immediately as actionable instructions.
     //  - silent: never push to dialog (inbox only).
     //  - observe (default): push ALL messages to dialog as read-only reminders (user sees everything, agent does NOT act).
-    //  - watch: push watchedPeers + @me + DM as read-only reminders.
-    //  - mention: push only @me + DM as read-only reminders.
-    //  - trust: trusted peers wake as instructions; untrusted peers wake on watch/@me/DM as reminders.
+    //  - watch: push watchedPeers + @me + @all + DM as read-only reminders.
+    //  - mention: push only @me + @all + DM as read-only reminders.
+    //  - trust: trusted peers wake as instructions; untrusted peers wake on watch/@me/@all/DM as reminders.
     let shouldWake = false;
     if (trusted) {
       shouldWake = true;
@@ -330,11 +330,11 @@ export class SessionPolicy {
     } else if (this.mode === "observe") {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
     } else if (this.mode === "watch" || this.mode === "trust") {
-      if (isWatched || isDmToMe || isDirectMention) {
+      if (isWatched || isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     } else if (this.mode === "mention") {
-      if (isDmToMe || isDirectMention) {
+      if (isDmToMe || isDirectMention || isAtAll) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     }

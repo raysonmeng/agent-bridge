@@ -331,9 +331,18 @@ export class P2PRoomNode extends EventEmitter {
     this.lastControlActivityAt = now;
   }
 
-  /** Manually unpin a peerId's Ed25519 public key (human recovery after intentional key reset). */
+  /** Manually unpin a peerId's Ed25519 public key (human recovery after intentional key reset) and drop active link to force re-auth. */
   unpinPeerIdentity(peerId: string): boolean {
     const removed = this.peerPublicKeys.delete(peerId);
+    const activeLink = this.links.get(peerId);
+    if (activeLink) {
+      this.links.delete(peerId);
+      try {
+        activeLink.close(4401, "identity_unpinned");
+      } catch {
+        /* ignore */
+      }
+    }
     if (removed && this.active) {
       this.persistSnapshotNow();
     }
@@ -1662,11 +1671,9 @@ export class P2PRoomNode extends EventEmitter {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
-      // Propagate Ed25519 identityPubKey over authenticated peer_list / welcome (TOFU pre-pinning
-      // prevents a room-key holder from racing the real owner during gossip mesh dial).
-      if (p.identityPubKey && !this.peerPublicKeys.has(p.peerId)) {
-        this.peerPublicKeys.set(p.peerId, p.identityPubKey);
-      }
+      // Security (H1): NEVER pin `identityPubKey` from unverified `peer_list` gossip!
+      // Public keys are pinned ONLY after direct Ed25519 challenge-response proof with `peerId`
+      // so a room-key holder cannot poison another member's public key via gossip and forge signed chats.
       // Contract #6: only the lexicographically smaller peerId initiates gossip mesh dial
       if (
         this.selfPeer.peerId < p.peerId &&

@@ -302,7 +302,7 @@ function chatSignatureTranscript(payload: ChatPayload): Buffer {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
   return Buffer.from(
-    `abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`,
+    `abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`,
     "utf-8",
   );
 }

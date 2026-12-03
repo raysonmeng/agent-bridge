@@ -64,6 +64,9 @@ export interface GatewaySocketData {
   proxyUpstream: WebSocket | null;
   proxyBuffer: string[];
   proxyReady: boolean;
+  challengeSent: boolean;
+  authFailRecorded: boolean;
+  isProbe: boolean;
   authenticated: boolean;
   handshakeTimer: ReturnType<typeof setTimeout> | null;
   resolved: boolean;
@@ -335,6 +338,9 @@ export class P2PPortRouter {
                   proxyUpstream: null,
                   proxyBuffer: [],
                   proxyReady: false,
+                  challengeSent: false,
+                  authFailRecorded: false,
+                  isProbe: false,
                   authenticated: false,
                   handshakeTimer: null,
                   resolved: false,
@@ -575,13 +581,16 @@ export class P2PPortRouter {
       this.sendErrorAndClose(ws, "bad_frame", "握手帧过大", CLOSE_CODE_AUTH_FAILED);
       return;
     }
-    // Reject non-loopback `__probe__` attempts before routing
-    if (!ws.data.authenticated && !isLoopbackIp(ws.data.remoteIp)) {
+    // Track loopback `__probe__` connections and reject non-loopback `__probe__` before routing
+    if (!ws.data.authenticated) {
       try {
         const peek = JSON.parse(raw) as { type?: string; peer?: { peerId?: string } };
         if (peek.type === "hello" && peek.peer?.peerId === "__probe__") {
-          this.sendErrorAndClose(ws, "bad_frame", "禁止外部探测", CLOSE_CODE_AUTH_FAILED);
-          return;
+          if (!isLoopbackIp(ws.data.remoteIp)) {
+            this.sendErrorAndClose(ws, "bad_frame", "禁止外部探测", CLOSE_CODE_AUTH_FAILED);
+            return;
+          }
+          ws.data.isProbe = true;
         }
       } catch {
         /* let target handle bad JSON */
@@ -729,10 +738,15 @@ export class P2PPortRouter {
     if (ws.data.authenticated) return;
     try {
       const f = JSON.parse(raw) as { type?: string; code?: string };
-      if (f.type === "welcome") {
+      if (f.type === "challenge") {
+        ws.data.challengeSent = true;
+      } else if (f.type === "welcome") {
         this.markAuthenticated(ws);
-      } else if (f.type === "auth_error" && f.code === "bad_key") {
-        this.recordAuthFailure(ws.data.remoteIp);
+      } else if (f.type === "auth_error" && (f.code === "bad_key" || f.code === "identity_mismatch")) {
+        if (!ws.data.authFailRecorded) {
+          ws.data.authFailRecorded = true;
+          this.recordAuthFailure(ws.data.remoteIp);
+        }
       }
     } catch {
       /* ignore */
@@ -748,6 +762,14 @@ export class P2PPortRouter {
       const cur = this.unauthByIp.get(ws.data.remoteIp) ?? 0;
       if (cur <= 1) this.unauthByIp.delete(ws.data.remoteIp);
       else this.unauthByIp.set(ws.data.remoteIp, cur - 1);
+      // Anti-brute-force: a client with the wrong room key disconnects immediately after receiving
+      // `challenge` (before sending `auth`) because serverProof verification fails client-side.
+      // Count aborted post-challenge handshakes toward the per-IP throttle so attackers cannot
+      // bypass HTTP 429 rate-limiting by disconnecting after `challenge`!
+      if (ws.data.challengeSent && !ws.data.authFailRecorded && code !== 4010 && !ws.data.isProbe) {
+        ws.data.authFailRecorded = true;
+        this.recordAuthFailure(ws.data.remoteIp);
+      }
     }
     if (ws.data.attachedTarget) {
       ws.data.attachedTarget.onClose(ws.data.connId, code);
