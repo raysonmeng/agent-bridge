@@ -925,11 +925,109 @@ describe("Restart persistence with exact authorization restoration", () => {
       text: "hi",
       hop: 2,
       ts: Date.now(),
+      originSigV: 2,
     };
     legitPayload.originSig = signChatPayload(fakeKeys.privateKey, legitPayload);
     const { verifyChatPayload } = await import("../p2p/protocol");
-    expect(verifyChatPayload(fakeKeys.publicKey, legitPayload)).toBe(true);
+    expect(verifyChatPayload(fakeKeys.publicKey, legitPayload)).toBe("v2");
     expect(verifyChatPayload(fakeKeys.publicKey, { ...legitPayload, originName: "SpoofedName" })).toBe(false);
     expect(verifyChatPayload(fakeKeys.publicKey, { ...legitPayload, originAgentType: "claude" })).toBe(false);
+  });
+
+  test("two-phase parallel restore converges 3 same-room local sessions cleanly without serial timeout", async () => {
+    const runtimeRoot = mkTemp("abg-3p-rt-");
+    const snapshotDir = mkTemp("abg-3p-snap-");
+    const indexDir = mkTemp("abg-3p-idx-");
+
+    const gw1 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw1);
+    const { lanPort } = await gw1.start();
+
+    const j1 = await gwControl(gw1, "agy:p3-1", { action: "join", options: { room: "tri-room", public: true, name: "P1" } });
+    const j2 = await gwControl(gw1, "agy:p3-2", { action: "join", options: { room: "tri-room", name: "P2" } });
+    const j3 = await gwControl(gw1, "agy:p3-3", { action: "join", options: { room: "tri-room", name: "P3" } });
+    expect(j1.ok && j2.ok && j3.ok).toBe(true);
+    await waitFor(async () => ((await gwControl(gw1, "agy:p3-1", { action: "who" })).data as any).peers.length === 3);
+
+    await gw1.shutdown("restart_tri");
+    gateways.pop();
+
+    const t0 = Date.now();
+    const gw2 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw2);
+    const started = await gw2.start();
+    const restoreMs = Date.now() - t0;
+    expect(started.restoredCount).toBe(3);
+    expect(restoreMs).toBeLessThan(2000);
+
+    await waitFor(async () => {
+      const w1 = ((await gwControl(gw2, "agy:p3-1", { action: "who" })).data as any).peers;
+      const w2 = ((await gwControl(gw2, "agy:p3-2", { action: "who" })).data as any).peers;
+      const w3 = ((await gwControl(gw2, "agy:p3-3", { action: "who" })).data as any).peers;
+      return w1.length === 3 && w2.length === 3 && w3.length === 3;
+    });
+  });
+
+  test("long-poll `wait` wakes immediately on incoming message and returns missed items via sinceMessageId", async () => {
+    const runtimeRoot = mkTemp("abg-wait-rt-");
+    const snapshotDir = mkTemp("abg-wait-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const jA = await gwControl(gw, "cli:wait-a", { action: "join", options: { room: "wait-room", public: true, name: "Waiter" } }, { agentType: "cli" });
+    const jB = await gwControl(gw, "cli:wait-b", { action: "join", options: { room: "wait-room", name: "Sender" } }, { agentType: "cli" });
+    expect(jA.ok && jB.ok).toBe(true);
+
+    // Start long-poll wait BEFORE B sends
+    const t0 = Date.now();
+    const waitPromise = gwControl(gw, "cli:wait-a", { action: "wait", timeoutSec: 5 }, { agentType: "cli" });
+    await new Promise((r) => setTimeout(r, 60));
+    await gwControl(gw, "cli:wait-b", { action: "say", text: "instant-wake-msg" }, { agentType: "cli" });
+
+    const waitRes = await waitPromise;
+    const elapsed = Date.now() - t0;
+    expect(waitRes.ok).toBe(true);
+    const wd = waitRes.data as any;
+    expect(wd.timedOut).toBe(false);
+    expect(wd.items.length).toBe(1);
+    expect(wd.items[0].text).toBe("instant-wake-msg");
+    expect(elapsed).toBeLessThan(1500);
+
+    // Send another message while nobody is waiting, then call wait with `sinceMessageId` -> returns immediately!
+    const firstId = wd.items[0].messageId as string;
+    await gwControl(gw, "cli:wait-b", { action: "say", text: "missed-while-busy" }, { agentType: "cli" });
+    await waitFor(async () => {
+      const inbox = (await gwControl(gw, "cli:wait-a", { action: "inbox", limit: 10 }, { agentType: "cli" })).data as any;
+      return inbox?.items?.some((i: any) => i.text === "missed-while-busy");
+    });
+    const catchup = await gwControl(gw, "cli:wait-a", { action: "wait", timeoutSec: 5, sinceMessageId: firstId }, { agentType: "cli" });
+    expect(catchup.ok).toBe(true);
+    expect((catchup.data as any).timedOut).toBe(false);
+    expect((catchup.data as any).items.some((i: any) => i.text === "missed-while-busy")).toBe(true);
   });
 });

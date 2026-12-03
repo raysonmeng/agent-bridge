@@ -2,6 +2,9 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import {
+  DEFAULT_P2P_GATEWAY_PORT,
+} from "./protocol";
+import {
   readGatewayRecord,
   resolveGatewayPort,
   tryAcquireGatewaySpawnLock,
@@ -108,8 +111,12 @@ export async function ensureGatewayRunning(opts: {
     if (afterLock) return afterLock;
 
     // If an OS supervisor service (LaunchAgent / systemd / schtasks) is installed for the default
-    // runtime root, kickstart it instead of spawning a competing detached process!
-    const isDefaultRuntime = !opts.runtimeRoot || opts.runtimeRoot === p2pRuntimeRoot();
+    // runtime root AND default port (no env overrides), kickstart it instead of spawning a competing detached process!
+    const envOverridesRuntime = Boolean(process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim());
+    const isDefaultRuntime =
+      !envOverridesRuntime &&
+      (!opts.runtimeRoot || opts.runtimeRoot === p2pRuntimeRoot()) &&
+      desiredPort === DEFAULT_P2P_GATEWAY_PORT;
     const kickstarted = isDefaultRuntime ? tryKickstartGatewayService() : false;
 
     if (!kickstarted) {

@@ -254,6 +254,8 @@ export class P2PRoomNode extends EventEmitter {
   private identity: PeerIdentityKeypair | null = null;
   /** TOFU pinned Ed25519 public keys keyed by peerId (`peerId -> spkiBase64`). */
   private readonly peerPublicKeys = new Map<string, string>();
+  /** Display names authenticated during direct handshake (never overwritten by unverified peer_list gossip). */
+  private readonly handshakedDisplayNames = new Map<string, string>();
   /** Optional per-session isolated gateway control token (persisted in snapshot). */
   private sessionToken: string | undefined;
   /** Timestamp of last explicit control activity (persisted for idle TTL, immune to passive room chatter). */
@@ -398,11 +400,21 @@ export class P2PRoomNode extends EventEmitter {
 
   /**
    * Auto-restore a previously persisted room snapshot on startup.
-   * Reuses the saved peerId, preferredPort (fallback to random port if busy), room key,
-   * authorization mode, watch/trust lists, and recent inbox, then reconnects to live peers.
+   * Reuses the saved peerId, room key, Ed25519 identity, authorization mode,
+   * watch/trust lists, and recent inbox, then reconnects to live peers.
+   * Pass `deferDial: true` for two-phase parallel gateway startup (Phase 1 binds all routes
+   * immediately in <10ms; Phase 2 calls `dialRestoredPeers()` concurrently).
    */
-  async restore(opts: { timeoutMs?: number } = {}): Promise<JoinRoomResult | null> {
-    return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4_000));
+  async restore(opts: { timeoutMs?: number; deferDial?: boolean } = {}): Promise<JoinRoomResult | null> {
+    return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4_000, Boolean(opts.deferDial)));
+  }
+
+  /** Phase 2 of two-phase gateway restore: dial local & saved remote peers without blocking route registration. */
+  async dialRestoredPeers(timeoutMs = 2_500): Promise<void> {
+    if (!this.active || !this.roomId || !this.selfPeer || !this.opts.snapshotKey) return;
+    const snap = loadRoomSnapshot(this.opts.snapshotKey, { dir: this.opts.snapshotDir, log: this.log });
+    if (!snap || snap.roomId !== this.roomId) return;
+    await this.dialSavedSeedsForRestore(snap, this.selfPeer.endpoints, timeoutMs, this.roomEpoch);
   }
 
   /** Persist current active room state to the 0600 fsync'd session snapshot file (no-op if snapshotKey unset). */
@@ -542,7 +554,77 @@ export class P2PRoomNode extends EventEmitter {
     return { endpoints, loopbackUrl };
   }
 
-  private async restoreInternal(timeoutMs: number): Promise<JoinRoomResult | null> {
+  private async dialSavedSeedsForRestore(
+    snap: P2PRoomSnapshot,
+    endpoints: string[],
+    timeoutMs: number,
+    epoch: number,
+  ): Promise<boolean> {
+    const selfEndpointSet = new Set(endpoints.map((e) => e.replace(/\/$/, "")));
+    const seedSet = new Set<string>();
+    let discoveredLocal = false;
+
+    // 1. Same-gateway peers in the same room (instant zero-hop discovery)
+    if (this.opts.portRouter) {
+      for (const seed of this.opts.portRouter.findLocalSeedsForRoom(snap.roomId, snap.peerId)) {
+        if (!selfEndpointSet.has(seed.loopbackUrl.replace(/\/$/, ""))) {
+          seedSet.add(seed.loopbackUrl);
+          discoveredLocal = true;
+        }
+      }
+    }
+
+    // 2. Local room index discovery
+    if (this.opts.enableLocalIndex !== false) {
+      const local = await discoverLiveLocalRoom(snap.roomId, { indexDir: this.opts.localIndexDir });
+      if (local && local.peerId !== snap.peerId && !selfEndpointSet.has(local.loopbackUrl.replace(/\/$/, ""))) {
+        seedSet.add(local.loopbackUrl);
+        discoveredLocal = true;
+      }
+    }
+
+    // 3. Saved peer endpoints + upgrade fallback to default single-port gateway (18765) on same peer IP
+    const defaultGwPort =
+      Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) ||
+      DEFAULT_P2P_GATEWAY_PORT;
+    for (const p of snap.knownPeers) {
+      if (p.peerId === snap.peerId) continue;
+      for (const ep of p.endpoints ?? []) {
+        const clean = ep.replace(/\/$/, "");
+        if (!selfEndpointSet.has(clean)) {
+          seedSet.add(clean);
+          try {
+            const u = new URL(clean);
+            if (u.port && Number(u.port) !== defaultGwPort) {
+              const gwFallback = `${u.protocol}//${u.hostname}:${defaultGwPort}${buildRoomRoutePath(snap.roomId, p.peerId)}`;
+              const gwRootFallback = `${u.protocol}//${u.hostname}:${defaultGwPort}`;
+              if (!selfEndpointSet.has(gwFallback)) seedSet.add(gwFallback);
+              if (!selfEndpointSet.has(gwRootFallback)) seedSet.add(gwRootFallback);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
+    if (seedSet.size > 0 && this.roomEpoch === epoch) {
+      try {
+        await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
+      } catch (err) {
+        this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
+        for (const p of snap.knownPeers) {
+          if (p.peerId !== snap.peerId && !this.links.has(p.peerId)) {
+            this.knownPeers.set(p.peerId, p);
+            this.startReconnectGrace(p);
+          }
+        }
+      }
+    }
+    return discoveredLocal;
+  }
+
+  private async restoreInternal(timeoutMs: number, deferDial = false): Promise<JoinRoomResult | null> {
     if (!this.opts.snapshotKey || this.active) return null;
     const snap = loadRoomSnapshot(this.opts.snapshotKey, { dir: this.opts.snapshotDir, log: this.log });
     if (!snap) return null;
@@ -577,6 +659,16 @@ export class P2PRoomNode extends EventEmitter {
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
+    // Pre-populate saved peers into knownPeers BEFORE persisting or deferring Phase-2 dial so:
+    //  (1) a crash between Phase 1 and Phase 2 NEVER wipes knownPeers from the snapshot;
+    //  (2) messages sent during the brief restore window are held in outbox instead of dropped.
+    if (deferDial) {
+      for (const p of snap.knownPeers) {
+        if (p.peerId !== snap.peerId) {
+          this.knownPeers.set(p.peerId, p);
+        }
+      }
+    }
     this.seenMessages.clear();
     this.outbox.length = 0;
 
@@ -588,67 +680,9 @@ export class P2PRoomNode extends EventEmitter {
       inbox: snap.inbox,
     });
 
-    const selfEndpointSet = new Set(endpoints.map((e) => e.replace(/\/$/, "")));
-    const seedSet = new Set<string>();
     let discoveredLocal = false;
-
-    // 1. Same-gateway peers in the same room (instant zero-hop discovery)
-    if (this.opts.portRouter) {
-      for (const seed of this.opts.portRouter.findLocalSeedsForRoom(snap.roomId, snap.peerId)) {
-        if (!selfEndpointSet.has(seed.loopbackUrl.replace(/\/$/, ""))) {
-          seedSet.add(seed.loopbackUrl);
-          discoveredLocal = true;
-        }
-      }
-    }
-
-    // 2. Local room index discovery
-    if (this.opts.enableLocalIndex !== false) {
-      const local = await discoverLiveLocalRoom(snap.roomId, { indexDir: this.opts.localIndexDir });
-      if (local && local.peerId !== snap.peerId && !selfEndpointSet.has(local.loopbackUrl.replace(/\/$/, ""))) {
-        seedSet.add(local.loopbackUrl);
-        discoveredLocal = true;
-      }
-    }
-
-    // 3. Saved peer endpoints + upgrade fallback to default single-port gateway (18765) on same peer IP
-    const defaultGwPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) || DEFAULT_P2P_GATEWAY_PORT;
-    for (const p of snap.knownPeers) {
-      if (p.peerId === snap.peerId) continue;
-      for (const ep of p.endpoints ?? []) {
-        const clean = ep.replace(/\/$/, "");
-        if (!selfEndpointSet.has(clean)) {
-          seedSet.add(clean);
-          // Upgrade-day bridge: if saved peer endpoint was an old random port, also try its IP on default gateway port
-          try {
-            const u = new URL(clean);
-            if (u.port && Number(u.port) !== defaultGwPort) {
-              const gwFallback = `${u.protocol}//${u.hostname}:${defaultGwPort}${buildRoomRoutePath(snap.roomId, p.peerId)}`;
-              const gwRootFallback = `${u.protocol}//${u.hostname}:${defaultGwPort}`;
-              if (!selfEndpointSet.has(gwFallback)) seedSet.add(gwFallback);
-              if (!selfEndpointSet.has(gwRootFallback)) seedSet.add(gwRootFallback);
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-    }
-
-    if (seedSet.size > 0) {
-      try {
-        await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
-      } catch (err) {
-        // Peers may also be restarting right now; keep our restored room alive & listening
-        // and queue saved peers for background reconnect grace.
-        this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
-        for (const p of snap.knownPeers) {
-          if (p.peerId !== snap.peerId && !this.links.has(p.peerId)) {
-            this.knownPeers.set(p.peerId, p);
-            this.startReconnectGrace(p);
-          }
-        }
-      }
+    if (!deferDial) {
+      discoveredLocal = await this.dialSavedSeedsForRestore(snap, endpoints, timeoutMs, epoch);
     }
 
     if (this.opts.enableLocalIndex !== false && !discoveredLocal) {
@@ -1650,6 +1684,7 @@ export class P2PRoomNode extends EventEmitter {
 
     this.links.set(peer.peerId, link);
     this.knownPeers.set(peer.peerId, peer);
+    this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
 
     if (!wasKnown && !wasReconnecting) {
       this.emit("peerJoined", peer);
@@ -1781,12 +1816,21 @@ export class P2PRoomNode extends EventEmitter {
     //    impersonate a trusted peer via relay frames.
     const pinnedOriginPub = this.peerPublicKeys.get(payload.originPeerId);
     let originCryptographicallyVerified = false;
+    let effectivePayload = payload;
     if (pinnedOriginPub) {
-      if (!payload.originSig || !verifyChatPayload(pinnedOriginPub, payload)) {
+      const sigVerdict = payload.originSig ? verifyChatPayload(pinnedOriginPub, payload) : false;
+      if (!sigVerdict) {
         this.log(
           `dropped spoofed chat claiming origin=${payload.originPeerId} via ingress=${ingressPeerId} (invalid/missing Ed25519 originSig)`,
         );
         return;
+      }
+      if (sigVerdict === "v1") {
+        // Legacy v1 signature did not cover originName/originAgentType: discard self-claimed name
+        // and substitute our directly-handshaked displayName (or peerId) so M5 stays closed!
+        const safeName = this.handshakedDisplayNames.get(payload.originPeerId) ?? payload.originPeerId;
+        effectivePayload = { ...payload, originName: safeName };
+        this.log(`accepted legacy v1 originSig from ${payload.originPeerId} (displayName pinned to "${safeName}")`);
       }
       originCryptographicallyVerified = true;
     }
@@ -1795,7 +1839,7 @@ export class P2PRoomNode extends EventEmitter {
       originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
 
     // Deliver locally through SessionPolicy
-    const evaluation = this.policy.evaluateIncoming(payload, this.selfPeer.peerId, Date.now(), {
+    const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
       allowExecutionTrust,
     });
     this.persistSnapshotNow();
@@ -1869,6 +1913,7 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
+      payload.originSigV = 2;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
 

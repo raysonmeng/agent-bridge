@@ -17,6 +17,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]                  # 发言 / @某人 / @所有人 / 私信
 /abg who                                                                          # 查看当前房间在线成员与模式
 /abg inbox [条数]                                                                 # 查看房间收件箱消息
+/abg wait [--timeout <秒>] [--since <messageId>]                                  # 零轮询阻塞等待新消息（适合独立 Codex Desktop / CLI）
 /abg mode [observe | watch <id> | unwatch <id> | mention | silent]                # 接收模式（只看不干，默认 observe）
 /abg mode [trust <id> | untrust <id> | full-trust]                                # 执行授权（仅人类确认可提权）
 /abg gateway [status | start | stop | install | uninstall]                        # 管理本机单端口常驻网关（默认 18765，支持系统自启守护）

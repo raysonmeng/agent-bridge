@@ -42,6 +42,8 @@ interface HostedSession {
   /** Messages received while agyContext was absent (e.g. after Antigravity restart); formatted read-only when flushed. */
   pendingBacklog: InboxItem[];
   droppedBacklogCount: number;
+  /** Long-poll waiters (`abg p2p wait`) resolved immediately when a new incoming message arrives. */
+  waiters: Set<(item: InboxItem | null) => void>;
   lastActivityAt: number;
 }
 
@@ -138,7 +140,9 @@ export class P2PGatewayServer {
   private readonly proxyRoutes = new Map<string, GatewayProxyRegistration>();
   private controlServer: ReturnType<typeof Bun.serve> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
+  private phase1ReadyPromise: Promise<void> = Promise.resolve();
   private restorePromise: Promise<number> = Promise.resolve(0);
+  private totalActiveWaiters = 0;
   private shuttingDown = false;
   private agyReplyRunner: string;
   private readonly agySender: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
@@ -147,7 +151,7 @@ export class P2PGatewayServer {
 
   constructor(opts: GatewayOptions = {}) {
     this.opts = opts;
-    this.log = opts.log ?? ((m) => console.error(`[abg-p2p-gateway] ${m}`));
+    this.log = opts.log ?? ((m) => console.error(`[${new Date().toISOString()}] [abg-p2p-gateway] ${m}`));
     this.runtimeRoot = opts.runtimeRoot ?? p2pRuntimeRoot();
     this.snapshotDir = opts.snapshotDir ?? defaultSnapshotDir();
     this.controlSecret = generateGatewaySecret();
@@ -194,18 +198,33 @@ export class P2PGatewayServer {
     const lanPort = this.router.start();
 
     // 2. Bind the single local loopback control API for the gateway
+    //    Set idleTimeout=150s so long-poll `abg p2p wait` (max 120s) is never prematurely dropped by Bun.serve!
     const self = this;
     this.controlServer = Bun.serve({
       hostname: "127.0.0.1",
       port: this.opts.controlPort ?? 0,
+      idleTimeout: 150,
       async fetch(req) {
         return self.handleControlRequest(req);
       },
     });
     const controlPort = this.controlServer.port!;
 
-    // 3. Publish gateway.json BEFORE restoring snapshots so CLI/hosts never time out waiting
-    //    when 4+ sessions are restoring against offline remote peers!
+    // 3. Two-phase startup restore:
+    //    Phase 1 binds all local session routes synchronously (<10ms) BEFORE serving control requests;
+    //    Phase 2 dials remote peers concurrently in the background.
+    let resolvePhase1!: () => void;
+    this.phase1ReadyPromise = new Promise<void>((r) => {
+      resolvePhase1 = r;
+    });
+    this.restorePromise = this.restoreAllSnapshots(resolvePhase1).catch((err) => {
+      resolvePhase1();
+      this.log(`restoreAllSnapshots error: ${String(err)}`);
+      return 0;
+    });
+    await this.phase1ReadyPromise;
+
+    // 4. Publish gateway.json atomically once Phase 1 routes are live
     writeGatewayRecord(
       {
         version: 1,
@@ -226,15 +245,9 @@ export class P2PGatewayServer {
     }, this.reapIntervalMs);
     this.pruneTimer.unref();
 
-    // 4. Auto-restore all persisted session rooms (preserving exact authorization mode, trustedPeers, watchedPeers, inbox)
-    this.restorePromise = this.restoreAllSnapshots().catch((err) => {
-      this.log(`restoreAllSnapshots error: ${String(err)}`);
-      return 0;
-    });
-
-    const restoredCount = this.opts.awaitRestoreOnStart ? await this.restorePromise : 0;
+    const restoredCount = this.opts.awaitRestoreOnStart ? await this.restorePromise : this.sessions.size;
     this.log(
-      `started (lanPort=${lanPort}, controlPort=${controlPort}${this.opts.awaitRestoreOnStart ? `, restored=${restoredCount}` : ", restoring in background"})`,
+      `started (lanPort=${lanPort}, controlPort=${controlPort}, phase1Sessions=${this.sessions.size}${this.opts.awaitRestoreOnStart ? `, restored=${restoredCount}` : ", dialing peers in background"})`,
     );
     return { lanPort, controlPort, restoredCount };
   }
@@ -282,13 +295,21 @@ export class P2PGatewayServer {
     }
 
     const allSessions = [...this.sessions.values()];
-    for (const s of allSessions) {
-      if (s.agyFlushTimer) {
-        clearTimeout(s.agyFlushTimer);
-        s.agyFlushTimer = null;
+      for (const s of allSessions) {
+        if (s.agyFlushTimer) {
+          clearTimeout(s.agyFlushTimer);
+          s.agyFlushTimer = null;
+        }
+        s.agyQueue.length = 0;
+        for (const w of s.waiters) {
+          try {
+            w(null);
+          } catch {
+            /* ignore */
+          }
+        }
+        s.waiters.clear();
       }
-      s.agyQueue.length = 0;
-    }
     await Promise.allSettled(allSessions.map((s) => s.node.suspend()));
     this.sessions.clear();
     this.proxyRoutes.clear();
@@ -306,38 +327,58 @@ export class P2PGatewayServer {
     }
   }
 
-  private async restoreAllSnapshots(): Promise<number> {
+  private async restoreAllSnapshots(onPhase1Ready?: () => void): Promise<number> {
     const snapshots = listAllRoomSnapshots({ dir: this.snapshotDir, log: this.log });
-    if (snapshots.length === 0) return 0;
+    if (snapshots.length === 0) {
+      onPhase1Ready?.();
+      return 0;
+    }
 
     // Only auto-host agy/cli snapshots inside the gateway; Claude/Codex own their own process lifecycles.
     const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli");
-    if (hostable.length === 0) return 0;
+    if (hostable.length === 0) {
+      onPhase1Ready?.();
+      return 0;
+    }
 
-    // Restore sequentially or in small groups so local same-room sessions discover each other deterministically
-    let restored = 0;
+    // Phase 1: Register ALL hostable local sessions into the shared router immediately (<10ms)
+    // so same-machine peers in the same room are ALL live before any outbound dial starts.
+    const restoredSessions: HostedSession[] = [];
     for (const snap of hostable) {
       try {
         const sess = this.getOrCreateSession(snap.snapshotKey, snap.agentType, snap.sessionToken);
-        const res = await sess.node.restore({ timeoutMs: 2_500 });
+        const res = await sess.node.restore({ deferDial: true });
         if (res) {
-          // Ensure restored session has a per-session token persisted both in snapshot and runtime token file
           if (!sess.node.getSessionToken()) {
             sess.node.setSessionToken(sess.sessionToken);
           } else {
             sess.sessionToken = sess.node.getSessionToken()!;
           }
           writeSessionToken(snap.snapshotKey, sess.sessionToken, this.runtimeRoot);
-          restored++;
-          this.log(
-            `restored session=${snap.snapshotKey} room="${res.roomId}" peer=${res.peerId} mode=${sess.node.policy.getMode()} peers=${res.peers.length}`,
-          );
+          restoredSessions.push(sess);
         }
       } catch (err) {
         this.log(`restore failed for ${snap.snapshotKey}: ${String(err)}`);
       }
     }
-    return restored;
+    onPhase1Ready?.();
+
+    // Phase 2: Concurrently dial local same-room peers & saved remote endpoints (zero serial 2.5s stalls!)
+    await Promise.allSettled(
+      restoredSessions.map(async (sess) => {
+        try {
+          await sess.node.dialRestoredPeers(2_500);
+          const st = sess.node.getStatus();
+          this.log(
+            `restored session=${sess.sessionKey} room="${st.roomId}" peer=${st.peerId} mode=${st.policy.mode} peers=${st.peers.length}`,
+          );
+        } catch (err) {
+          this.log(`restore dial failed for ${sess.sessionKey}: ${String(err)}`);
+        }
+      }),
+    );
+
+    return restoredSessions.length;
   }
 
   private getOrCreateSession(sessionKey: string, agentType: P2PAgentType, existingToken?: string): HostedSession {
@@ -375,13 +416,29 @@ export class P2PGatewayServer {
       agyDeliveryFailures: 0,
       pendingBacklog: [],
       droppedBacklogCount: 0,
+      waiters: new Set(),
       lastActivityAt: Date.now(),
     };
 
     node.on("message", (ev: P2PMessageEvent) => {
+      // Policy-consistent wake: `abg p2p wait` ONLY returns messages that would wake under
+      // the session's active policy (so `wait` never bypasses `silent` or `mention` filtering!).
+      if (!ev.shouldWake) return;
+
+      if (hosted.waiters.size > 0) {
+        for (const resolveWaiter of [...hosted.waiters]) {
+          hosted.waiters.delete(resolveWaiter);
+          this.totalActiveWaiters = Math.max(0, this.totalActiveWaiters - 1);
+          try {
+            resolveWaiter(ev.item);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
       // Do NOT bump control activity on passive incoming chatter — otherwise closed sessions
       // in active rooms would never expire under the idle TTL!
-      if (!ev.shouldWake) return;
       if (hosted.agentType !== "agy") return;
 
       if (hosted.agyContext) {
@@ -625,6 +682,8 @@ export class P2PGatewayServer {
 
     const presentedSessionToken = req.headers.get("x-abg-session-token");
 
+    await this.phase1ReadyPromise;
+
     try {
       let sess = this.sessions.get(sessionKey);
       let isNewSession = false;
@@ -693,8 +752,11 @@ export class P2PGatewayServer {
         });
       }
 
-      sess.lastActivityAt = Date.now();
-      sess.node.touchControlActivity(sess.lastActivityAt);
+      // Note: long-poll `wait` does NOT refresh lastControlActivityAt so abandoned loops still obey idle TTL
+      if (body.action !== "wait") {
+        sess.lastActivityAt = Date.now();
+        sess.node.touchControlActivity(sess.lastActivityAt);
+      }
       const node = sess.node;
 
       switch (body.action) {
@@ -734,6 +796,14 @@ export class P2PGatewayServer {
           }
           sess.agyQueue.length = 0;
           sess.pendingBacklog.length = 0;
+          for (const w of sess.waiters) {
+            try {
+              w(null);
+            } catch {
+              /* ignore */
+            }
+          }
+          sess.waiters.clear();
           removeSessionToken(sessionKey, this.runtimeRoot);
           // Remove only THIS session from the shared gateway — never stop the gateway for other sessions!
           this.sessions.delete(sessionKey);
@@ -757,6 +827,83 @@ export class P2PGatewayServer {
               selfPeerId: node.currentPeerId,
               mode: formatModeSummary(node.policy),
               items: node.getInbox(body.limit ?? 20),
+            },
+          });
+        }
+        case "wait": {
+          if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
+          const timeoutSec = Math.max(1, Math.min(120, Number(body.timeoutSec ?? 60) || 60));
+          const sinceId = typeof body.sinceMessageId === "string" ? body.sinceMessageId.trim() : "";
+
+          // If `sinceMessageId` is given and newer waking messages already arrived in inbox, return immediately!
+          const currentInbox = node.getInbox(100);
+          let gapDetected = false;
+          if (sinceId) {
+            const idx = currentInbox.findIndex((i) => i.messageId === sinceId);
+            if (idx === -1 && currentInbox.length > 0) {
+              gapDetected = true;
+            } else if (idx !== -1 && idx < currentInbox.length - 1) {
+              const newer = currentInbox.slice(idx + 1).filter((i) => i.wokeSession);
+              if (newer.length > 0) {
+                return Response.json({
+                  ok: true,
+                  data: {
+                    roomId: node.currentRoomId,
+                    selfPeerId: node.currentPeerId,
+                    mode: formatModeSummary(node.policy),
+                    timedOut: false,
+                    gapDetected: false,
+                    items: newer,
+                  },
+                });
+              }
+            }
+          }
+
+          // At most 1 active waiter per session (newer replaces older) and global cap of 64
+          if (sess.waiters.size > 0) {
+            for (const old of [...sess.waiters]) {
+              sess.waiters.delete(old);
+              this.totalActiveWaiters = Math.max(0, this.totalActiveWaiters - 1);
+              try {
+                old(null);
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          if (this.totalActiveWaiters >= 64) {
+            return Response.json({ ok: false, error: "网关全局并发等待器已达上限 (64)" }, { status: 429 });
+          }
+
+          const arrived = await new Promise<InboxItem | null>((resolve) => {
+            let done = false;
+            const finish = (item: InboxItem | null) => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              req.signal?.removeEventListener("abort", onAbort);
+              if (sess!.waiters.delete(finish)) {
+                this.totalActiveWaiters = Math.max(0, this.totalActiveWaiters - 1);
+              }
+              resolve(item);
+            };
+            const onAbort = () => finish(null);
+            req.signal?.addEventListener("abort", onAbort, { once: true });
+            const timer = setTimeout(() => finish(null), timeoutSec * 1000);
+            sess!.waiters.add(finish);
+            this.totalActiveWaiters++;
+          });
+
+          return Response.json({
+            ok: true,
+            data: {
+              roomId: node.currentRoomId,
+              selfPeerId: node.currentPeerId,
+              mode: formatModeSummary(node.policy),
+              timedOut: arrived === null,
+              gapDetected,
+              items: arrived ? [arrived] : [],
             },
           });
         }

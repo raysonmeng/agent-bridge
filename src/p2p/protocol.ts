@@ -49,6 +49,8 @@ export interface ChatPayload {
   ts: number;
   /** Optional Ed25519 signature by originPeerId over immutable message fields (protects 1-hop relays & trust). */
   originSig?: string;
+  /** Signature transcript version: 2 (default for new nodes, covers originName & originAgentType); absent = legacy v1. */
+  originSigV?: 2;
 }
 
 export interface PeerIdentityKeypair {
@@ -298,11 +300,21 @@ export function verifyIdentityProof(params: {
   }
 }
 
-function chatSignatureTranscript(payload: ChatPayload): Buffer {
+function chatSignatureTranscriptV2(payload: ChatPayload): Buffer {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
   return Buffer.from(
     `abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`,
+    "utf-8",
+  );
+}
+
+/** Legacy v1 signature transcript (before originName/originAgentType were added in 79a9f45). */
+function chatSignatureTranscriptV1(payload: ChatPayload): Buffer {
+  const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
+  const dmTo = payload.dmTo ?? "";
+  return Buffer.from(
+    `abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`,
     "utf-8",
   );
 }
@@ -313,10 +325,10 @@ export function signChatPayload(privateKeyBase64: string, payload: ChatPayload):
     format: "der",
     type: "pkcs8",
   });
-  return cryptoSign(null, chatSignatureTranscript(payload), keyObj).toString("base64");
+  return cryptoSign(null, chatSignatureTranscriptV2(payload), keyObj).toString("base64");
 }
 
-export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload): boolean {
+export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload): "v2" | "v1" | false {
   if (typeof publicKeyBase64 !== "string" || !publicKeyBase64) return false;
   if (typeof payload.originSig !== "string" || !payload.originSig) return false;
   try {
@@ -324,7 +336,15 @@ export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload)
     const sig = Buffer.from(payload.originSig, "base64");
     if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64) return false;
     const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
-    return cryptoVerify(null, chatSignatureTranscript(payload), keyObj, sig);
+    if (cryptoVerify(null, chatSignatureTranscriptV2(payload), keyObj, sig)) {
+      return "v2";
+    }
+    // Compatibility fallback for already-running pre-79a9f45 nodes (v1 did not cover originName/originAgentType).
+    // Callers MUST NOT trust payload.originName/originAgentType on a "v1" verdict!
+    if (payload.originSigV !== 2 && cryptoVerify(null, chatSignatureTranscriptV1(payload), keyObj, sig)) {
+      return "v1";
+    }
+    return false;
   } catch {
     return false;
   }

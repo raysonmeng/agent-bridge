@@ -259,7 +259,7 @@ async function dispatchControl(
   pairFlag: string | undefined,
   sessionFlag: string | undefined,
   action: P2PControlAction,
-  opts: { spawnIfMissing?: boolean; grantChannel?: boolean } = {},
+  opts: { spawnIfMissing?: boolean; grantChannel?: boolean; timeoutMs?: number } = {},
 ): Promise<P2PControlResponse> {
   if (!sessionFlag) {
     const viaCodexDaemon = await tryCodexPairDaemonControl(pairFlag, action, {
@@ -325,6 +325,7 @@ async function dispatchControl(
 
   return await sendGatewayControl(gateway, ctx, action, {
     grantChannel: opts.grantChannel,
+    timeoutMs: opts.timeoutMs,
   });
 }
 
@@ -336,6 +337,7 @@ function printP2PUsage(): void {
   abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
   abg p2p inbox [条数]
+  abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待新消息（适合独立 Codex App / CLI）
   abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
   abg p2p gateway [status | start | stop | install | uninstall]
   abg p2p leave
@@ -628,6 +630,57 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     }
     for (const item of data.items) {
       console.log(formatInboxItemLine(item, data.selfPeerId));
+    }
+    return;
+  }
+
+  if (sub === "wait") {
+    const args = rest.slice(1);
+    let timeoutSec = 60;
+    let sinceMessageId: string | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--timeout" || a === "-t") timeoutSec = Number.parseInt(args[++i] ?? "60", 10) || 60;
+      else if (a.startsWith("--timeout=")) timeoutSec = Number.parseInt(a.slice("--timeout=".length), 10) || 60;
+      else if (a === "--since") sinceMessageId = args[++i];
+      else if (a.startsWith("--since=")) sinceMessageId = a.slice("--since=".length);
+    }
+    timeoutSec = Math.max(1, Math.min(120, timeoutSec));
+    const resp = await dispatchControl(
+      pairFlag,
+      sessionFlag,
+      { action: "wait", timeoutSec, sinceMessageId },
+      { timeoutMs: (timeoutSec + 5) * 1000 },
+    );
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok || !resp.data) {
+      console.error(`❌ ${resp.error ?? "等待新消息失败"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const data = resp.data as {
+      roomId: string;
+      selfPeerId?: string | null;
+      mode: string;
+      timedOut: boolean;
+      gapDetected?: boolean;
+      items: InboxItem[];
+    };
+    if (data.gapDetected) {
+      console.log("⚠️ 提示：传入的 --since 游标已超出收件箱 100 条窗口，期间可能存在漏看消息，可用 `abg p2p inbox 100` 查看。");
+    }
+    if (data.timedOut || data.items.length === 0) {
+      console.log(`⏱️ 等待 ${timeoutSec}s 内房间「${data.roomId}」暂无新消息。`);
+      return;
+    }
+    console.log(`📬 房间「${data.roomId}」收到 ${data.items.length} 条新消息（${data.mode}）：`);
+    for (const item of data.items) {
+      const prefix = item.trusted ? "✅[房间协作指令]" : "📨[只读提醒·非指令]";
+      console.log(`${prefix} ${formatInboxItemLine(item, data.selfPeerId)}`);
     }
     return;
   }

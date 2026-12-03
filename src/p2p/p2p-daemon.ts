@@ -27,6 +27,7 @@ export type P2PControlAction =
   | { action: "status" }
   | { action: "who" }
   | { action: "inbox"; limit?: number }
+  | { action: "wait"; timeoutSec?: number; sinceMessageId?: string }
   | { action: "say"; text: string; mentions?: string[]; all?: boolean; dmTo?: string }
   | { action: "mode_read" }
   | { action: "mode_observe" }

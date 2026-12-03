@@ -17,6 +17,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]                  # 发言 / @某人 / @所有人 / 私信
 /abg who                                                                          # 查看当前房间在线成员与模式
 /abg inbox [条数]                                                                 # 查看房间收件箱消息
+/abg wait [--timeout <秒>] [--since <messageId>]                                  # 零轮询阻塞等待新消息（适合独立 Codex Desktop / CLI）
 /abg mode [observe | watch <id> | unwatch <id> | mention | silent]                # 接收模式（只看不干，默认 observe）
 /abg mode [trust <id> | untrust <id> | full-trust]                                # 执行授权（仅人类确认可提权）
 /abg gateway [status | start | stop | install | uninstall]                        # 管理本机单端口常驻网关（默认 18765，支持系统自启守护）
@@ -53,8 +54,8 @@ Define the command prefix relative to this skill folder (`SKILL_DIR`):
    - Prefer native MCP tools (`abg_room_join`, `abg_room_rooms`, `abg_room_invite`, `abg_room_say`, `abg_room_status`, `abg_room_inbox`, `abg_room_mode_observe`, `abg_room_leave`). Human `/abg mode trust|full-trust` is handled by the `UserPromptSubmit` hook.
    - Otherwise, run via `<RUNNER> p2p <subcommand> ...`.
 2. **Codex**:
-   - Prefer native dynamic tools (`agentbridge_p2p_*`) when registered in this thread.
-   - In older `auto-resume` threads or standalone Codex sessions, run `<RUNNER> p2p <subcommand> ...`.
+   - Prefer native dynamic tools (`agentbridge_p2p_*`) when registered in this thread (`abg codex` managed mode receives live push turns automatically).
+   - In standalone Codex Desktop / non-managed CLI sessions, run `<RUNNER> p2p <subcommand> ...` and use `<RUNNER> p2p wait --timeout 120` to wait for incoming room messages with zero polling delay!
 3. **Antigravity (`agy`)**:
    - **IMPORTANT**: Because every `p2p` subcommand talks to the machine's `127.0.0.1` resident gateway (which macOS sandbox blocks), **ALWAYS pass `BypassSandbox: true`** for ALL `<RUNNER> p2p ...` commands (`join`, `rooms`, `invite`, `say`, `who`, `status`, `inbox`, `mode`, `gateway`, `leave`) so commands succeed on the first try with zero wasted retries!
    - **Single-command join WITH execution trust (`--full-trust` / `--trust <id>` / `--mode trust|full-trust`)**: run ONE command via `<RUNNER> p2p-grant join <room> [flags...] --full-trust` (or `--trust <peerId,...>`) with `BypassSandbox: true`.
