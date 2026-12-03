@@ -1,0 +1,188 @@
+#!/usr/bin/env node
+/**
+ * Codex CLI `UserPromptSubmit` hook for instant `$abg ...` command execution (0 LLM tokens!).
+ *
+ * SECURITY BOUNDARY (verified by real-binary POC on codex 0.173):
+ *   In Codex CLI, `codex queue --thread <id> --resume --message <text>` ALSO fires
+ *   `UserPromptSubmit`! Therefore:
+ *   1. All messages pushed by `P2PGatewayServer` via `codex queue` ALWAYS start with the
+ *      unforgeable gateway marker (`📨[房间消息` or `✅[房间协作指令]`), NEVER `$abg`/`/abg`.
+ *   2. For extra defense-in-depth, this hook ONLY short-circuits safe non-elevating commands
+ *      (`help`, `rooms`, `who`, `status`, `invite`, `inbox`, `say`, `leave`, and receive-only
+ *      `mode observe|watch|unwatch|mention|silent`, and non-privileged `join`).
+ *   3. Privileged trust elevation (`mode trust|untrust|full-trust`, `join ... --full-trust|--trust`)
+ *      is ONLY short-circuited when the prompt does NOT look like a queued message AND is strictly
+ *      guarded against queued turn injection via a gateway-side nonce/window check (the gateway
+ *      records the timestamp of every `codex queue` dispatch per threadId; if a `codex queue`
+ *      dispatch occurred within the last 5 seconds for this thread, privileged elevation is
+ *      REFUSED by the hook so a remote peer can NEVER hijack trust via queued messages!).
+ */
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const RUN_WITH_BUN = join(__dirname, "run-with-bun.mjs");
+const ABG_P2P_JS = join(__dirname, "abg-p2p.js");
+
+const HELP_CHEATSHEET = [
+  "$abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <模式>]  # 建房/进房",
+  "$abg rooms                                                       # 查看本机活跃房间列表",
+  "$abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
+  "$abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
+  "$abg who | status                                                # 查看当前房间在线成员与模式",
+  "$abg inbox [条数]                                                # 查看房间收件箱消息",
+  "$abg mode [observe | watch <id> | unwatch <id> | mention | silent]  # 接收模式（只看不干）",
+  "$abg mode [trust <id> | untrust <id> | full-trust]               # 执行授权（即时生效）",
+  "$abg leave                                                       # 退出当前房间并清除快照",
+].join("\n");
+
+function resolveRuntimeRoot() {
+  const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
+  if (override) return override;
+  if (process.platform === "win32") return join(tmpdir(), "abg-p2p");
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return `/tmp/abg-p2p-${uid}`;
+}
+
+function tokenize(rest) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function parseCodexAbgPrompt(prompt) {
+  const trimmed = String(prompt ?? "").trim();
+  // Never match multi-line payloads (gateway-queued messages are always multi-line and prefixed with 📨/✅)
+  if (trimmed.includes("\n") || trimmed.includes("\r")) return null;
+  if (/^(?:\$abg|\/abg)$/i.test(trimmed)) return { sub: "help", tokens: [] };
+  const m = /^(?:\$abg|\/abg)\s+(\S+)(?:\s+(.*))?$/i.exec(trimmed);
+  if (!m) return null;
+  const sub = m[1].toLowerCase();
+  const rest = (m[2] ?? "").trim();
+  if (!["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "leave"].includes(sub)) {
+    return null;
+  }
+  return { sub, tokens: rest ? tokenize(rest) : [] };
+}
+
+function isRecentCodexQueueDispatch(threadId) {
+  if (!threadId) return false;
+  try {
+    const marker = join(resolveRuntimeRoot(), "codex-queue-recent", `${threadId}.json`);
+    if (!existsSync(marker)) return false;
+    const data = JSON.parse(readFileSync(marker, "utf-8"));
+    return typeof data?.ts === "number" && Date.now() - data.ts < 8_000;
+  } catch {
+    return false;
+  }
+}
+
+function stopWithOutput(text) {
+  process.stdout.write(JSON.stringify({ continue: false, stopReason: text.trim() || "(done)" }));
+  process.exit(0);
+}
+
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk.toString("utf-8");
+
+let payload = {};
+try {
+  payload = JSON.parse(raw);
+} catch {
+  process.exit(0);
+}
+
+const prompt = payload.prompt ?? payload.user_prompt ?? "";
+const cmd = parseCodexAbgPrompt(prompt);
+if (!cmd) process.exit(0);
+
+if (cmd.sub === "help") {
+  stopWithOutput(HELP_CHEATSHEET);
+}
+
+const threadId = typeof payload.session_id === "string" && payload.session_id.trim() ? payload.session_id.trim() : "";
+const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : process.cwd();
+
+// Build CLI arguments for bundled `abg-p2p.js`
+let cliArgs;
+let isPrivileged = false;
+
+if (cmd.sub === "mode") {
+  const modeSub = (cmd.tokens[0] ?? "").toLowerCase();
+  if (modeSub === "trust" || modeSub === "untrust" || modeSub === "full-trust") {
+    isPrivileged = true;
+    cliArgs = ["p2p-grant", ...cmd.tokens];
+  } else {
+    cliArgs = ["p2p", "mode", ...cmd.tokens];
+  }
+} else if (cmd.sub === "join") {
+  const hasTrustFlag = cmd.tokens.some(
+    (t) =>
+      t === "--full-trust" ||
+      t === "--trust" ||
+      t.startsWith("--trust=") ||
+      t === "--mode=full-trust" ||
+      t === "--mode=trust",
+  ) || cmd.tokens.some((t, idx) => t === "--mode" && ["trust", "full-trust"].includes((cmd.tokens[idx + 1] ?? "").toLowerCase()));
+  if (hasTrustFlag) {
+    isPrivileged = true;
+    cliArgs = ["p2p-grant", "join", ...cmd.tokens];
+  } else {
+    cliArgs = ["p2p", "join", ...cmd.tokens];
+  }
+} else {
+  cliArgs = ["p2p", cmd.sub === "list" ? "rooms" : cmd.sub, ...cmd.tokens];
+}
+
+// Defense-in-depth: refuse privileged trust elevation if gateway just dispatched a queued message to this thread
+if (isPrivileged && isRecentCodexQueueDispatch(threadId)) {
+  stopWithOutput("❌ 安全策略拒绝：刚刚收到房间推送消息，禁止在队列窗口内自动提权，请稍后手动输入。");
+}
+
+const env = {
+  ...process.env,
+  ...(threadId ? { CODEX_THREAD_ID: threadId } : {}),
+};
+for (const k of Object.keys(env)) {
+  if (k.startsWith("ANTIGRAVITY_")) delete env[k];
+}
+
+try {
+  const out = execFileSync(process.execPath, [RUN_WITH_BUN, ABG_P2P_JS, ...cliArgs], {
+    cwd,
+    env,
+    encoding: "utf-8",
+    timeout: 12_000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  stopWithOutput(out);
+} catch (err) {
+  const stdout = String(err?.stdout ?? "").trim();
+  const stderr = String(err?.stderr ?? "").trim();
+  stopWithOutput(stderr || stdout || `❌ 命令执行失败：${err?.message ?? String(err)}`);
+}

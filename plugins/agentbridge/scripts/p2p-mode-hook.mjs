@@ -1,16 +1,36 @@
 #!/usr/bin/env node
 /**
- * Claude Code UserPromptSubmit hook for human-only `/abg mode ...` and `/abg join ... --full-trust|--trust`
- * authorization (Contract #1).
+ * Claude Code UserPromptSubmit hook for `/abg ...` commands:
+ *  1. True instant command short-circuit (0 LLM tokens, ~30–100ms!) for:
+ *     - `/abg` / `/abg help`
+ *     - `/abg rooms` / `who` / `status` / `invite` / `inbox [N]` / `say ...` / `mode ...` / `leave`
+ *     - `/abg join ...` when running inside `abg claude` (native channel push enabled)
+ *     Talks directly to THIS Claude window's `bridge-server.js` loopback `/control` endpoint
+ *     (matched by ancestor Claude PID in `/tmp/abg-p2p-<uid>/claude-bridges/<claudePid>.json`).
+ *  2. Safe fallback: if the bridge control server isn't registered yet (e.g. older bridge or
+ *     plain `claude` `join` that needs the model to arm built-in `Monitor`), writes the 0600
+ *     one-shot grant file (`<hash>.json` / `join-<hash>.json`) and lets Claude execute normally.
  *
- * Remote channel pushes NEVER pass through UserPromptSubmit — only text literally submitted
- * by the human user in the prompt box reaches this hook. Writes 0600 one-shot grant files
- * under `/tmp/abg-p2p-<uid>/mode-grants/` consumed immediately by bridge-server.js.
+ * Security (Contract #1): Remote channel pushes NEVER pass through UserPromptSubmit — only
+ * literal human input submitted in the prompt box reaches this hook.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const HELP_CHEATSHEET = [
+  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <模式>]  # 建房/进房",
+  "/abg rooms                                                       # 查看本机活跃房间列表",
+  "/abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
+  "/abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
+  "/abg who | status                                                # 查看当前房间在线成员与模式",
+  "/abg inbox [条数]                                                # 查看房间收件箱消息",
+  "/abg mode [observe | watch <id> | unwatch <id> | mention | silent]  # 接收模式（只看不干）",
+  "/abg mode [trust <id> | untrust <id> | full-trust]               # 执行授权（即时生效）",
+  "/abg leave                                                       # 退出当前房间并清除快照",
+].join("\n");
 
 function resolveRuntimeRoot() {
   const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
@@ -59,31 +79,27 @@ function tokenize(rest) {
   return tokens;
 }
 
-function parseModeCommand(prompt) {
-  const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
-  if (!m) return null;
-  const rest = (m[1] ?? "").trim();
-  if (!rest) return null;
-  const parts = rest.split(/\s+/);
+function parseModeArgs(rest) {
+  const trimmed = rest.trim();
+  if (!trimmed) return { action: "" };
+  const parts = trimmed.split(/\s+/);
   const sub = parts[0].toLowerCase();
-  if (sub === "silent") return { action: "silent" };
-  if (sub === "mention") return { action: "mention" };
-  if (sub === "observe") return { action: "observe" };
-  if (sub === "full-trust") return { action: "full-trust" };
-  if (sub === "watch" && parts[1]) return { action: "watch", peerId: parts[1] };
-  if (sub === "unwatch" && parts[1]) return { action: "unwatch", peerId: parts[1] };
-  if (sub === "trust" && parts[1]) return { action: "trust", peerId: parts[1] };
-  if (sub === "untrust" && parts[1]) return { action: "untrust", peerId: parts[1] };
+  if (sub === "silent" || sub === "mention" || sub === "observe" || sub === "full-trust") {
+    return { action: sub };
+  }
+  if ((sub === "watch" || sub === "unwatch" || sub === "trust" || sub === "untrust") && parts[1]) {
+    return { action: sub, peerId: parts[1] };
+  }
   return null;
 }
 
-function parseJoinPolicyCommand(prompt) {
-  const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
-  if (!m) return null;
-  const tokens = tokenize(m[1]);
+function parseJoinFull(rest) {
+  const tokens = tokenize(rest);
   let room = "";
+  let key;
+  let isPublic = false;
+  let peer;
+  let name;
   let explicitMode;
   const watched = new Set();
   const trusted = new Set();
@@ -106,11 +122,18 @@ function parseJoinPolicyCommand(prompt) {
 
   for (let i = 0; i < tokens.length; i++) {
     const a = tokens[i];
-    if (a === "--key" || a === "--peer" || a === "--name") {
-      i++;
-    } else if (a.startsWith("--key=") || a.startsWith("--peer=") || a.startsWith("--name=")) {
-      /* ok */
-    } else if (a === "--key-stdin" || a === "--public" || a === "--lock") {
+    if (a === "--key" || a.startsWith("--key=")) {
+      key = a === "--key" ? tokens[++i] : a.slice("--key=".length);
+      if (!key) return null;
+    } else if (a === "--peer" || a.startsWith("--peer=")) {
+      peer = a === "--peer" ? tokens[++i] : a.slice("--peer=".length);
+      if (!peer) return null;
+    } else if (a === "--name" || a.startsWith("--name=")) {
+      name = a === "--name" ? tokens[++i] : a.slice("--name=".length);
+      if (!name) return null;
+    } else if (a === "--public") {
+      isPublic = true;
+    } else if (a === "--lock" || a === "--key-stdin") {
       /* ok */
     } else if (a === "--full-trust") {
       if (!setExclusive("full-trust")) return null;
@@ -140,7 +163,6 @@ function parseJoinPolicyCommand(prompt) {
   }
 
   if (!room) return null;
-  if (!explicitMode && watched.size === 0 && trusted.size === 0) return null;
   if (explicitMode === "full-trust" && trusted.size > 0) return null;
   if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watched.size > 0) return null;
   if (["silent", "mention", "observe", "watch"].includes(explicitMode) && trusted.size > 0) return null;
@@ -149,36 +171,120 @@ function parseJoinPolicyCommand(prompt) {
 
   const expectedRoom = normalizeRoomName(room);
   if (!expectedRoom) return null;
-  const mode = explicitMode ?? (trusted.size > 0 ? "trust" : watched.size > 0 ? "watch" : "observe");
-  return {
-    expectedRoom,
-    policy: {
+
+  let initialPolicy;
+  if (explicitMode || watched.size > 0 || trusted.size > 0) {
+    const mode = explicitMode ?? (trusted.size > 0 ? "trust" : watched.size > 0 ? "watch" : "observe");
+    initialPolicy = {
       mode,
       ...(watched.size > 0 ? { watchedPeers: [...watched] } : {}),
       ...(trusted.size > 0 ? { trustedPeers: [...trusted] } : {}),
+    };
+  }
+  return {
+    expectedRoom,
+    options: {
+      room,
+      ...(key ? { key } : {}),
+      ...(isPublic ? { public: true } : {}),
+      ...(peer ? { peer } : {}),
+      ...(name ? { name } : {}),
+      ...(initialPolicy ? { initialPolicy } : {}),
     },
+    initialPolicy,
   };
 }
 
-let raw = "";
-for await (const chunk of process.stdin) raw += chunk.toString("utf-8");
+function parseSayArgs(rest) {
+  const tokens = tokenize(rest);
+  const textParts = [];
+  const mentions = [];
+  let all = false;
+  let dmTo;
+  for (let i = 0; i < tokens.length; i++) {
+    const a = tokens[i];
+    if (a === "--all") {
+      all = true;
+    } else if (a === "--mention" || a.startsWith("--mention=")) {
+      const val = a === "--mention" ? tokens[++i] : a.slice("--mention=".length);
+      if (val) mentions.push(...val.split(",").map((s) => s.trim()).filter(Boolean));
+    } else if (a === "--dm" || a.startsWith("--dm=")) {
+      dmTo = a === "--dm" ? tokens[++i] : a.slice("--dm=".length);
+    } else {
+      textParts.push(a);
+    }
+  }
+  const text = textParts.join(" ").trim();
+  if (!text) return null;
+  return { text, ...(mentions.length > 0 ? { mentions } : {}), ...(all ? { all: true } : {}), ...(dmTo ? { dmTo } : {}) };
+}
 
-let payload = {};
-try {
-  payload = JSON.parse(raw);
-} catch {
+function parseAbgPrompt(prompt) {
+  const trimmed = String(prompt ?? "").trim();
+  // Match bare `/abg` or `/agentbridge:abg` or `$abg` (require slash/dollar for bare command to avoid prose)
+  const bare = /^(?:\/(?:agentbridge:)?abg|\$abg)$/i.exec(trimmed);
+  if (bare) return { sub: "help", rest: "" };
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!m) return null;
+  const sub = m[1].toLowerCase();
+  const rest = (m[2] ?? "").trim();
+  if (
+    ["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "leave"].includes(sub)
+  ) {
+    return { sub, rest };
+  }
+  return null;
+}
+
+function findClaudeBridgeControl() {
+  if (process.platform === "win32") return null;
+  const bridgesDir = join(resolveRuntimeRoot(), "claude-bridges");
+  if (!existsSync(bridgesDir)) return null;
+  try {
+    let pid = process.ppid;
+    for (let depth = 0; depth < 6 && pid > 1; depth++) {
+      const candidate = join(bridgesDir, `${pid}.json`);
+      if (existsSync(candidate)) {
+        const rec = JSON.parse(readFileSync(candidate, "utf-8"));
+        if (rec && typeof rec.port === "number" && typeof rec.secret === "string") {
+          return rec;
+        }
+      }
+      const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 400,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      const nextPpid = Number.parseInt(out, 10);
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
+      pid = nextPpid;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function callBridgeControl(rec, payload) {
+  const res = await fetch(`http://127.0.0.1:${rec.port}/control`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-ABG-Stream-Secret": rec.secret,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(4_000),
+  });
+  const data = await res.json();
+  return data;
+}
+
+function stopWithOutput(text) {
+  process.stdout.write(JSON.stringify({ continue: false, stopReason: text }));
   process.exit(0);
 }
 
-const prompt = payload.prompt ?? payload.user_prompt ?? "";
-const cwd = payload.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
-// Only bind sessionId when the MCP server (`bridge-server.js`) ALSO receives the same env var;
-// Claude Code injects `payload.session_id` into hooks but does NOT inject `CLAUDE_SESSION_ID` into
-// MCP stdio server env, so binding `payload.session_id` would cause a 100% mismatch on consume!
-const sessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
-const dir = join(resolveRuntimeRoot(), "mode-grants");
-
-function writeGrantFile(filename, data) {
+function writeGrantFile(dir, filename, data) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     chmodSync(dir, 0o700);
@@ -194,46 +300,124 @@ function writeGrantFile(filename, data) {
   }
 }
 
-const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk.toString("utf-8");
 
-const parsedMode = parseModeCommand(prompt);
-if (parsedMode) {
-  writeGrantFile(`${hash}.json`, {
-    id: randomUUID(),
-    ...parsedMode,
-    issuedAt: Date.now(),
-    cwd,
-  });
-  const label = parsedMode.peerId ? `${parsedMode.action} ${parsedMode.peerId}` : parsedMode.action;
-  process.stdout.write(
-    JSON.stringify({
-      hookSpecificOutput: {
-        hookEventName: "UserPromptSubmit",
-        additionalContext: `AgentBridge UserPromptSubmit hook recorded human mode command: mode=${label}. Call abg_room_status to confirm the applied mode and report it concisely to the user.`,
-      },
-    }),
-  );
+let payload = {};
+try {
+  payload = JSON.parse(raw);
+} catch {
   process.exit(0);
 }
 
-const parsedJoin = parseJoinPolicyCommand(prompt);
-if (parsedJoin) {
-  writeGrantFile(`join-${hash}.json`, {
-    id: randomUUID(),
-    kind: "join",
-    expectedRoom: parsedJoin.expectedRoom,
-    policy: parsedJoin.policy,
-    issuedAt: Date.now(),
-    cwd,
-    ...(sessionId ? { sessionId } : {}),
-  });
-  process.stdout.write(
-    JSON.stringify({
-      hookSpecificOutput: {
-        hookEventName: "UserPromptSubmit",
-        additionalContext: `AgentBridge UserPromptSubmit hook recorded human initial join policy for room="${parsedJoin.expectedRoom}" (mode=${parsedJoin.policy.mode}). Call abg_room_join normally; the authorized policy will be applied atomically on join.`,
-      },
-    }),
-  );
-  process.exit(0);
+const prompt = payload.prompt ?? payload.user_prompt ?? "";
+const cmd = parseAbgPrompt(prompt);
+if (!cmd) process.exit(0);
+
+// 1. Instant `/abg` / `/abg help` — zero network, zero LLM!
+if (cmd.sub === "help") {
+  stopWithOutput(HELP_CHEATSHEET);
+}
+
+const cwd = payload.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
+const sessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
+const grantDir = join(resolveRuntimeRoot(), "mode-grants");
+const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+
+// 2. Fast local control short-circuit against THIS Claude window's bridge-server.js!
+const bridgeRec = findClaudeBridgeControl();
+if (bridgeRec) {
+  try {
+    if (cmd.sub === "rooms" || cmd.sub === "list") {
+      const r = await callBridgeControl(bridgeRec, { action: "rooms" });
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "who" || cmd.sub === "status") {
+      const r = await callBridgeControl(bridgeRec, { action: "status" });
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "invite") {
+      const r = await callBridgeControl(bridgeRec, { action: "invite" });
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "inbox") {
+      const n = cmd.rest ? Number.parseInt(cmd.rest, 10) : 20;
+      const r = await callBridgeControl(bridgeRec, { action: "inbox", limit: Number.isFinite(n) && n > 0 ? n : 20 });
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "say") {
+      const parsedSay = parseSayArgs(cmd.rest);
+      if (parsedSay) {
+        const r = await callBridgeControl(bridgeRec, { action: "say", ...parsedSay });
+        if (r?.text) stopWithOutput(r.text);
+      }
+    } else if (cmd.sub === "leave") {
+      const r = await callBridgeControl(bridgeRec, { action: "leave" });
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "mode") {
+      const parsedMode = parseModeArgs(cmd.rest);
+      if (parsedMode) {
+        const r = await callBridgeControl(bridgeRec, {
+          action: "mode",
+          modeAction: parsedMode.action,
+          ...(parsedMode.peerId ? { peerId: parsedMode.peerId } : {}),
+        });
+        if (r?.text) stopWithOutput(r.text);
+      }
+    } else if (cmd.sub === "join" && bridgeRec.hasNativeChannel) {
+      // Only short-circuit `join` when native MCP channel push is enabled (`abg claude`);
+      // plain unwrapped `claude` still needs one model turn on `join` so it can arm built-in `Monitor`.
+      const parsedJoin = parseJoinFull(cmd.rest);
+      if (parsedJoin) {
+        const r = await callBridgeControl(bridgeRec, { action: "join", options: parsedJoin.options });
+        if (r?.text) stopWithOutput(r.text);
+      }
+    }
+  } catch {
+    // Bridge unreachable or busy -> fall back seamlessly to legacy grant + model execution below
+  }
+}
+
+// 3. Fallback path (older bridge OR plain unwrapped `claude` `join` that needs Monitor):
+// write one-shot 0600 grant file so model execution gets human-authorized mode/join policy.
+if (cmd.sub === "mode") {
+  const parsedMode = parseModeArgs(cmd.rest);
+  if (parsedMode && parsedMode.action) {
+    writeGrantFile(grantDir, `${hash}.json`, {
+      id: randomUUID(),
+      ...parsedMode,
+      issuedAt: Date.now(),
+      cwd,
+    });
+    const label = parsedMode.peerId ? `${parsedMode.action} ${parsedMode.peerId}` : parsedMode.action;
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext: `AgentBridge UserPromptSubmit hook recorded human mode command: mode=${label}. Call abg_room_status to confirm the applied mode and report it concisely to the user.`,
+        },
+      }),
+    );
+    process.exit(0);
+  }
+}
+
+if (cmd.sub === "join") {
+  const parsedJoin = parseJoinFull(cmd.rest);
+  if (parsedJoin && parsedJoin.initialPolicy) {
+    writeGrantFile(grantDir, `join-${hash}.json`, {
+      id: randomUUID(),
+      kind: "join",
+      expectedRoom: parsedJoin.expectedRoom,
+      policy: parsedJoin.initialPolicy,
+      issuedAt: Date.now(),
+      cwd,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext: `AgentBridge UserPromptSubmit hook recorded human initial join policy for room="${parsedJoin.expectedRoom}" (mode=${parsedJoin.initialPolicy.mode}). Call abg_room_join normally; the authorized policy will be applied atomically on join.`,
+        },
+      }),
+    );
+    process.exit(0);
+  }
 }

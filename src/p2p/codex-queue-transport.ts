@@ -1,5 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
+import { p2pRuntimeRoot } from "./mode-grant";
 
 const execFileAsync = promisify(execFile);
 
@@ -91,6 +94,27 @@ export async function sendCodexQueueMessage(
     file === "cmd.exe"
       ? ["/c", bin, "queue", "--thread", params.threadId, "--resume", "--message", text]
       : ["queue", "--thread", params.threadId, "--resume", "--message", text];
+
+  // Mark recent queue dispatch BEFORE calling `codex queue` so Codex's `UserPromptSubmit` hook
+  // (which fires on queued messages too) refuses any privileged trust elevation during the window.
+  try {
+    const dir = join(p2pRuntimeRoot(), "codex-queue-recent");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      /* ignore */
+    }
+    const marker = join(dir, `${params.threadId}.json`);
+    writeFileSync(marker, JSON.stringify({ ts: Date.now() }), { encoding: "utf-8", mode: 0o600 });
+    try {
+      chmodSync(marker, 0o600);
+    } catch {
+      /* ignore */
+    }
+  } catch {
+    /* best-effort marker */
+  }
 
   const { stdout } = await run(file, args, {
     env,

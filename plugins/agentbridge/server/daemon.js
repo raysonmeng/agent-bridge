@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("d4e1928", "source"),
+  commit: defineString("e376445", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("c3dacf6b567d", "source")
+  codeHash: defineString("3869204e604d", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };

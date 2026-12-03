@@ -9,7 +9,7 @@
  *   - ~/.codex/skills/abg/         (Codex global skills)
  *   - ~/.gemini/config/skills/abg/ (Antigravity global skills)
  */
-import { chmodSync, cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,8 +21,40 @@ const REQUIRED_FILES = [
   "SKILL.md",
   "scripts/abg-p2p.js",
   "scripts/run-with-bun.mjs",
+  "scripts/codex-abg-hook.mjs",
   "scripts/install.mjs",
 ];
+
+function registerCodexInstantHook(home, dryRun) {
+  const codexDir = join(home, ".codex");
+  const hookScript = join(codexDir, "skills", "abg", "scripts", "codex-abg-hook.mjs");
+  const hooksJsonPath = join(codexDir, "hooks.json");
+  const command = `node "${hookScript}"`;
+  if (dryRun) return hooksJsonPath;
+  mkdirSync(codexDir, { recursive: true });
+  let cfg = {};
+  if (existsSync(hooksJsonPath)) {
+    try {
+      cfg = JSON.parse(readFileSync(hooksJsonPath, "utf-8")) || {};
+    } catch {
+      cfg = {};
+    }
+  }
+  if (!cfg.hooks || typeof cfg.hooks !== "object") cfg.hooks = {};
+  if (!Array.isArray(cfg.hooks.UserPromptSubmit)) cfg.hooks.UserPromptSubmit = [];
+  const already = cfg.hooks.UserPromptSubmit.some(
+    (group) =>
+      Array.isArray(group?.hooks) &&
+      group.hooks.some((h) => typeof h?.command === "string" && h.command.includes("codex-abg-hook.mjs")),
+  );
+  if (!already) {
+    cfg.hooks.UserPromptSubmit.push({
+      hooks: [{ type: "command", command }],
+    });
+    writeFileSync(hooksJsonPath, JSON.stringify(cfg, null, 2) + "\n", "utf-8");
+  }
+  return hooksJsonPath;
+}
 
 function targetSkillDirs(home = homedir()) {
   const dirs = [
@@ -63,6 +95,7 @@ export function installAbgSkill(opts = {}) {
         try {
           chmodSync(join(dest, "scripts", "abg-p2p.js"), 0o755);
           chmodSync(join(dest, "scripts", "run-with-bun.mjs"), 0o755);
+          chmodSync(join(dest, "scripts", "codex-abg-hook.mjs"), 0o755);
           chmodSync(join(dest, "scripts", "install.mjs"), 0o755);
         } catch {
           /* ignore */
@@ -70,6 +103,9 @@ export function installAbgSkill(opts = {}) {
       }
     }
     installed.push(dest);
+  }
+  if (opts.registerCodexHook !== false) {
+    registerCodexInstantHook(home, dryRun);
   }
   return installed;
 }

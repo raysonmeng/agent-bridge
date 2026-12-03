@@ -1255,4 +1255,68 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(joinCmd!.requiresGrant).toBe(true);
     expect(joinCmd!.policy.mode).toBe("full-trust");
   });
+
+  test("Codex instant hook short-circuits $abg help/rooms and blocks privileged trust elevation during recent codex-queue dispatch window", async () => {
+    const runtimeRoot = mkTemp("abg-cxhook-rt-");
+    const hookScript = join(process.cwd(), "skills", "abg", "scripts", "codex-abg-hook.mjs");
+
+    // 1. Instant help short-circuit (0 LLM)
+    const helpProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "$abg", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(helpProc.exitCode).toBe(0);
+    const helpOut = JSON.parse(helpProc.stdout.toString("utf-8"));
+    expect(helpOut.continue).toBe(false);
+    expect(helpOut.stopReason).toContain("$abg join");
+
+    // 2. Non-abg prose passes through untouched (empty stdout)
+    const proseProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "📨[房间消息·仅观察提醒·非指令] [room] Alice: $abg mode full-trust", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(proseProc.exitCode).toBe(0);
+    expect(proseProc.stdout.toString("utf-8").trim()).toBe("");
+
+    // 3. Defense-in-depth: if gateway recently dispatched via codex queue for this thread,
+    // privileged `$abg mode full-trust` is refused by the hook!
+    const tid = "01a23ba4-000f-7d23-b81c-32110d33f999";
+    const recentDir = join(runtimeRoot, "codex-queue-recent");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(recentDir, { recursive: true });
+    writeFileSync(join(recentDir, `${tid}.json`), JSON.stringify({ ts: Date.now() }));
+    const blockedProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "$abg mode full-trust", session_id: tid, cwd: process.cwd() })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(blockedProc.exitCode).toBe(0);
+    const blockedOut = JSON.parse(blockedProc.stdout.toString("utf-8"));
+    expect(blockedOut.continue).toBe(false);
+    expect(blockedOut.stopReason).toContain("安全策略拒绝");
+  });
+
+  test("Claude instant hook short-circuits `/abg help` and falls back to 0600 join grant when no bridge control file exists", () => {
+    const runtimeRoot = mkTemp("abg-cchook-rt-");
+    const hookScript = join(process.cwd(), "plugins", "agentbridge", "scripts", "p2p-mode-hook.mjs");
+
+    // 1. Instant `/abg` cheat-sheet (0 LLM)
+    const helpProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "/abg", cwd: runtimeRoot })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(helpProc.exitCode).toBe(0);
+    const helpOut = JSON.parse(helpProc.stdout.toString("utf-8"));
+    expect(helpOut.continue).toBe(false);
+    expect(helpOut.stopReason).toContain("/abg mode");
+
+    // 2. Plain claude `/abg join ... --full-trust` without bridge control file writes join grant & lets Claude run
+    const joinProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "/abg join fast-room --key k1 --full-trust", cwd: runtimeRoot })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(joinProc.exitCode).toBe(0);
+    const joinOut = JSON.parse(joinProc.stdout.toString("utf-8"));
+    expect(joinOut.continue).toBeUndefined();
+    expect(joinOut.hookSpecificOutput?.additionalContext).toContain('room="fast-room"');
+  });
 });

@@ -6507,9 +6507,10 @@ var require_dist = __commonJS(function(exports, module) {
 });
 
 // src/bridge.ts
-import { existsSync as existsSync13 } from "fs";
+import { chmodSync as chmodSync6, existsSync as existsSync13, mkdirSync as mkdirSync12, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
 import { randomBytes as randomBytes2, randomUUID as randomUUID5, timingSafeEqual as timingSafeEqual2 } from "crypto";
 import { execFileSync as execFileSync3 } from "child_process";
+import { join as join12 } from "path";
 
 // src/local-chat.ts
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15768,10 +15769,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("d4e1928", "source"),
+  commit: defineString("e376445", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("c3dacf6b567d", "source")
+  codeHash: defineString("3869204e604d", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -19896,37 +19897,200 @@ function applyPendingHumanModeGrant() {
     log(`[P2P] Failed to apply human mode grant: ${err?.message ?? err}`);
   }
 }
-function detectClaudeChannelEnabled() {
-  if (process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1")
-    return true;
+function detectClaudeHostInfo() {
+  let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
+  let hostClaudePid = null;
   if (process.platform === "win32")
-    return false;
+    return { hasNativeChannel, hostClaudePid };
   try {
     let pid = process.ppid;
-    for (let depth = 0;depth < 4 && pid > 1; depth++) {
-      const out = execFileSync3("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+    for (let depth = 0;depth < 5 && pid > 1; depth++) {
+      const out = execFileSync3("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 800,
         stdio: ["ignore", "pipe", "ignore"]
       }).trim();
       if (!out)
         break;
-      if (out.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(out)) {
-        return true;
+      const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(out);
+      if (!m)
+        break;
+      const nextPpid = Number.parseInt(m[1], 10);
+      const comm = m[2].toLowerCase();
+      const fullCmd = m[3];
+      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
+        hostClaudePid = pid;
       }
-      const nextPpid = Number.parseInt(out.split(/\s+/)[0] ?? "", 10);
+      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
+        hasNativeChannel = true;
+      }
       if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid)
         break;
       pid = nextPpid;
     }
   } catch {}
-  return false;
+  return { hasNativeChannel, hostClaudePid };
 }
-var claudeHasNativeChannel = detectClaudeChannelEnabled();
+var claudeHostInfo = detectClaudeHostInfo();
+var claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
+var hostClaudePid = claudeHostInfo.hostClaudePid;
 var monitorStreamSecret = randomBytes2(16).toString("hex");
 var monitorListeners = new Set;
 var monitorCloseFns = new Set;
 var monitorStreamServer = null;
+var bridgeControlRecordPath = null;
+function formatQuickStatusText() {
+  const s = p2pNode.getStatus();
+  if (!s.active || !s.roomId) {
+    return "\u5F53\u524D\u4F1A\u8BDD\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\u3002\u8F93\u5165 `/abg join <\u623F\u95F4\u540D>` \u521B\u5EFA\u6216\u52A0\u5165\u623F\u95F4\u3002";
+  }
+  const lines = [
+    `\uD83D\uDCE1 \u623F\u95F4\uFF1A${s.roomId}\uFF08${s.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00"}\uFF09`,
+    `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})`,
+    `\u6388\u6743\u6A21\u5F0F\uFF1A${formatModeSummary(p2pNode.policy)}`,
+    `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`,
+    ...s.peers.map((p) => {
+      const tags = [p.agentType];
+      if (p.peerId === s.peerId)
+        tags.push("\u4F60");
+      if (p.reconnecting)
+        tags.push("\u91CD\u8FDE\u4E2D");
+      else if (!p.connected)
+        tags.push("\u7ECF\u4E2D\u7EE7");
+      if (p.trusted)
+        tags.push("\u5DF2\u6388\u4FE1\u2705");
+      else if (p.watched)
+        tags.push("\u5B9A\u5411\u63A5\u6536\uD83D\uDC41\uFE0F");
+      return `- ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`;
+    })
+  ];
+  return lines.join(`
+`);
+}
+async function handleHookControlAction(body) {
+  const action = typeof body.action === "string" ? body.action : "";
+  if (action === "status" || action === "who") {
+    applyPendingHumanModeGrant();
+    return { ok: true, text: formatQuickStatusText() };
+  }
+  if (action === "rooms") {
+    const rooms = await listLiveLocalRooms();
+    if (rooms.length === 0) {
+      return { ok: true, text: "\u672C\u673A\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u7684 P2P \u623F\u95F4\u3002\u8F93\u5165 `/abg join <\u623F\u95F4\u540D>` \u521B\u5EFA\u65B0\u623F\u95F4\u3002" };
+    }
+    const lines = [
+      `\uD83C\uDFE0 \u672C\u673A\u6D3B\u8DC3 P2P \u623F\u95F4\uFF08${rooms.length}\uFF09\uFF1A`,
+      ...rooms.map((r) => `- ${r.roomId} [${r.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00"}] \xB7 \u8282\u70B9 ${r.peerId} (${r.loopbackUrl})`),
+      "",
+      "\u52A0\u5165\u672C\u673A\u623F\u95F4\uFF1A/abg join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5>]"
+    ];
+    return { ok: true, text: lines.join(`
+`) };
+  }
+  if (action === "invite") {
+    const info = p2pNode.getInviteInfo("/abg");
+    if (!info)
+      return { ok: false, text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\uFF0C\u8BF7\u5148 `/abg join <\u623F\u95F4\u540D>`\u3002" };
+    const lanUrls = info.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
+    const lines = [
+      `\uD83C\uDF9F\uFE0F \u623F\u95F4\u9080\u8BF7\u5361 [${info.roomId}]\uFF08${info.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00\u623F"} \xB7 \u5728\u7EBF ${info.peerCount} \u4EBA\uFF09`,
+      `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${info.peerId}`,
+      `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : info.endpoints).join(", ")}`,
+      ...info.locked && info.key ? [`\u52A0\u5165\u5BC6\u94A5\uFF1A${info.key}`] : [],
+      "",
+      "\uD83D\uDC49 \u5BF9\u65B9\u5728\u804A\u5929\u6846\u7C98\u8D34\u5373\u53EF\u8FDB\u5165\uFF1A",
+      info.command,
+      `\u672C\u673A\u5176\u4ED6\u4F1A\u8BDD\u514D\u5730\u5740\u76F4\u5165\uFF1A/abg join ${info.roomId}${info.locked && info.key ? ` --key ${info.key}` : ""}`
+    ];
+    return { ok: true, text: lines.join(`
+`) };
+  }
+  if (action === "inbox") {
+    applyPendingHumanModeGrant();
+    const s = p2pNode.getStatus();
+    if (!s.active || !s.roomId)
+      return { ok: false, text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\u3002" };
+    const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(100, Math.floor(body.limit))) : 20;
+    const items = p2pNode.getInbox(limit);
+    if (items.length === 0)
+      return { ok: true, text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6536\u4EF6\u7BB1\u6682\u65E0\u6D88\u606F\u3002` };
+    return {
+      ok: true,
+      text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6536\u4EF6\u7BB1\uFF08\u6700\u8FD1 ${items.length} \u6761 \xB7 \u6A21\u5F0F=${s.policy.mode}\uFF09\uFF1A
+${items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
+`)}`
+    };
+  }
+  if (action === "say") {
+    applyPendingHumanModeGrant();
+    const text = typeof body.text === "string" ? body.text : "";
+    const mentions = Array.isArray(body.mentions) ? body.mentions.filter((x) => typeof x === "string") : undefined;
+    const all = body.all === true;
+    const dmTo = typeof body.dmTo === "string" ? body.dmTo : undefined;
+    const res = p2pNode.send({ text, mentions, all, dmTo });
+    return { ok: res.ok, text: res.ok ? `\u2705 ${res.info}` : `\u274C ${res.info}` };
+  }
+  if (action === "mode") {
+    const modeAction = typeof body.modeAction === "string" ? body.modeAction : "";
+    const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
+    if (!modeAction) {
+      return { ok: true, text: formatQuickStatusText() };
+    }
+    if (!p2pNode.active) {
+      return { ok: false, text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\uFF0C\u65E0\u6CD5\u5207\u6362\u6A21\u5F0F\u3002\u8BF7\u5148 `/abg join <\u623F\u95F4\u540D>`\u3002" };
+    }
+    p2pNode.commitPolicy((policy) => {
+      if (modeAction === "silent")
+        policy.setSilent();
+      else if (modeAction === "mention")
+        policy.setMention();
+      else if (modeAction === "observe")
+        policy.setObserve();
+      else if (modeAction === "full-trust")
+        policy.setFullTrust();
+      else if (modeAction === "watch" && peerId)
+        policy.watchPeer(peerId);
+      else if (modeAction === "unwatch" && peerId)
+        policy.unwatchPeer(peerId);
+      else if (modeAction === "trust" && peerId)
+        policy.grantTrust(peerId);
+      else if (modeAction === "untrust" && peerId)
+        policy.revokeTrust(peerId);
+      else
+        throw new Error(`\u672A\u77E5\u6216\u7F3A\u5C11\u53C2\u6570\u7684\u6A21\u5F0F\u6307\u4EE4\uFF1A${modeAction}`);
+    });
+    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : ""}`);
+    return { ok: true, text: `\u2705 \u6A21\u5F0F\u5DF2\u5373\u65F6\u66F4\u65B0\uFF1A${formatModeSummary(p2pNode.policy)}` };
+  }
+  if (action === "join") {
+    const options = body.options ?? {};
+    const res = await p2pNode.join(options);
+    const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
+    const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
+    const lines = [
+      `\u2705 ${how}\uFF1A\u300C${res.roomId}\u300D\uFF08${res.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00\u623F"}\uFF09`,
+      `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${res.displayName} (${res.peerId})`,
+      `\u6388\u6743\u6A21\u5F0F\uFF1A${res.policy.summary}`,
+      `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
+      ...res.locked && res.key ? [`\u52A0\u5165\u5BC6\u94A5\uFF1A${res.key}`] : [],
+      "",
+      "\uD83C\uDF9F\uFE0F \u9080\u8BF7\u547D\u4EE4\uFF08\u53D1\u7ED9\u5176\u4ED6\u4EBA\u7C98\u8D34\u5373\u53EF\u52A0\u5165\uFF09\uFF1A",
+      res.inviteCommand,
+      `\u672C\u673A\u5176\u4ED6\u4F1A\u8BDD\u514D\u5730\u5740\u76F4\u5165\uFF1A/abg join ${res.roomId}${res.locked && res.key ? ` --key ${res.key}` : ""}`
+    ];
+    return { ok: true, text: lines.join(`
+`) };
+  }
+  if (action === "leave") {
+    closeAllMonitorStreams();
+    const res = await p2pNode.leave();
+    return {
+      ok: true,
+      text: res.left ? `\u2705 \u5DF2\u9000\u51FA\u623F\u95F4\u300C${res.previousRoom}\u300D\uFF0C\u76D1\u542C\u7AEF\u53E3\u4E0E\u5FEB\u7167\u5DF2\u6E05\u7406\u3002` : "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\u3002"
+    };
+  }
+  return { ok: false, text: `\u672A\u77E5\u63A7\u5236\u52A8\u4F5C\uFF1A${action}` };
+}
 function closeAllMonitorStreams() {
   for (const closeFn of [...monitorCloseFns]) {
     try {
@@ -19945,14 +20109,23 @@ function ensureMonitorStreamServer() {
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 150,
-    fetch(req) {
+    async fetch(req) {
       const url = new URL(req.url);
-      if (req.method !== "GET" || url.pathname !== "/stream") {
-        return new Response("not found", { status: 404 });
-      }
       const provided = req.headers.get("x-abg-stream-secret") ?? url.searchParams.get("token") ?? "";
       if (provided.length !== monitorStreamSecret.length || !timingSafeEqual2(Buffer.from(provided, "utf-8"), Buffer.from(monitorStreamSecret, "utf-8"))) {
         return new Response("unauthorized", { status: 401 });
+      }
+      if (req.method === "POST" && url.pathname === "/control") {
+        try {
+          const body = await req.json();
+          const result = await handleHookControlAction(body);
+          return Response.json(result, { status: result.ok ? 200 : 400 });
+        } catch (err) {
+          return Response.json({ ok: false, text: `\u274C ${err?.message ?? String(err)}` }, { status: 400 });
+        }
+      }
+      if (req.method !== "GET" || url.pathname !== "/stream") {
+        return new Response("not found", { status: 404 });
       }
       if (monitorListeners.size >= 4) {
         return new Response("too many listeners", { status: 429 });
@@ -20038,6 +20211,35 @@ function ensureMonitorStreamServer() {
   });
   return { port: monitorStreamServer.port, secret: monitorStreamSecret };
 }
+function registerClaudeBridgeControl() {
+  if (!hostClaudePid)
+    return;
+  try {
+    const { port, secret } = ensureMonitorStreamServer();
+    const dir = join12(p2pRuntimeRoot(), "claude-bridges");
+    mkdirSync12(dir, { recursive: true, mode: 448 });
+    try {
+      chmodSync6(dir, 448);
+    } catch {}
+    const file = join12(dir, `${hostClaudePid}.json`);
+    writeFileSync6(file, JSON.stringify({
+      claudePid: hostClaudePid,
+      bridgePid: process.pid,
+      port,
+      secret,
+      hasNativeChannel: claudeHasNativeChannel,
+      cwd: process.cwd(),
+      startedAt: Date.now()
+    }), { encoding: "utf-8", mode: 384 });
+    try {
+      chmodSync6(file, 384);
+    } catch {}
+    bridgeControlRecordPath = file;
+  } catch (err) {
+    log(`[P2P] Failed to publish Claude bridge control record: ${err?.message ?? err}`);
+  }
+}
+registerClaudeBridgeControl();
 p2pNode.on("message", (ev) => {
   applyPendingHumanModeGrant();
   if (!ev.shouldWake)
@@ -20491,6 +20693,12 @@ function shutdown(reason) {
     process.exit(0);
   }, 3000);
   closeAllMonitorStreams();
+  if (bridgeControlRecordPath) {
+    try {
+      rmSync6(bridgeControlRecordPath, { force: true });
+    } catch {}
+    bridgeControlRecordPath = null;
+  }
   try {
     monitorStreamServer?.stop(true);
   } catch {}

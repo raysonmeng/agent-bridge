@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("d4e1928", "source"),
+    commit: defineString("e376445", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("c3dacf6b567d", "source")
+    codeHash: defineString("3869204e604d", "source")
   });
 });
 
@@ -8947,6 +8947,8 @@ var init_gateway_client = __esm(() => {
 
 // src/p2p/codex-queue-transport.ts
 import { execFile as execFile3, execFileSync as execFileSync8 } from "child_process";
+import { chmodSync as chmodSync4, mkdirSync as mkdirSync12, writeFileSync as writeFileSync7 } from "fs";
+import { join as join25 } from "path";
 import { promisify as promisify3 } from "util";
 function detectEligibleCodexQueueThread(env = process.env, checkDaemonRunning = isCodexLocalDaemonRunning) {
   const threadId = env.CODEX_THREAD_ID?.trim();
@@ -8999,6 +9001,18 @@ async function sendCodexQueueMessage(params, run = execFileAsync) {
   }
   const file = process.platform === "win32" && bin.toLowerCase().endsWith(".cmd") ? "cmd.exe" : bin;
   const args = file === "cmd.exe" ? ["/c", bin, "queue", "--thread", params.threadId, "--resume", "--message", text] : ["queue", "--thread", params.threadId, "--resume", "--message", text];
+  try {
+    const dir = join25(p2pRuntimeRoot(), "codex-queue-recent");
+    mkdirSync12(dir, { recursive: true, mode: 448 });
+    try {
+      chmodSync4(dir, 448);
+    } catch {}
+    const marker = join25(dir, `${params.threadId}.json`);
+    writeFileSync7(marker, JSON.stringify({ ts: Date.now() }), { encoding: "utf-8", mode: 384 });
+    try {
+      chmodSync4(marker, 384);
+    } catch {}
+  } catch {}
   const { stdout } = await run(file, args, {
     env,
     timeout: 1e4,
@@ -9012,33 +9026,34 @@ async function sendCodexQueueMessage(params, run = execFileAsync) {
 }
 var execFileAsync, UUID_RE;
 var init_codex_queue_transport = __esm(() => {
+  init_mode_grant();
   execFileAsync = promisify3(execFile3);
   UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 });
 
 // src/p2p/room-snapshot.ts
 import { createHash as createHash3 } from "crypto";
-import { chmodSync as chmodSync4, existsSync as existsSync22, mkdirSync as mkdirSync12, readdirSync as readdirSync8, readFileSync as readFileSync19, renameSync as renameSync3, rmSync as rmSync5 } from "fs";
-import { join as join25 } from "path";
+import { chmodSync as chmodSync5, existsSync as existsSync22, mkdirSync as mkdirSync13, readdirSync as readdirSync8, readFileSync as readFileSync19, renameSync as renameSync3, rmSync as rmSync5 } from "fs";
+import { join as join26 } from "path";
 function defaultSnapshotDir() {
   const override = process.env.AGENTBRIDGE_P2P_SNAPSHOT_DIR?.trim();
   if (override)
     return override;
-  return join25(StateDirResolver.platformBaseDir(), "p2p-snapshots");
+  return join26(StateDirResolver.platformBaseDir(), "p2p-snapshots");
 }
 function snapshotFilePath(snapshotKey, dir = defaultSnapshotDir()) {
   const hash = createHash3("sha256").update(snapshotKey).digest("hex").slice(0, 24);
-  return join25(dir, `${hash}.json`);
+  return join26(dir, `${hash}.json`);
 }
 function saveRoomSnapshot(snapshot, dir = defaultSnapshotDir()) {
-  mkdirSync12(dir, { recursive: true, mode: 448 });
+  mkdirSync13(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync4(dir, 448);
+    chmodSync5(dir, 448);
   } catch {}
   const file = snapshotFilePath(snapshot.snapshotKey, dir);
   atomicWriteJson(file, snapshot, { mode: 384, fsync: true });
   try {
-    chmodSync4(file, 384);
+    chmodSync5(file, 384);
   } catch {}
 }
 function parseSnapshotRaw(raw, expectedKey) {
@@ -9135,7 +9150,7 @@ function listAllRoomSnapshots(opts = {}) {
   }
   const out = [];
   for (const f of files) {
-    const full = join25(dir, f);
+    const full = join26(dir, f);
     try {
       const raw = JSON.parse(readFileSync19(full, "utf-8"));
       const snap = parseSnapshotRaw(raw);
@@ -10901,14 +10916,14 @@ __export(exports_p2p_gateway, {
   writeSessionToken: () => writeSessionToken
 });
 import { createHash as createHash4, randomBytes as randomBytes3 } from "crypto";
-import { chmodSync as chmodSync5, existsSync as existsSync23, mkdirSync as mkdirSync13, readFileSync as readFileSync20, rmSync as rmSync6 } from "fs";
-import { dirname as dirname7, join as join26 } from "path";
+import { chmodSync as chmodSync6, existsSync as existsSync23, mkdirSync as mkdirSync14, readFileSync as readFileSync20, rmSync as rmSync6 } from "fs";
+import { dirname as dirname7, join as join27 } from "path";
 function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()) {
-  return join26(runtimeRoot, "session-tokens");
+  return join27(runtimeRoot, "session-tokens");
 }
 function sessionTokenFilePath(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const hash = createHash4("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join26(sessionTokensDir(runtimeRoot), `${hash}.json`);
+  return join27(sessionTokensDir(runtimeRoot), `${hash}.json`);
 }
 function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
@@ -10925,14 +10940,14 @@ function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
 }
 function writeSessionToken(sessionKey, token, runtimeRoot = p2pRuntimeRoot()) {
   const dir = sessionTokensDir(runtimeRoot);
-  mkdirSync13(dir, { recursive: true, mode: 448 });
+  mkdirSync14(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync5(dir, 448);
+    chmodSync6(dir, 448);
   } catch {}
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
   atomicWriteJson(file, { sessionKey, token, updatedAt: Date.now() }, { mode: 384, fsync: true });
   try {
-    chmodSync5(file, 384);
+    chmodSync6(file, 384);
   } catch {}
 }
 function removeSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
@@ -10991,7 +11006,7 @@ class P2PGatewayServer {
       log: this.log
     });
     const selfScript = process.argv[1] ?? "";
-    const wrapperSibling = selfScript ? join26(dirname7(selfScript), "run-with-bun.mjs") : "";
+    const wrapperSibling = selfScript ? join27(dirname7(selfScript), "run-with-bun.mjs") : "";
     this.agyReplyRunner = selfScript && existsSync23(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
   }
   get lanPort() {
@@ -12872,15 +12887,15 @@ __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
 import { createHash as createHash5, createHmac as createHmac2, randomBytes as randomBytes4, timingSafeEqual as timingSafeEqual3 } from "crypto";
-import { chmodSync as chmodSync6, existsSync as existsSync24, mkdirSync as mkdirSync14, readFileSync as readFileSync21, rmSync as rmSync7, writeFileSync as writeFileSync7 } from "fs";
+import { chmodSync as chmodSync7, existsSync as existsSync24, mkdirSync as mkdirSync15, readFileSync as readFileSync21, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "fs";
 import { connect as netConnect } from "net";
-import { dirname as dirname8, join as join27, resolve as resolvePath5 } from "path";
+import { dirname as dirname8, join as join28, resolve as resolvePath5 } from "path";
 function p2pSessionsDir() {
-  return join27(p2pRuntimeRoot(), "sessions");
+  return join28(p2pRuntimeRoot(), "sessions");
 }
 function sessionRecordPath(sessionKey, dir = p2pSessionsDir()) {
   const safe = createHash5("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join27(dir, `${safe}.json`);
+  return join28(dir, `${safe}.json`);
 }
 function deriveAgyControlSecret(csrfToken, conversationId) {
   return createHmac2("sha256", csrfToken).update(`abg-p2p-ctl|${conversationId}`).digest("hex");
@@ -12919,14 +12934,14 @@ function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   }
 }
 function writeSessionRecord(record, dir = p2pSessionsDir()) {
-  mkdirSync14(dir, { recursive: true, mode: 448 });
+  mkdirSync15(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync6(dir, 448);
+    chmodSync7(dir, 448);
   } catch {}
   const file = sessionRecordPath(record.sessionKey, dir);
-  writeFileSync7(file, JSON.stringify(record), { encoding: "utf-8", mode: 384 });
+  writeFileSync8(file, JSON.stringify(record), { encoding: "utf-8", mode: 384 });
   try {
-    chmodSync6(file, 384);
+    chmodSync7(file, 384);
   } catch {}
 }
 function removeSessionRecord(sessionKey, pid, dir = p2pSessionsDir()) {
@@ -13011,7 +13026,7 @@ async function runP2PMicroDaemon(args) {
     }, AGY_BATCH_WINDOW_MS2);
   };
   const selfScript = resolvePath5(process.argv[1] ?? "");
-  const wrapperSibling = join27(dirname8(selfScript), "run-with-bun.mjs");
+  const wrapperSibling = join28(dirname8(selfScript), "run-with-bun.mjs");
   const agyReplyRunner = existsSync24(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
   const flushAgyQueue = async () => {
     if (!agyContext || agySending || agyQueue.length === 0 || shuttingDown)

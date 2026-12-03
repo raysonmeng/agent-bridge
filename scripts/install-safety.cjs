@@ -32,6 +32,7 @@ const REQUIRED_ARTIFACTS = Object.freeze([
   "skills/abg/SKILL.md",
   "skills/abg/scripts/abg-p2p.js",
   "skills/abg/scripts/run-with-bun.mjs",
+  "skills/abg/scripts/codex-abg-hook.mjs",
   "skills/abg/scripts/install.mjs",
   "package.json",
   "README.md",

@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { ClaudeAdapter } from "./claude-adapter";
 import { BUILD_INFO } from "./build-info";
 import { DaemonClient } from "./daemon-client";
@@ -25,8 +26,9 @@ import {
 import type { ControlClientIdentity } from "./control-protocol";
 import type { BridgeMessage } from "./types";
 import { P2PRoomNode, type P2PMessageEvent } from "./p2p/p2p-room-node";
-import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant } from "./p2p/mode-grant";
-import { formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
+import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant, p2pRuntimeRoot } from "./p2p/mode-grant";
+import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
+import { listLiveLocalRooms } from "./p2p/local-index";
 
 const originalEnv = { ...process.env };
 const localSessionId = randomUUID();
@@ -212,40 +214,187 @@ function applyPendingHumanModeGrant(): void {
 }
 
 // Detect whether the hosting Claude Code process was launched with MCP push channels enabled
-// (`abg claude` sets AGENTBRIDGE_CLAUDE_CHANNEL=1 and passes --dangerously-load-development-channels).
-// In plain unwrapped `claude` windows (no channel flag), Claude ignores `notifications/claude/channel`
-// pushes — so we expose a per-process loopback NDJSON stream for Claude's built-in `Monitor` tool
-// while keeping the exact same single `p2pNode` (zero split-brain / zero duplicate peerIds!).
-function detectClaudeChannelEnabled(): boolean {
-  if (process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1") return true;
-  if (process.platform === "win32") return false;
+// (`abg claude` sets AGENTBRIDGE_CLAUDE_CHANNEL=1 and passes --dangerously-load-development-channels),
+// and capture the hosting `claude` ancestor PID so `UserPromptSubmit` hook can execute local
+// `/abg` commands directly in ~30ms without invoking the LLM!
+function detectClaudeHostInfo(): { hasNativeChannel: boolean; hostClaudePid: number | null } {
+  let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
+  let hostClaudePid: number | null = null;
+  if (process.platform === "win32") return { hasNativeChannel, hostClaudePid };
   try {
     let pid = process.ppid;
-    for (let depth = 0; depth < 4 && pid > 1; depth++) {
-      const out = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+    for (let depth = 0; depth < 5 && pid > 1; depth++) {
+      const out = execFileSync("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 800,
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
       if (!out) break;
-      if (out.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(out)) {
-        return true;
+      const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(out);
+      if (!m) break;
+      const nextPpid = Number.parseInt(m[1]!, 10);
+      const comm = m[2]!.toLowerCase();
+      const fullCmd = m[3]!;
+      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
+        hostClaudePid = pid;
       }
-      const nextPpid = Number.parseInt(out.split(/\s+/)[0] ?? "", 10);
+      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
+        hasNativeChannel = true;
+      }
       if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
       pid = nextPpid;
     }
   } catch {
     /* ignore */
   }
-  return false;
+  return { hasNativeChannel, hostClaudePid };
 }
 
-const claudeHasNativeChannel = detectClaudeChannelEnabled();
+const claudeHostInfo = detectClaudeHostInfo();
+const claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
+const hostClaudePid = claudeHostInfo.hostClaudePid;
 const monitorStreamSecret = randomBytes(16).toString("hex");
 const monitorListeners = new Set<(line: string) => void>();
 const monitorCloseFns = new Set<() => void>();
 let monitorStreamServer: ReturnType<typeof Bun.serve> | null = null;
+let bridgeControlRecordPath: string | null = null;
+
+function formatQuickStatusText(): string {
+  const s = p2pNode.getStatus();
+  if (!s.active || !s.roomId) {
+    return "当前会话未加入任何 P2P 房间。输入 `/abg join <房间名>` 创建或加入房间。";
+  }
+  const lines = [
+    `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
+    `本会话：${s.displayName} (${s.peerId})`,
+    `授权模式：${formatModeSummary(p2pNode.policy)}`,
+    `在线成员（${s.peers.length}）：`,
+    ...s.peers.map((p) => {
+      const tags: string[] = [p.agentType];
+      if (p.peerId === s.peerId) tags.push("你");
+      if (p.reconnecting) tags.push("重连中");
+      else if (!p.connected) tags.push("经中继");
+      if (p.trusted) tags.push("已授信✅");
+      else if (p.watched) tags.push("定向接收👁️");
+      return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
+    }),
+  ];
+  return lines.join("\n");
+}
+
+async function handleHookControlAction(body: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
+  const action = typeof body.action === "string" ? body.action : "";
+  if (action === "status" || action === "who") {
+    applyPendingHumanModeGrant();
+    return { ok: true, text: formatQuickStatusText() };
+  }
+  if (action === "rooms") {
+    const rooms = await listLiveLocalRooms();
+    if (rooms.length === 0) {
+      return { ok: true, text: "本机当前没有活跃的 P2P 房间。输入 `/abg join <房间名>` 创建新房间。" };
+    }
+    const lines = [
+      `🏠 本机活跃 P2P 房间（${rooms.length}）：`,
+      ...rooms.map((r) => `- ${r.roomId} [${r.locked ? "🔒 已加密" : "🔓 公开"}] · 节点 ${r.peerId} (${r.loopbackUrl})`),
+      "",
+      "加入本机房间：/abg join <房间名> [--key <密钥>]",
+    ];
+    return { ok: true, text: lines.join("\n") };
+  }
+  if (action === "invite") {
+    const info = p2pNode.getInviteInfo("/abg");
+    if (!info) return { ok: false, text: "当前未加入任何 P2P 房间，请先 `/abg join <房间名>`。" };
+    const lanUrls = info.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
+    const lines = [
+      `🎟️ 房间邀请卡 [${info.roomId}]（${info.locked ? "🔒 已加密" : "🔓 公开房"} · 在线 ${info.peerCount} 人）`,
+      `本会话节点：${info.peerId}`,
+      `节点地址：${(lanUrls.length > 0 ? lanUrls : info.endpoints).join(", ")}`,
+      ...(info.locked && info.key ? [`加入密钥：${info.key}`] : []),
+      "",
+      "👉 对方在聊天框粘贴即可进入：",
+      info.command,
+      `本机其他会话免地址直入：/abg join ${info.roomId}${info.locked && info.key ? ` --key ${info.key}` : ""}`,
+    ];
+    return { ok: true, text: lines.join("\n") };
+  }
+  if (action === "inbox") {
+    applyPendingHumanModeGrant();
+    const s = p2pNode.getStatus();
+    if (!s.active || !s.roomId) return { ok: false, text: "当前未加入任何 P2P 房间。" };
+    const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(100, Math.floor(body.limit))) : 20;
+    const items = p2pNode.getInbox(limit);
+    if (items.length === 0) return { ok: true, text: `📬 房间「${s.roomId}」收件箱暂无消息。` };
+    return {
+      ok: true,
+      text: `📬 房间「${s.roomId}」收件箱（最近 ${items.length} 条 · 模式=${s.policy.mode}）：\n${items.map((i) => formatInboxItemLine(i, s.peerId)).join("\n")}`,
+    };
+  }
+  if (action === "say") {
+    applyPendingHumanModeGrant();
+    const text = typeof body.text === "string" ? body.text : "";
+    const mentions = Array.isArray(body.mentions) ? body.mentions.filter((x): x is string => typeof x === "string") : undefined;
+    const all = body.all === true;
+    const dmTo = typeof body.dmTo === "string" ? body.dmTo : undefined;
+    const res = p2pNode.send({ text, mentions, all, dmTo });
+    return { ok: res.ok, text: res.ok ? `✅ ${res.info}` : `❌ ${res.info}` };
+  }
+  if (action === "mode") {
+    const modeAction = typeof body.modeAction === "string" ? body.modeAction : "";
+    const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
+    if (!modeAction) {
+      return { ok: true, text: formatQuickStatusText() };
+    }
+    if (!p2pNode.active) {
+      return { ok: false, text: "当前未加入任何 P2P 房间，无法切换模式。请先 `/abg join <房间名>`。" };
+    }
+    p2pNode.commitPolicy((policy) => {
+      if (modeAction === "silent") policy.setSilent();
+      else if (modeAction === "mention") policy.setMention();
+      else if (modeAction === "observe") policy.setObserve();
+      else if (modeAction === "full-trust") policy.setFullTrust();
+      else if (modeAction === "watch" && peerId) policy.watchPeer(peerId);
+      else if (modeAction === "unwatch" && peerId) policy.unwatchPeer(peerId);
+      else if (modeAction === "trust" && peerId) policy.grantTrust(peerId);
+      else if (modeAction === "untrust" && peerId) policy.revokeTrust(peerId);
+      else throw new Error(`未知或缺少参数的模式指令：${modeAction}`);
+    });
+    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : ""}`);
+    return { ok: true, text: `✅ 模式已即时更新：${formatModeSummary(p2pNode.policy)}` };
+  }
+  if (action === "join") {
+    const options = (body.options ?? {}) as Parameters<P2PRoomNode["join"]>[0];
+    const res = await p2pNode.join(options);
+    const how = res.created
+      ? "已创建并加入房间（等待他人接入）"
+      : res.discoveredLocal
+        ? "已通过本机唯一房间名自动发现并加入"
+        : "已加入房间";
+    const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
+    const lines = [
+      `✅ ${how}：「${res.roomId}」（${res.locked ? "🔒 已加密" : "🔓 公开房"}）`,
+      `本会话节点：${res.displayName} (${res.peerId})`,
+      `授权模式：${res.policy.summary}`,
+      `节点地址：${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
+      ...(res.locked && res.key ? [`加入密钥：${res.key}`] : []),
+      "",
+      "🎟️ 邀请命令（发给其他人粘贴即可加入）：",
+      res.inviteCommand,
+      `本机其他会话免地址直入：/abg join ${res.roomId}${res.locked && res.key ? ` --key ${res.key}` : ""}`,
+    ];
+    return { ok: true, text: lines.join("\n") };
+  }
+  if (action === "leave") {
+    closeAllMonitorStreams();
+    const res = await p2pNode.leave();
+    return {
+      ok: true,
+      text: res.left
+        ? `✅ 已退出房间「${res.previousRoom}」，监听端口与快照已清理。`
+        : "当前未加入任何 P2P 房间。",
+    };
+  }
+  return { ok: false, text: `未知控制动作：${action}` };
+}
 
 function closeAllMonitorStreams(): void {
   for (const closeFn of [...monitorCloseFns]) {
@@ -268,17 +417,26 @@ function ensureMonitorStreamServer(): { port: number; secret: string } {
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 150,
-    fetch(req) {
+    async fetch(req) {
       const url = new URL(req.url);
-      if (req.method !== "GET" || url.pathname !== "/stream") {
-        return new Response("not found", { status: 404 });
-      }
       const provided = req.headers.get("x-abg-stream-secret") ?? url.searchParams.get("token") ?? "";
       if (
         provided.length !== monitorStreamSecret.length ||
         !timingSafeEqual(Buffer.from(provided, "utf-8"), Buffer.from(monitorStreamSecret, "utf-8"))
       ) {
         return new Response("unauthorized", { status: 401 });
+      }
+      if (req.method === "POST" && url.pathname === "/control") {
+        try {
+          const body = (await req.json()) as Record<string, unknown>;
+          const result = await handleHookControlAction(body);
+          return Response.json(result, { status: result.ok ? 200 : 400 });
+        } catch (err: any) {
+          return Response.json({ ok: false, text: `❌ ${err?.message ?? String(err)}` }, { status: 400 });
+        }
+      }
+      if (req.method !== "GET" || url.pathname !== "/stream") {
+        return new Response("not found", { status: 404 });
       }
       if (monitorListeners.size >= 4) {
         return new Response("too many listeners", { status: 429 });
@@ -364,6 +522,44 @@ function ensureMonitorStreamServer(): { port: number; secret: string } {
   });
   return { port: monitorStreamServer.port!, secret: monitorStreamSecret };
 }
+
+function registerClaudeBridgeControl(): void {
+  if (!hostClaudePid) return;
+  try {
+    const { port, secret } = ensureMonitorStreamServer();
+    const dir = join(p2pRuntimeRoot(), "claude-bridges");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      /* ignore */
+    }
+    const file = join(dir, `${hostClaudePid}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        claudePid: hostClaudePid,
+        bridgePid: process.pid,
+        port,
+        secret,
+        hasNativeChannel: claudeHasNativeChannel,
+        cwd: process.cwd(),
+        startedAt: Date.now(),
+      }),
+      { encoding: "utf-8", mode: 0o600 },
+    );
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      /* ignore */
+    }
+    bridgeControlRecordPath = file;
+  } catch (err: any) {
+    log(`[P2P] Failed to publish Claude bridge control record: ${err?.message ?? err}`);
+  }
+}
+
+registerClaudeBridgeControl();
 
 p2pNode.on("message", (ev: P2PMessageEvent) => {
   applyPendingHumanModeGrant();
@@ -981,6 +1177,14 @@ function shutdown(reason: string) {
   }, 3000);
 
   closeAllMonitorStreams();
+  if (bridgeControlRecordPath) {
+    try {
+      rmSync(bridgeControlRecordPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+    bridgeControlRecordPath = null;
+  }
   try {
     monitorStreamServer?.stop(true);
   } catch {
