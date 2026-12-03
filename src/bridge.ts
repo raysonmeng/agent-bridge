@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 
 import { existsSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { ClaudeAdapter } from "./claude-adapter";
 import { BUILD_INFO } from "./build-info";
 import { DaemonClient } from "./daemon-client";
@@ -210,9 +211,176 @@ function applyPendingHumanModeGrant(): void {
   }
 }
 
+// Detect whether the hosting Claude Code process was launched with MCP push channels enabled
+// (`abg claude` sets AGENTBRIDGE_CLAUDE_CHANNEL=1 and passes --dangerously-load-development-channels).
+// In plain unwrapped `claude` windows (no channel flag), Claude ignores `notifications/claude/channel`
+// pushes — so we expose a per-process loopback NDJSON stream for Claude's built-in `Monitor` tool
+// while keeping the exact same single `p2pNode` (zero split-brain / zero duplicate peerIds!).
+function detectClaudeChannelEnabled(): boolean {
+  if (process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1") return true;
+  if (process.platform === "win32") return false;
+  try {
+    let pid = process.ppid;
+    for (let depth = 0; depth < 4 && pid > 1; depth++) {
+      const out = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 800,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (!out) break;
+      if (out.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(out)) {
+        return true;
+      }
+      const nextPpid = Number.parseInt(out.split(/\s+/)[0] ?? "", 10);
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
+      pid = nextPpid;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
+const claudeHasNativeChannel = detectClaudeChannelEnabled();
+const monitorStreamSecret = randomBytes(16).toString("hex");
+const monitorListeners = new Set<(line: string) => void>();
+const monitorCloseFns = new Set<() => void>();
+let monitorStreamServer: ReturnType<typeof Bun.serve> | null = null;
+
+function closeAllMonitorStreams(): void {
+  for (const closeFn of [...monitorCloseFns]) {
+    try {
+      closeFn();
+    } catch {
+      /* ignore */
+    }
+  }
+  monitorCloseFns.clear();
+  monitorListeners.clear();
+}
+
+function ensureMonitorStreamServer(): { port: number; secret: string } {
+  if (monitorStreamServer) {
+    return { port: monitorStreamServer.port!, secret: monitorStreamSecret };
+  }
+  const encoder = new TextEncoder();
+  monitorStreamServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 150,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (req.method !== "GET" || url.pathname !== "/stream") {
+        return new Response("not found", { status: 404 });
+      }
+      const provided = req.headers.get("x-abg-stream-secret") ?? url.searchParams.get("token") ?? "";
+      if (
+        provided.length !== monitorStreamSecret.length ||
+        !timingSafeEqual(Buffer.from(provided, "utf-8"), Buffer.from(monitorStreamSecret, "utf-8"))
+      ) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      if (monitorListeners.size >= 4) {
+        return new Response("too many listeners", { status: 429 });
+      }
+      let listenerRef: ((line: string) => void) | null = null;
+      let closeRef: (() => void) | null = null;
+      let keepalive: ReturnType<typeof setInterval> | null = null;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const cleanup = () => {
+            if (keepalive) {
+              clearInterval(keepalive);
+              keepalive = null;
+            }
+            if (listenerRef) {
+              monitorListeners.delete(listenerRef);
+              listenerRef = null;
+            }
+            if (closeRef) {
+              monitorCloseFns.delete(closeRef);
+              closeRef = null;
+            }
+            try {
+              controller.close();
+            } catch {
+              /* ignore */
+            }
+          };
+          closeRef = cleanup;
+          monitorCloseFns.add(cleanup);
+          listenerRef = (line: string) => {
+            try {
+              controller.enqueue(encoder.encode(line + "\n"));
+            } catch {
+              cleanup();
+            }
+          };
+          monitorListeners.add(listenerRef);
+          // Flush HTTP 200 headers immediately so curl/Monitor connects without waiting for first msg
+          try {
+            controller.enqueue(encoder.encode("\n"));
+          } catch {
+            cleanup();
+            return;
+          }
+          keepalive = setInterval(() => {
+            if (!p2pNode.active) {
+              cleanup();
+              return;
+            }
+            try {
+              controller.enqueue(encoder.encode("\n"));
+            } catch {
+              cleanup();
+            }
+          }, 25_000);
+          keepalive.unref?.();
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          if (keepalive) {
+            clearInterval(keepalive);
+            keepalive = null;
+          }
+          if (listenerRef) {
+            monitorListeners.delete(listenerRef);
+            listenerRef = null;
+          }
+          if (closeRef) {
+            monitorCloseFns.delete(closeRef);
+            closeRef = null;
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-cache",
+        },
+      });
+    },
+  });
+  return { port: monitorStreamServer.port!, secret: monitorStreamSecret };
+}
+
 p2pNode.on("message", (ev: P2PMessageEvent) => {
   applyPendingHumanModeGrant();
   if (!ev.shouldWake) return;
+  if (monitorListeners.size > 0) {
+    const replyTip = ev.trusted ? "（请用 abg_room_say 回复房间）" : "";
+    const line = `${ev.renderedText}${replyTip}`;
+    for (const fn of [...monitorListeners]) {
+      try {
+        fn(line);
+      } catch {
+        monitorListeners.delete(fn);
+      }
+    }
+    if (!claudeHasNativeChannel) return;
+  }
+  if (!claudeHasNativeChannel) return;
   void claude.pushNotification({
     id: `p2p_msg_${ev.item.messageId}`,
     source: "room",
@@ -247,13 +415,27 @@ claude.setP2PRoomHandler({
     });
     const mergedOptions = consumed.grant ? { ...options, initialPolicy: consumed.grant.policy } : options;
     const res = await p2pNode.join(mergedOptions);
-    if (consumed.warning) {
-      log(`[P2P] ${consumed.warning}`);
-      return { ...res, policy: { ...res.policy, summary: `${res.policy.summary}（${consumed.warning}）` } };
+    let monitorHint = "";
+    if (!claudeHasNativeChannel) {
+      const { port, secret } = ensureMonitorStreamServer();
+      monitorHint =
+        `｜⚠️ 当前为原生裸 claude 窗口（未开 MCP Channel Push），请立即调用内置 Monitor 工具运行以下命令开启零重启实时自动唤醒（最长 30m，到期如仍在房内可自动续挂）：\n` +
+        `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
+    }
+    const extraParts = [consumed.warning, monitorHint].filter(Boolean);
+    if (extraParts.length > 0) {
+      if (consumed.warning) log(`[P2P] ${consumed.warning}`);
+      return {
+        ...res,
+        policy: { ...res.policy, summary: `${res.policy.summary}${extraParts.join(" ")}` },
+      };
     }
     return res;
   },
-  leave: async () => p2pNode.leave(),
+  leave: async () => {
+    closeAllMonitorStreams();
+    return p2pNode.leave();
+  },
   invite: () => p2pNode.getInviteInfo("/abg"),
   status: () => {
     applyPendingHumanModeGrant();
@@ -798,6 +980,13 @@ function shutdown(reason: string) {
     process.exit(0);
   }, 3000);
 
+  closeAllMonitorStreams();
+  try {
+    monitorStreamServer?.stop(true);
+  } catch {
+    /* ignore */
+  }
+  monitorStreamServer = null;
   // Contract #3: when bound to an explicit Claude session ID, suspend (preserve snapshot & auth);
   // otherwise leave promptly so ephemeral sessions never linger.
   const p2pShutdown = claudeSnapshotKey ? p2pNode.suspend() : p2pNode.leave();

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { P2PGatewayServer, readSessionToken } from "../p2p/p2p-gateway";
+import { P2PGatewayServer, readSessionToken, type CodexQueueRegistration } from "../p2p/p2p-gateway";
+import { detectEligibleCodexQueueThread } from "../p2p/codex-queue-transport";
+import { parseHumanJoinPolicyCommand, parseHumanModeCommand } from "../p2p/mode-grant";
 import { P2PPortRouter, isValidLoopbackWsUrl, sanitizeWsCloseCode } from "../p2p/port-router";
 import { P2PRoomNode, type P2PMessageEvent } from "../p2p/p2p-room-node";
 import { loadRoomSnapshot, snapshotFilePath } from "../p2p/room-snapshot";
@@ -40,10 +42,11 @@ async function gwControl(
   sessionKey: string,
   action: P2PControlAction,
   opts: {
-    agentType?: "agy" | "cli";
+    agentType?: "agy" | "codex" | "cli";
     grantChannel?: boolean;
     sessionTokenOverride?: string | null;
     agyContext?: { conversationId: string; lsAddress: string; csrfToken: string };
+    codexQueueContext?: CodexQueueRegistration;
   } = {},
 ): Promise<P2PControlResponse & { sessionToken?: string }> {
   const headers: Record<string, string> = {
@@ -66,6 +69,7 @@ async function gwControl(
       agentType: opts.agentType ?? "agy",
       action,
       ...(opts.agyContext ? { agyContext: opts.agyContext } : {}),
+      ...(opts.codexQueueContext ? { codexQueueContext: opts.codexQueueContext } : {}),
     }),
   });
   const parsed = (await res.json()) as P2PControlResponse & { sessionToken?: string };
@@ -1029,5 +1033,226 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(catchup.ok).toBe(true);
     expect((catchup.data as any).timedOut).toBe(false);
     expect((catchup.data as any).items.some((i: any) => i.text === "missed-while-busy")).toBe(true);
+  });
+
+  test("detectEligibleCodexQueueThread enforces strict admission (accepts terminal daemon, rejects Desktop/T-Desk/stopped daemon)", () => {
+    const validTid = "019dd6a8-c9c7-7832-a0e8-0f194fc11111";
+
+    // Valid standalone terminal with running daemon
+    const ok = detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid }, () => true);
+    expect(ok).not.toBeNull();
+    expect(ok!.threadId).toBe(validTid);
+
+    // Rejects invalid / missing UUID
+    expect(detectEligibleCodexQueueThread({}, () => true)).toBeNull();
+    expect(detectEligibleCodexQueueThread({ CODEX_THREAD_ID: "not-a-uuid" }, () => true)).toBeNull();
+
+    // Rejects Codex Desktop (ChatGPT.app) and T-Desk env markers
+    expect(
+      detectEligibleCodexQueueThread(
+        { CODEX_THREAD_ID: validTid, CODEX_APP_RUNTIME_CLI_PATH: "/Applications/Codex.app/codex" },
+        () => true,
+      ),
+    ).toBeNull();
+    expect(
+      detectEligibleCodexQueueThread(
+        { CODEX_THREAD_ID: validTid, BROWSER_USE_CODEX_APP_VERSION: "1.0.0" },
+        () => true,
+      ),
+    ).toBeNull();
+    expect(
+      detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid, TDESK_HOST: "1" }, () => true),
+    ).toBeNull();
+
+    // Rejects when local app-server daemon is NOT running
+    expect(detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid }, () => false)).toBeNull();
+  });
+
+  test("codex-queue session wakes via codexQueueSender, respects silent policy, persists across restart, and circuit-breaks after 3 failures", async () => {
+    const runtimeRoot = mkTemp("abg-cq-rt-");
+    const snapshotDir = mkTemp("abg-cq-snap-");
+    const indexDir = mkTemp("abg-cq-idx-");
+    const tid = "019dd6a8-c9c7-7832-a0e8-0f194fc22222";
+    const sessionKey = `codex-queue:${tid}`;
+
+    const delivered: Array<{ threadId: string; text: string }> = [];
+    let shouldFail = false;
+
+    const gw1 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      codexQueueSender: async (params) => {
+        if (shouldFail) throw new Error("daemon offline");
+        delivered.push({ threadId: params.threadId, text: params.text });
+      },
+      log: () => {},
+    });
+    gateways.push(gw1);
+    const { lanPort } = await gw1.start();
+
+    const jCodex = await gwControl(
+      gw1,
+      sessionKey,
+      { action: "join", options: { room: "cq-room", public: true, name: "PlainCodex", initialPolicy: { mode: "full-trust" } } },
+      { agentType: "codex", grantChannel: true, codexQueueContext: { threadId: tid } },
+    );
+    const jPeer = await gwControl(
+      gw1,
+      "agy:cq-sender",
+      { action: "join", options: { room: "cq-room", name: "Sender" } },
+      { agentType: "agy" },
+    );
+    expect(jCodex.ok && jPeer.ok).toBe(true);
+    await waitFor(async () => ((await gwControl(gw1, sessionKey, { action: "who" }, { agentType: "codex" })).data as any).peers.length === 2);
+
+    // 1. Incoming message wakes codexQueueSender with trusted instruction marker
+    await gwControl(gw1, "agy:cq-sender", { action: "say", text: "compute 7*8" }, { agentType: "agy" });
+    await waitFor(() => delivered.length === 1);
+    expect(delivered[0]!.threadId).toBe(tid);
+    expect(delivered[0]!.text).toContain("compute 7*8");
+    expect(delivered[0]!.text).toContain("abg p2p say");
+
+    // 2. Policy gating: switching to silent must NOT trigger codexQueueSender
+    await gwControl(gw1, sessionKey, { action: "mode_receive", receive: { mode: "silent" } }, { agentType: "codex" });
+    await gwControl(gw1, "agy:cq-sender", { action: "say", text: "silent-should-not-wake" }, { agentType: "agy" });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(delivered.length).toBe(1);
+
+    // Switch back to observe and restart gateway -> codex-queue:<tid> snapshot auto-restores!
+    await gwControl(gw1, sessionKey, { action: "mode_observe" }, { agentType: "codex" });
+    await gw1.shutdown("cq_restart");
+    gateways.pop();
+
+    const restoredDelivered: Array<{ threadId: string; text: string }> = [];
+    const gw2 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      codexQueueSender: async (params) => {
+        if (shouldFail) throw new Error("daemon offline");
+        restoredDelivered.push({ threadId: params.threadId, text: params.text });
+      },
+      log: () => {},
+    });
+    gateways.push(gw2);
+    const started2 = await gw2.start();
+    expect(started2.restoredCount).toBe(2);
+    await waitFor(async () => ((await gwControl(gw2, sessionKey, { action: "who" }, { agentType: "codex" })).data as any).peers.length === 2);
+
+    await gwControl(gw2, "agy:cq-sender", { action: "say", text: "after-restart-wake" }, { agentType: "agy" });
+    await waitFor(() => restoredDelivered.length === 1);
+    expect(restoredDelivered[0]!.text).toContain("after-restart-wake");
+    expect(restoredDelivered[0]!.text).toContain("只看不干");
+
+    // 3. Circuit breaker: 3 consecutive failures detach codexQueueContext without crashing gateway
+    shouldFail = true;
+    for (let i = 0; i < 4; i++) {
+      await gwControl(gw2, "agy:cq-sender", { action: "say", text: `fail-${i}` }, { agentType: "agy" });
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const stillAlive = await gwControl(gw2, sessionKey, { action: "who" }, { agentType: "codex" });
+    expect(stillAlive.ok).toBe(true);
+  });
+
+  test("GET /stream NDJSON enforces auth, streams live messages, replays missed items via ?since=, and closes on leave", async () => {
+    const runtimeRoot = mkTemp("abg-stream-rt-");
+    const snapshotDir = mkTemp("abg-stream-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const jA = await gwControl(gw, "cli:stream-a", { action: "join", options: { room: "stream-room", public: true, name: "Listener" } }, { agentType: "cli" });
+    const jB = await gwControl(gw, "cli:stream-b", { action: "join", options: { room: "stream-room", name: "Speaker" } }, { agentType: "cli" });
+    expect(jA.ok && jB.ok).toBe(true);
+    await waitFor(async () => ((await gwControl(gw, "cli:stream-a", { action: "who" }, { agentType: "cli" })).data as any).peers.length === 2);
+
+    const tokenA = sessionTokens.get("cli:stream-a")!;
+
+    // 1. Missing gateway secret -> 401; wrong session token -> 403
+    const unauth = await fetch(`http://127.0.0.1:${gw.controlPort}/stream?sessionKey=cli:stream-a`);
+    expect(unauth.status).toBe(401);
+    const badTok = await fetch(`http://127.0.0.1:${gw.controlPort}/stream?sessionKey=cli:stream-a`, {
+      headers: { "X-ABG-Gateway-Secret": gw.secret, "X-ABG-Session-Token": "wrong-token" },
+    });
+    expect(badTok.status).toBe(403);
+
+    // 2. Valid stream receives live message + closes cleanly on `leave`
+    // Start reading in parallel with sending so response headers flush on first chunk
+    const streamFetch = fetch(`http://127.0.0.1:${gw.controlPort}/stream?sessionKey=cli:stream-a`, {
+      headers: { "X-ABG-Gateway-Secret": gw.secret, "X-ABG-Session-Token": tokenA },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await gwControl(gw, "cli:stream-b", { action: "say", text: "stream-live-1" }, { agentType: "cli" });
+    const streamRes = await streamFetch;
+    expect(streamRes.status).toBe(200);
+    const reader = streamRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    const readNextJsonLine = async (rdr: ReadableStreamDefaultReader<Uint8Array>) => {
+      let buf = "";
+      while (true) {
+        const { done, value } = await rdr.read();
+        if (done) return null;
+        buf += decoder.decode(value, { stream: true });
+        for (const line of buf.split("\n")) {
+          const trimmed = line.trim();
+          if (trimmed) return JSON.parse(trimmed);
+        }
+      }
+    };
+
+    const ev1 = (await readNextJsonLine(reader)) as { item: { messageId: string; text: string } };
+    expect(ev1.item.text).toBe("stream-live-1");
+
+    // 3. Second stream with `?since=<firstId>` replays missed message immediately
+    await gwControl(gw, "cli:stream-b", { action: "say", text: "stream-replay-2" }, { agentType: "cli" });
+    await waitFor(async () => {
+      const inbox = (await gwControl(gw, "cli:stream-a", { action: "inbox", limit: 10 }, { agentType: "cli" })).data as any;
+      return inbox?.items?.some((i: any) => i.text === "stream-replay-2");
+    });
+
+    const replayRes = await fetch(
+      `http://127.0.0.1:${gw.controlPort}/stream?sessionKey=cli:stream-a&since=${encodeURIComponent(ev1.item.messageId)}`,
+      { headers: { "X-ABG-Gateway-Secret": gw.secret, "X-ABG-Session-Token": tokenA } },
+    );
+    expect(replayRes.status).toBe(200);
+    const replayReader = replayRes.body!.getReader();
+    const evReplay = (await readNextJsonLine(replayReader)) as { item: { text: string } };
+    expect(evReplay.item.text).toBe("stream-replay-2");
+
+    // 4. Leaving room closes active `/stream` readers immediately
+    await gwControl(gw, "cli:stream-a", { action: "leave" }, { agentType: "cli" });
+    const closed = await readNextJsonLine(replayReader);
+    expect(closed).toBeNull();
+    await reader.cancel().catch(() => {});
+  });
+
+  test("mode-grant parsers support Codex `$abg` prefix alongside `/abg` and `abg`", () => {
+    const modeCmd = parseHumanModeCommand("$abg mode full-trust");
+    expect(modeCmd).toEqual({ action: "full-trust" });
+
+    const trustCmd = parseHumanModeCommand("$abg mode trust claude:alpha-1234");
+    expect(trustCmd).toEqual({ action: "trust", peerId: "claude:alpha-1234" });
+
+    const joinCmd = parseHumanJoinPolicyCommand("$abg join demo-room --key k123 --full-trust");
+    expect(joinCmd).not.toBeNull();
+    expect(joinCmd!.expectedRoom).toBe("demo-room");
+    expect(joinCmd!.requiresGrant).toBe(true);
+    expect(joinCmd!.policy.mode).toBe("full-trust");
   });
 });

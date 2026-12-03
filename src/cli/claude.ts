@@ -116,6 +116,7 @@ export async function runClaude(args: string[]) {
     env: { ...process.env,
       AGENTBRIDGE_CLAUDE_NAME: profile.name,
       AGENTBRIDGE_CLAUDE_MODEL: profile.model ?? "",
+      AGENTBRIDGE_CLAUDE_CHANNEL: "1",
     },
   });
 

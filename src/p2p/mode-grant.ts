@@ -48,7 +48,7 @@ export function p2pRuntimeRoot(): string {
  */
 export function parseHumanModeCommand(prompt: string): Omit<ModeCommandGrant, "id" | "issuedAt" | "cwd"> | null {
   const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
   if (!m) return null;
   const rest = (m[1] ?? "").trim();
   if (!rest) return null;
@@ -235,7 +235,7 @@ export function parseHumanJoinPolicyCommand(
   prompt: string,
 ): { expectedRoom: string; policy: InitialRoomPolicy; requiresGrant: boolean } | null {
   const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
   if (!m) return null;
   try {
     const tokens = tokenizeSimpleShell(m[1]!);

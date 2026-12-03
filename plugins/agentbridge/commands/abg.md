@@ -21,7 +21,9 @@ If the user runs bare `/abg` with no arguments (or `/abg help`), print this conc
 Otherwise parse the user's arguments after `/abg`:
 
 - **`join <room> [--key <key> | --public] [--peer <url,...>] [--name <name>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <mode>]`**:
-  Call `abg_room_join` with `room`, `key`, `public`, `peer`, `name` (any human-typed `--full-trust` / `--trust` / `--mode` / `--watch` is automatically captured by the `UserPromptSubmit` hook and applied atomically on join). Display the returned room status, effective authorization mode, online peers, and full invite card clearly.
+  Call `abg_room_join` with `room`, `key`, `public`, `peer`, `name` (any human-typed `--full-trust` / `--trust` / `--mode` / `--watch` is automatically captured by the `UserPromptSubmit` hook and applied atomically on join).
+  **IMPORTANT for plain `claude` sessions (without `--dangerously-load-development-channels`)**: If the returned `policy.summary` includes a `Monitor` stream command (`curl -sSN --no-buffer ... http://127.0.0.1:<port>/stream`), immediately invoke the built-in **`Monitor`** tool with that exact command so incoming room messages wake this session automatically without restarting!
+  Display the returned room status, effective authorization mode, online peers, and full invite card clearly.
 - **`rooms`** or **`list`**:
   Call `abg_room_rooms` to list active local rooms on this machine.
 - **`invite`**:

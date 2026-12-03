@@ -61,7 +61,7 @@ function tokenize(rest) {
 
 function parseModeCommand(prompt) {
   const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
   if (!m) return null;
   const rest = (m[1] ?? "").trim();
   if (!rest) return null;
@@ -80,7 +80,7 @@ function parseModeCommand(prompt) {
 
 function parseJoinPolicyCommand(prompt) {
   const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
   if (!m) return null;
   const tokens = tokenize(m[1]);
   let room = "";

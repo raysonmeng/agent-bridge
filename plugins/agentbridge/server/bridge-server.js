@@ -6508,7 +6508,8 @@ var require_dist = __commonJS(function(exports, module) {
 
 // src/bridge.ts
 import { existsSync as existsSync13 } from "fs";
-import { randomUUID as randomUUID5 } from "crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID5, timingSafeEqual as timingSafeEqual2 } from "crypto";
+import { execFileSync as execFileSync3 } from "child_process";
 
 // src/local-chat.ts
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15766,10 +15767,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9892add", "source"),
+  commit: defineString("f8e6753", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("294e2acae972", "source")
+  codeHash: defineString("49f7e557a361", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -19894,9 +19895,166 @@ function applyPendingHumanModeGrant() {
     log(`[P2P] Failed to apply human mode grant: ${err?.message ?? err}`);
   }
 }
+function detectClaudeChannelEnabled() {
+  if (process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1")
+    return true;
+  if (process.platform === "win32")
+    return false;
+  try {
+    let pid = process.ppid;
+    for (let depth = 0;depth < 4 && pid > 1; depth++) {
+      const out = execFileSync3("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 800,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      if (!out)
+        break;
+      if (out.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(out)) {
+        return true;
+      }
+      const nextPpid = Number.parseInt(out.split(/\s+/)[0] ?? "", 10);
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid)
+        break;
+      pid = nextPpid;
+    }
+  } catch {}
+  return false;
+}
+var claudeHasNativeChannel = detectClaudeChannelEnabled();
+var monitorStreamSecret = randomBytes2(16).toString("hex");
+var monitorListeners = new Set;
+var monitorCloseFns = new Set;
+var monitorStreamServer = null;
+function closeAllMonitorStreams() {
+  for (const closeFn of [...monitorCloseFns]) {
+    try {
+      closeFn();
+    } catch {}
+  }
+  monitorCloseFns.clear();
+  monitorListeners.clear();
+}
+function ensureMonitorStreamServer() {
+  if (monitorStreamServer) {
+    return { port: monitorStreamServer.port, secret: monitorStreamSecret };
+  }
+  const encoder = new TextEncoder;
+  monitorStreamServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 150,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (req.method !== "GET" || url.pathname !== "/stream") {
+        return new Response("not found", { status: 404 });
+      }
+      const provided = req.headers.get("x-abg-stream-secret") ?? url.searchParams.get("token") ?? "";
+      if (provided.length !== monitorStreamSecret.length || !timingSafeEqual2(Buffer.from(provided, "utf-8"), Buffer.from(monitorStreamSecret, "utf-8"))) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      if (monitorListeners.size >= 4) {
+        return new Response("too many listeners", { status: 429 });
+      }
+      let listenerRef = null;
+      let closeRef = null;
+      let keepalive = null;
+      const stream = new ReadableStream({
+        start(controller) {
+          const cleanup = () => {
+            if (keepalive) {
+              clearInterval(keepalive);
+              keepalive = null;
+            }
+            if (listenerRef) {
+              monitorListeners.delete(listenerRef);
+              listenerRef = null;
+            }
+            if (closeRef) {
+              monitorCloseFns.delete(closeRef);
+              closeRef = null;
+            }
+            try {
+              controller.close();
+            } catch {}
+          };
+          closeRef = cleanup;
+          monitorCloseFns.add(cleanup);
+          listenerRef = (line) => {
+            try {
+              controller.enqueue(encoder.encode(line + `
+`));
+            } catch {
+              cleanup();
+            }
+          };
+          monitorListeners.add(listenerRef);
+          try {
+            controller.enqueue(encoder.encode(`
+`));
+          } catch {
+            cleanup();
+            return;
+          }
+          keepalive = setInterval(() => {
+            if (!p2pNode.active) {
+              cleanup();
+              return;
+            }
+            try {
+              controller.enqueue(encoder.encode(`
+`));
+            } catch {
+              cleanup();
+            }
+          }, 25000);
+          keepalive.unref?.();
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          if (keepalive) {
+            clearInterval(keepalive);
+            keepalive = null;
+          }
+          if (listenerRef) {
+            monitorListeners.delete(listenerRef);
+            listenerRef = null;
+          }
+          if (closeRef) {
+            monitorCloseFns.delete(closeRef);
+            closeRef = null;
+          }
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-cache"
+        }
+      });
+    }
+  });
+  return { port: monitorStreamServer.port, secret: monitorStreamSecret };
+}
 p2pNode.on("message", (ev) => {
   applyPendingHumanModeGrant();
   if (!ev.shouldWake)
+    return;
+  if (monitorListeners.size > 0) {
+    const replyTip = ev.trusted ? "\uFF08\u8BF7\u7528 abg_room_say \u56DE\u590D\u623F\u95F4\uFF09" : "";
+    const line = `${ev.renderedText}${replyTip}`;
+    for (const fn of [...monitorListeners]) {
+      try {
+        fn(line);
+      } catch {
+        monitorListeners.delete(fn);
+      }
+    }
+    if (!claudeHasNativeChannel)
+      return;
+  }
+  if (!claudeHasNativeChannel)
     return;
   claude.pushNotification({
     id: `p2p_msg_${ev.item.messageId}`,
@@ -19927,13 +20085,27 @@ claude.setP2PRoomHandler({
     });
     const mergedOptions = consumed.grant ? { ...options, initialPolicy: consumed.grant.policy } : options;
     const res = await p2pNode.join(mergedOptions);
-    if (consumed.warning) {
-      log(`[P2P] ${consumed.warning}`);
-      return { ...res, policy: { ...res.policy, summary: `${res.policy.summary}\uFF08${consumed.warning}\uFF09` } };
+    let monitorHint = "";
+    if (!claudeHasNativeChannel) {
+      const { port, secret } = ensureMonitorStreamServer();
+      monitorHint = `\uFF5C\u26A0\uFE0F \u5F53\u524D\u4E3A\u539F\u751F\u88F8 claude \u7A97\u53E3\uFF08\u672A\u5F00 MCP Channel Push\uFF09\uFF0C\u8BF7\u7ACB\u5373\u8C03\u7528\u5185\u7F6E Monitor \u5DE5\u5177\u8FD0\u884C\u4EE5\u4E0B\u547D\u4EE4\u5F00\u542F\u96F6\u91CD\u542F\u5B9E\u65F6\u81EA\u52A8\u5524\u9192\uFF08\u6700\u957F 30m\uFF0C\u5230\u671F\u5982\u4ECD\u5728\u623F\u5185\u53EF\u81EA\u52A8\u7EED\u6302\uFF09\uFF1A
+` + `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
+    }
+    const extraParts = [consumed.warning, monitorHint].filter(Boolean);
+    if (extraParts.length > 0) {
+      if (consumed.warning)
+        log(`[P2P] ${consumed.warning}`);
+      return {
+        ...res,
+        policy: { ...res.policy, summary: `${res.policy.summary}${extraParts.join(" ")}` }
+      };
     }
     return res;
   },
-  leave: async () => p2pNode.leave(),
+  leave: async () => {
+    closeAllMonitorStreams();
+    return p2pNode.leave();
+  },
   invite: () => p2pNode.getInviteInfo("/abg"),
   status: () => {
     applyPendingHumanModeGrant();
@@ -20317,6 +20489,11 @@ function shutdown(reason) {
     log("Shutdown timed out waiting for daemon disconnect; forcing exit");
     process.exit(0);
   }, 3000);
+  closeAllMonitorStreams();
+  try {
+    monitorStreamServer?.stop(true);
+  } catch {}
+  monitorStreamServer = null;
   const p2pShutdown = claudeSnapshotKey ? p2pNode.suspend() : p2pNode.leave();
   Promise.allSettled([
     Promise.race([p2pShutdown, new Promise((r) => setTimeout(r, 500))]),

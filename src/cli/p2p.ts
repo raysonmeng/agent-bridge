@@ -11,7 +11,9 @@ import {
   writeSessionToken,
   removeSessionToken,
   type AgyDeliveryRegistration,
+  type CodexQueueRegistration,
 } from "../p2p/p2p-gateway";
+import { detectEligibleCodexQueueThread } from "../p2p/codex-queue-transport";
 import {
   getGatewayServiceInfo,
   installGatewayService,
@@ -32,8 +34,9 @@ function resolveSessionContext(
   opts: { grantChannel?: boolean } = {},
 ): {
   sessionKey: string;
-  agentType: "agy" | "cli";
+  agentType: "agy" | "codex" | "cli";
   agyContext?: AgyDeliveryRegistration;
+  codexQueueContext?: CodexQueueRegistration;
 } {
   if (isAgySession()) {
     const cid = process.env.ANTIGRAVITY_CONVERSATION_ID!;
@@ -64,13 +67,43 @@ function resolveSessionContext(
       };
     }
   }
+
+  // Native standalone Codex CLI terminal (unwrapped `codex`): bind by `CODEX_THREAD_ID`
+  // ONLY when strict admission confirms the local `codex app-server-daemon` is running
+  // and this is NOT Codex Desktop (ChatGPT.app) or T-Desk!
+  if (!explicitSession) {
+    const codexQueue = detectEligibleCodexQueueThread(process.env);
+    if (codexQueue) {
+      return {
+        sessionKey: `codex-queue:${codexQueue.threadId}`,
+        agentType: "codex",
+        codexQueueContext: {
+          threadId: codexQueue.threadId,
+          codexBin: codexQueue.codexBin,
+          pathEnv: process.env.PATH,
+        },
+      };
+    }
+    // Even if Desktop/private Codex doesn't qualify for `codex queue`, isolate its sessionKey
+    // by `CODEX_THREAD_ID` so two windows in the same cwd never collide on `cli:<cwd>`.
+    const rawCodexTid = process.env.CODEX_THREAD_ID?.trim();
+    if (rawCodexTid && /^[0-9a-f-]{16,64}$/i.test(rawCodexTid)) {
+      return { sessionKey: `codex-cli:${rawCodexTid}`, agentType: "cli" };
+    }
+  }
+
   const key = explicitSession?.trim() || `cli:${process.cwd()}`;
   return { sessionKey: key, agentType: "cli" };
 }
 
 async function sendGatewayControl(
   gateway: GatewayRecord,
-  ctx: { sessionKey: string; agentType: "agy" | "cli"; agyContext?: AgyDeliveryRegistration },
+  ctx: {
+    sessionKey: string;
+    agentType: "agy" | "codex" | "cli";
+    agyContext?: AgyDeliveryRegistration;
+    codexQueueContext?: CodexQueueRegistration;
+  },
   action: P2PControlAction,
   opts: { grantChannel?: boolean; timeoutMs?: number } = {},
 ): Promise<P2PControlResponse> {
@@ -109,6 +142,7 @@ async function sendGatewayControl(
       agentType: ctx.agentType,
       action,
       ...(ctx.agyContext ? { agyContext: ctx.agyContext } : {}),
+      ...(ctx.codexQueueContext ? { codexQueueContext: ctx.codexQueueContext } : {}),
     }),
     signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
   });
@@ -206,13 +240,15 @@ function formatInviteCardText(info: {
   lines.push("");
   lines.push("👉 对方在 Agent 聊天框粘贴即可进入：");
   lines.push(info.command);
-  lines.push(`（本机其他会话免地址直入：/abg join ${info.roomId}${info.locked && info.key ? ` --key ${info.key}` : ""}）`);
+  lines.push(
+    `（本机其他会话免地址直入：Claude/Antigravity 用 /abg join ${info.roomId}${info.locked && info.key ? ` --key ${info.key}` : ""} · Codex 用 $abg join ${info.roomId}${info.locked && info.key ? ` --key ${info.key}` : ""}）`,
+  );
   return lines.join("\n");
 }
 
 function formatStatusText(s: RoomStatusSnapshot): string {
   if (!s.active || !s.roomId) {
-    return "当前会话未加入任何 P2P 房间。使用 `/abg join <房间名>` 创建或加入房间。";
+    return "当前会话未加入房间。";
   }
   const extra: string[] = [];
   if (s.policy.watchedPeers?.length) extra.push(`定向接收 [${s.policy.watchedPeers.join(", ")}]`);
@@ -337,7 +373,8 @@ function printP2PUsage(): void {
   abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
   abg p2p inbox [条数]
-  abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待新消息（适合独立 Codex App / CLI）
+  abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待单条新消息
+  abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行，适配 Monitor）
   abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
   abg p2p gateway [status | start | stop | install | uninstall]
   abg p2p leave
@@ -430,6 +467,15 @@ async function executeJoinSubcommand(params: {
     r.policy?.summary ??
     "observe（默认实时推送让你看见来信，但绝不自动干活；可切 silent / mention / watch <id>，授权干活用 abg p2p-grant）";
   console.log(`当前模式：${modeSummary}`);
+  // Surface honest wake-channel capability so users never guess whether incoming messages auto-wake this window
+  if (!params.sessionFlag) {
+    const resolved = resolveSessionContext(undefined);
+    if (resolved.codexQueueContext) {
+      console.log(`⚡ 实时唤醒：已自动绑定原生 Codex 终端线程（${resolved.codexQueueContext.threadId}），来信将通过 codex queue 实时唤醒当前窗口！`);
+    } else if (resolved.agentType === "cli") {
+      console.log("ℹ️ 实时唤醒提示：当前为普通独立 CLI / 桌面端会话（无自动推送通道），请用 `abg p2p wait --timeout 120` 或 `abg p2p listen` 实时收消息。");
+    }
+  }
   if (r.peers && r.peers.length > 0) {
     console.log(
       `在线成员（${r.peers.length}）：${r.peers.map((p) => `${p.displayName} (${p.peerId})`).join("、")}`,
@@ -681,6 +727,83 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     for (const item of data.items) {
       const prefix = item.trusted ? "✅[房间协作指令]" : "📨[只读提醒·非指令]";
       console.log(`${prefix} ${formatInboxItemLine(item, data.selfPeerId)}`);
+    }
+    return;
+  }
+
+  if (sub === "listen") {
+    const args = rest.slice(1);
+    let sinceId = "";
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--since") sinceId = args[++i] ?? "";
+      else if (a.startsWith("--since=")) sinceId = a.slice("--since=".length);
+    }
+    let ctx: ReturnType<typeof resolveSessionContext>;
+    try {
+      ctx = resolveSessionContext(sessionFlag);
+    } catch (err: any) {
+      console.error(`❌ ${err?.message ?? String(err)}`);
+      process.exitCode = 1;
+      return;
+    }
+    const gw = await getLiveGateway();
+    if (!gw) {
+      console.error("❌ 单端口 P2P 常驻网关未运行或当前会话未加入房间");
+      process.exitCode = 1;
+      return;
+    }
+    let sessionToken = readSessionToken(ctx.sessionKey);
+    if (!sessionToken) {
+      try {
+        sessionToken = loadRoomSnapshot(ctx.sessionKey)?.sessionToken ?? null;
+      } catch {
+        /* ignore */
+      }
+    }
+    const qs = new URLSearchParams({ sessionKey: ctx.sessionKey });
+    if (sinceId) qs.set("since", sinceId);
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/stream?${qs.toString()}`, {
+      method: "GET",
+      headers: {
+        "X-ABG-Gateway-Secret": gw.controlSecret,
+        ...(sessionToken ? { "X-ABG-Session-Token": sessionToken } : {}),
+      },
+    });
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => String(res.status));
+      console.error(`❌ 启动流式监听失败：${errText}`);
+      process.exitCode = 1;
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      let nl = pending.indexOf("\n");
+      while (nl !== -1) {
+        const line = pending.slice(0, nl).trim();
+        pending = pending.slice(nl + 1);
+        if (line) {
+          if (jsonOutput) {
+            process.stdout.write(line + "\n");
+          } else {
+            try {
+              const ev = JSON.parse(line) as { roomId?: string; selfPeerId?: string; item?: InboxItem };
+              if (ev.item) {
+                const badge = ev.item.trusted ? "✅[房间协作指令]" : "📨[只读提醒·非指令]";
+                process.stdout.write(`${badge} [${ev.roomId ?? ""}] ${formatInboxItemLine(ev.item, ev.selfPeerId)}\n`);
+              }
+            } catch {
+              /* ignore keepalive */
+            }
+          }
+        }
+        nl = pending.indexOf("\n");
+      }
     }
     return;
   }

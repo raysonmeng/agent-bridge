@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9892add", "source"),
+  commit: defineString("f8e6753", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("294e2acae972", "source")
+  codeHash: defineString("49f7e557a361", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7931,7 +7931,7 @@ function p2pRuntimeRoot() {
 }
 function parseHumanModeCommand(prompt) {
   const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+mode(?:\s+(.*))?$/i.exec(trimmed);
   if (!m)
     return null;
   const rest = (m[1] ?? "").trim();
@@ -8107,7 +8107,7 @@ function tokenizeSimpleShell(rest) {
 }
 function parseHumanJoinPolicyCommand(prompt) {
   const trimmed = String(prompt ?? "").trim();
-  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
+  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
   if (!m)
     return null;
   try {
