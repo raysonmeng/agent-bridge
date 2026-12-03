@@ -1048,13 +1048,16 @@ export class ClaudeAdapter extends EventEmitter {
           ? "已通过本机唯一房间名自动发现并加入"
           : "已加入房间";
       const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
-      const channelHint = this.channelPushFailedOnce
+      const modeSummary =
+        res.policy?.summary ??
+        "observe（默认只观察提醒不自动执行；如需放权请直接输入 /abg mode trust <peerId> 或 /abg mode full-trust）";
+      const channelHint = this.channelPushFailedOnce && !modeSummary.includes("Monitor")
         ? "\n⚠️ 注意：当前会话未启用 Channel 推送（非 `abg claude` 启动），入站消息将存入收件箱，请用 `/abg inbox` 手动查看。"
         : "";
       const lines = [
         `✅ ${how}：「${res.roomId}」（${res.locked ? "🔒 已加密" : "🔓 公开房"}）`,
         `本会话节点：${res.displayName} (${res.peerId})`,
-        `授权模式：observe（默认只观察提醒不自动执行；如需放权请直接输入 /abg mode trust <peerId> 或 /abg mode full-trust）`,
+        `授权模式：${modeSummary}`,
         `节点地址：${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
         ...(res.locked && res.key ? [`加入密钥：${res.key}`] : []),
         "",

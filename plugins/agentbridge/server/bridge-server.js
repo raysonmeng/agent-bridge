@@ -15558,11 +15558,12 @@ ${lines.join(`
       });
       const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
       const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
-      const channelHint = this.channelPushFailedOnce ? "\n\u26A0\uFE0F \u6CE8\u610F\uFF1A\u5F53\u524D\u4F1A\u8BDD\u672A\u542F\u7528 Channel \u63A8\u9001\uFF08\u975E `abg claude` \u542F\u52A8\uFF09\uFF0C\u5165\u7AD9\u6D88\u606F\u5C06\u5B58\u5165\u6536\u4EF6\u7BB1\uFF0C\u8BF7\u7528 `/abg inbox` \u624B\u52A8\u67E5\u770B\u3002" : "";
+      const modeSummary = res.policy?.summary ?? "observe\uFF08\u9ED8\u8BA4\u53EA\u89C2\u5BDF\u63D0\u9192\u4E0D\u81EA\u52A8\u6267\u884C\uFF1B\u5982\u9700\u653E\u6743\u8BF7\u76F4\u63A5\u8F93\u5165 /abg mode trust <peerId> \u6216 /abg mode full-trust\uFF09";
+      const channelHint = this.channelPushFailedOnce && !modeSummary.includes("Monitor") ? "\n\u26A0\uFE0F \u6CE8\u610F\uFF1A\u5F53\u524D\u4F1A\u8BDD\u672A\u542F\u7528 Channel \u63A8\u9001\uFF08\u975E `abg claude` \u542F\u52A8\uFF09\uFF0C\u5165\u7AD9\u6D88\u606F\u5C06\u5B58\u5165\u6536\u4EF6\u7BB1\uFF0C\u8BF7\u7528 `/abg inbox` \u624B\u52A8\u67E5\u770B\u3002" : "";
       const lines = [
         `\u2705 ${how}\uFF1A\u300C${res.roomId}\u300D\uFF08${res.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00\u623F"}\uFF09`,
         `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${res.displayName} (${res.peerId})`,
-        `\u6388\u6743\u6A21\u5F0F\uFF1Aobserve\uFF08\u9ED8\u8BA4\u53EA\u89C2\u5BDF\u63D0\u9192\u4E0D\u81EA\u52A8\u6267\u884C\uFF1B\u5982\u9700\u653E\u6743\u8BF7\u76F4\u63A5\u8F93\u5165 /abg mode trust <peerId> \u6216 /abg mode full-trust\uFF09`,
+        `\u6388\u6743\u6A21\u5F0F\uFF1A${modeSummary}`,
         `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
         ...res.locked && res.key ? [`\u52A0\u5165\u5BC6\u94A5\uFF1A${res.key}`] : [],
         "",
@@ -15767,10 +15768,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("f8e6753", "source"),
+  commit: defineString("d4e1928", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("49f7e557a361", "source")
+  codeHash: defineString("c3dacf6b567d", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
