@@ -1,6 +1,7 @@
 import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent } from "./p2p-room-node";
-import { formatModeSummary } from "./session-policy";
+import { formatModeSummary, initialPolicyRequiresGrant, type InitialRoomPolicy } from "./session-policy";
 import { listLiveLocalRooms } from "./local-index";
+import { normalizeRoomName } from "./protocol";
 import type { P2PControlAction, P2PControlResponse } from "./p2p-daemon";
 import type { ModeCommandGrant } from "./mode-grant";
 
@@ -95,6 +96,13 @@ export const CODEX_P2P_TOOLS = [
 export const CODEX_P2P_TOOL_NAMES = new Set(CODEX_P2P_TOOLS.map((t) => t.name));
 
 const PENDING_THREAD_KEY = "__pending_active__";
+const JOIN_TUI_GRANT_TTL_MS = 120_000;
+
+interface PendingTuiJoinGrant {
+  expectedRoom: string;
+  policy: InitialRoomPolicy;
+  issuedAt: number;
+}
 
 /**
  * Manages thread-scoped P2PRoomNode instances for a Codex Daemon (Contract #4).
@@ -109,6 +117,7 @@ const PENDING_THREAD_KEY = "__pending_active__";
  */
 export class CodexP2PManager {
   private readonly nodes = new Map<string, P2PRoomNode>();
+  private readonly pendingJoinGrants = new Map<string, PendingTuiJoinGrant>();
   private lastBoundThreadId: string | null = null;
 
   constructor(
@@ -173,7 +182,14 @@ export class CodexP2PManager {
   /** Called on Codex `ready` / `threadChanged`. Preserves same-thread reconnects; suspends old thread on switch and restores new thread's snapshot if any. */
   async handleThreadBound(newThreadId: string): Promise<void> {
     if (!newThreadId) return;
-    // Migrate pending node if one was created before threadId was known
+    // Migrate pending node & pending join grant if created before threadId was known
+    const pendingGrant = this.pendingJoinGrants.get(PENDING_THREAD_KEY);
+    if (pendingGrant) {
+      this.pendingJoinGrants.delete(PENDING_THREAD_KEY);
+      if (!this.pendingJoinGrants.has(newThreadId)) {
+        this.pendingJoinGrants.set(newThreadId, pendingGrant);
+      }
+    }
     const pending = this.nodes.get(PENDING_THREAD_KEY);
     if (pending) {
       this.nodes.delete(PENDING_THREAD_KEY);
@@ -187,6 +203,7 @@ export class CodexP2PManager {
     const prev = this.lastBoundThreadId;
     this.lastBoundThreadId = newThreadId;
     if (prev && prev !== newThreadId) {
+      this.pendingJoinGrants.delete(prev);
       const prevNode = this.nodes.get(prev);
       if (prevNode) {
         this.nodes.delete(prev);
@@ -208,6 +225,43 @@ export class CodexP2PManager {
         );
       }
     }
+  }
+
+  /** Record a human-typed `/abg join <room> ... --full-trust|--trust|--mode` grant bound to the current Codex thread. */
+  recordHumanTuiJoinPolicy(expectedRoom: string, policy: InitialRoomPolicy): void {
+    const key = this.activeKey();
+    this.pendingJoinGrants.set(key, {
+      expectedRoom: normalizeRoomName(expectedRoom),
+      policy,
+      issuedAt: Date.now(),
+    });
+    this.deps.log(`[CodexP2P:${key}] Recorded human TUI join policy for room="${expectedRoom}" (mode=${policy.mode ?? "observe"})`);
+  }
+
+  private consumePendingTuiJoinPolicy(
+    key: string,
+    targetRoom: string,
+  ): { policy?: InitialRoomPolicy; warning?: string } {
+    const pending = this.pendingJoinGrants.get(key);
+    if (!pending) return {};
+    this.pendingJoinGrants.delete(key);
+    if (Date.now() - pending.issuedAt > JOIN_TUI_GRANT_TTL_MS) {
+      return {
+        warning: `⚠️ 进房附带的授权已超过 ${Math.round(JOIN_TUI_GRANT_TTL_MS / 1000)}s 有效期，本次已按 observe 加入`,
+      };
+    }
+    let normalized = targetRoom;
+    try {
+      normalized = normalizeRoomName(targetRoom);
+    } catch {
+      /* keep raw */
+    }
+    if (pending.expectedRoom !== normalized) {
+      return {
+        warning: `⚠️ 进房授权目标房间「${pending.expectedRoom}」与实际加入房间「${normalized}」不一致，授权未生效`,
+      };
+    }
+    return { policy: pending.policy };
   }
 
   /** Apply a human-authorized mode grant intercepted directly from TUI input (Contract #1). */
@@ -248,9 +302,32 @@ export class CodexP2PManager {
       const key = this.activeKey();
       switch (action.action) {
         case "join": {
+          // Contract #1: reject trust/full-trust in initialPolicy unless authorized via human grant channel
+          if (initialPolicyRequiresGrant(action.options.initialPolicy) && !opts.allowGrant) {
+            return {
+              ok: false,
+              error:
+                "安全策略拒绝在普通通道提权进房：请直接在 Codex 输入框输入 `/abg join <房间名> ... --full-trust` 或执行 `abg p2p-grant join ...`",
+            };
+          }
+          const consumed = action.options.initialPolicy
+            ? {}
+            : this.consumePendingTuiJoinPolicy(key, action.options.room);
+          const mergedOptions: JoinRoomOptions = consumed.policy
+            ? { ...action.options, initialPolicy: consumed.policy }
+            : action.options;
           const node = this.getOrCreateNode(key);
           this.deps.onClearPending?.();
-          const res = await node.join(action.options);
+          const res = await node.join(mergedOptions);
+          if (consumed.warning) {
+            return {
+              ok: true,
+              data: {
+                ...res,
+                policy: { ...res.policy, summary: `${res.policy.summary}（${consumed.warning}）` },
+              },
+            };
+          }
           return { ok: true, data: res };
         }
         case "leave": {

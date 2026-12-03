@@ -2,6 +2,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { normalizeRoomName, sanitizeInline } from "./protocol";
+import { initialPolicyRequiresGrant, type InitialRoomPolicy, type SessionAuthMode } from "./session-policy";
 
 export interface ModeCommandGrant {
   id: string;
@@ -10,6 +12,20 @@ export interface ModeCommandGrant {
   issuedAt: number;
   cwd: string;
 }
+
+export interface JoinPolicyGrant {
+  id: string;
+  kind: "join";
+  expectedRoom: string;
+  policy: InitialRoomPolicy;
+  issuedAt: number;
+  cwd: string;
+  sessionId?: string;
+}
+
+const MODE_GRANT_TTL_MS = 30_000;
+const JOIN_GRANT_TTL_MS = 120_000;
+const MAX_POLICY_PEERS = 32;
 
 /**
  * Shared sandbox-friendly temp root for P2P runtime metadata (`/tmp/abg-p2p-<uid>` on POSIX).
@@ -49,6 +65,193 @@ export function parseHumanModeCommand(prompt: string): Omit<ModeCommandGrant, "i
   return null;
 }
 
+export interface ParsedJoinCliArgs {
+  room: string;
+  key?: string;
+  keyStdin: boolean;
+  isPublic: boolean;
+  peer?: string;
+  name?: string;
+  initialPolicy?: InitialRoomPolicy;
+}
+
+function splitPeerIdList(raw: string, out: Set<string>, flagName: string): void {
+  const items = raw
+    .split(",")
+    .map((s) => sanitizeInline(s, 120))
+    .filter(Boolean);
+  if (items.length === 0) {
+    throw new Error(`${flagName} 需要至少一个有效的 peerId`);
+  }
+  for (const id of items) {
+    if (out.size >= MAX_POLICY_PEERS && !out.has(id)) {
+      throw new Error(`${flagName} 最多指定 ${MAX_POLICY_PEERS} 个 peerId`);
+    }
+    out.add(id);
+  }
+}
+
+/**
+ * Strictly parse `join` CLI arguments, merging and validating receive/trust flags.
+ * Throws loudly on unknown flags or conflicting policy combinations (never silently downgrades).
+ */
+export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
+  let room = "";
+  let key: string | undefined;
+  let keyStdin = false;
+  let isPublic = false;
+  let peer: string | undefined;
+  let name: string | undefined;
+
+  let explicitMode: SessionAuthMode | undefined;
+  const watchedSet = new Set<string>();
+  const trustedSet = new Set<string>();
+
+  const setExclusiveMode = (next: SessionAuthMode) => {
+    if (explicitMode && explicitMode !== next) {
+      throw new Error(`参数冲突：不能同时指定 ${explicitMode} 和 ${next}`);
+    }
+    explicitMode = next;
+  };
+
+  const requireValue = (flag: string, val: string | undefined): string => {
+    if (!val || val.startsWith("-")) {
+      throw new Error(`参数 ${flag} 缺少取值`);
+    }
+    return val;
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--key") key = requireValue("--key", args[++i]);
+    else if (a.startsWith("--key=")) key = requireValue("--key", a.slice("--key=".length));
+    else if (a === "--key-stdin") keyStdin = true;
+    else if (a === "--public") isPublic = true;
+    else if (a === "--lock") isPublic = false;
+    else if (a === "--peer") peer = requireValue("--peer", args[++i]);
+    else if (a.startsWith("--peer=")) peer = requireValue("--peer", a.slice("--peer=".length));
+    else if (a === "--name") name = requireValue("--name", args[++i]);
+    else if (a.startsWith("--name=")) name = requireValue("--name", a.slice("--name=".length));
+    else if (a === "--full-trust") setExclusiveMode("full-trust");
+    else if (a === "--observe") setExclusiveMode("observe");
+    else if (a === "--mention") setExclusiveMode("mention");
+    else if (a === "--silent") setExclusiveMode("silent");
+    else if (a === "--mode") {
+      const m = requireValue("--mode", args[++i]).toLowerCase();
+      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "trust" || m === "full-trust") {
+        setExclusiveMode(m);
+      } else {
+        throw new Error(`未知模式 --mode ${m}（支持 observe | watch | mention | silent | trust | full-trust）`);
+      }
+    } else if (a.startsWith("--mode=")) {
+      const m = requireValue("--mode", a.slice("--mode=".length)).toLowerCase();
+      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "trust" || m === "full-trust") {
+        setExclusiveMode(m);
+      } else {
+        throw new Error(`未知模式 --mode=${m}（支持 observe | watch | mention | silent | trust | full-trust）`);
+      }
+    } else if (a === "--trust") {
+      splitPeerIdList(requireValue("--trust", args[++i]), trustedSet, "--trust");
+    } else if (a.startsWith("--trust=")) {
+      splitPeerIdList(requireValue("--trust", a.slice("--trust=".length)), trustedSet, "--trust");
+    } else if (a === "--watch") {
+      splitPeerIdList(requireValue("--watch", args[++i]), watchedSet, "--watch");
+    } else if (a.startsWith("--watch=")) {
+      splitPeerIdList(requireValue("--watch", a.slice("--watch=".length)), watchedSet, "--watch");
+    } else if (a.startsWith("-")) {
+      throw new Error(`未知 join 参数：${a}`);
+    } else if (!room) {
+      room = a;
+    } else {
+      throw new Error(`多余的位置参数：${a}`);
+    }
+  }
+
+  // Validate policy consistency (never silently override conflicting flags)
+  if (explicitMode === "full-trust" && trustedSet.size > 0) {
+    throw new Error("参数冲突：--full-trust 已信任全房成员，不能同时指定 --trust");
+  }
+  if ((explicitMode === "silent" || explicitMode === "mention") && watchedSet.size > 0) {
+    throw new Error(`参数冲突：--${explicitMode} 不能同时指定 --watch`);
+  }
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch") && trustedSet.size > 0) {
+    throw new Error(`参数冲突：只读模式 ${explicitMode} 不能同时指定 --trust`);
+  }
+  if (explicitMode === "trust" && trustedSet.size === 0) {
+    throw new Error("指定 --mode trust 时必须同时提供 --trust <peerId,...>");
+  }
+  if (explicitMode === "watch" && watchedSet.size === 0) {
+    throw new Error("指定 --mode watch 时必须同时提供 --watch <peerId,...>");
+  }
+
+  let initialPolicy: InitialRoomPolicy | undefined;
+  if (explicitMode || watchedSet.size > 0 || trustedSet.size > 0) {
+    const resolvedMode: SessionAuthMode =
+      explicitMode ?? (trustedSet.size > 0 ? "trust" : watchedSet.size > 0 ? "watch" : "observe");
+    initialPolicy = {
+      mode: resolvedMode,
+      ...(watchedSet.size > 0 ? { watchedPeers: [...watchedSet] } : {}),
+      ...(trustedSet.size > 0 ? { trustedPeers: [...trustedSet] } : {}),
+    };
+  }
+
+  return { room, key, keyStdin, isPublic, peer, name, initialPolicy };
+}
+
+function tokenizeSimpleShell(rest: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * Strictly anchored parser for a human-typed `/abg join <room> ...` prompt that carries
+ * receive/trust flags (used by Claude UserPromptSubmit hook and Codex TUI interceptor).
+ * Anchored with `^...$` so pasted text containing an embedded join line NEVER triggers.
+ */
+export function parseHumanJoinPolicyCommand(
+  prompt: string,
+): { expectedRoom: string; policy: InitialRoomPolicy; requiresGrant: boolean } | null {
+  const trimmed = String(prompt ?? "").trim();
+  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
+  if (!m) return null;
+  try {
+    const tokens = tokenizeSimpleShell(m[1]!);
+    const parsed = parseJoinCliArgs(tokens);
+    if (!parsed.room || !parsed.initialPolicy) return null;
+    const expectedRoom = normalizeRoomName(parsed.room);
+    return {
+      expectedRoom,
+      policy: parsed.initialPolicy,
+      requiresGrant: initialPolicyRequiresGrant(parsed.initialPolicy),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function p2pModeGrantDir(): string {
   return join(p2pRuntimeRoot(), "mode-grants");
 }
@@ -56,6 +259,11 @@ export function p2pModeGrantDir(): string {
 export function modeGrantPathForCwd(cwd: string, dir = p2pModeGrantDir()): string {
   const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
   return join(dir, `${hash}.json`);
+}
+
+export function joinGrantPathForCwd(cwd: string, dir = p2pModeGrantDir()): string {
+  const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+  return join(dir, `join-${hash}.json`);
 }
 
 export function writeHumanModeGrant(grant: ModeCommandGrant, dir = p2pModeGrantDir()): string {
@@ -85,7 +293,7 @@ export function consumeHumanModeGrant(cwd: string, dir = p2pModeGrantDir()): Mod
     if (
       typeof parsed.id !== "string" ||
       typeof parsed.issuedAt !== "number" ||
-      Date.now() - parsed.issuedAt > 30_000
+      Date.now() - parsed.issuedAt > MODE_GRANT_TTL_MS
     ) {
       return null;
     }
@@ -115,5 +323,93 @@ export function consumeHumanModeGrant(cwd: string, dir = p2pModeGrantDir()): Mod
       /* ignore */
     }
     return null;
+  }
+}
+
+export function writeHumanJoinPolicyGrant(grant: JoinPolicyGrant, dir = p2pModeGrantDir()): string {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* ignore on win32 */
+  }
+  const file = joinGrantPathForCwd(grant.cwd, dir);
+  writeFileSync(file, JSON.stringify(grant), { encoding: "utf-8", mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return file;
+}
+
+/**
+ * Consume a pending human-issued join policy grant for `cwd` + `expectedRoom` (one-shot, 120s TTL).
+ * Returns `{ grant, warning? }` so expired or room-mismatched grants surface an explicit notice
+ * instead of silently downgrading to observe.
+ */
+export function consumeHumanJoinPolicyGrant(
+  cwd: string,
+  targetRoom: string,
+  opts: { dir?: string; sessionId?: string } = {},
+): { grant: JoinPolicyGrant | null; warning?: string } {
+  const dir = opts.dir ?? p2pModeGrantDir();
+  const file = joinGrantPathForCwd(cwd, dir);
+  if (!existsSync(file)) return { grant: null };
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf-8")) as Partial<JoinPolicyGrant>;
+    rmSync(file, { force: true });
+    if (
+      parsed.kind !== "join" ||
+      typeof parsed.id !== "string" ||
+      typeof parsed.expectedRoom !== "string" ||
+      typeof parsed.issuedAt !== "number" ||
+      !parsed.policy ||
+      typeof parsed.policy !== "object"
+    ) {
+      return { grant: null };
+    }
+    if (Date.now() - parsed.issuedAt > JOIN_GRANT_TTL_MS) {
+      return {
+        grant: null,
+        warning: `⚠️ 进房附带的授权已超过 ${Math.round(JOIN_GRANT_TTL_MS / 1000)}s 有效期，本次已按默认 observe 模式加入（请重新执行授权命令）`,
+      };
+    }
+    if (opts.sessionId && parsed.sessionId && parsed.sessionId !== opts.sessionId) {
+      return {
+        grant: null,
+        warning: "⚠️ 进房授权属于当前目录的另一会话，未应用于本会话（本次按默认 observe 模式加入）",
+      };
+    }
+    let normalizedTarget = targetRoom;
+    try {
+      normalizedTarget = normalizeRoomName(targetRoom);
+    } catch {
+      /* compare raw */
+    }
+    if (parsed.expectedRoom !== normalizedTarget) {
+      return {
+        grant: null,
+        warning: `⚠️ 进房授权目标房间「${parsed.expectedRoom}」与实际加入房间「${normalizedTarget}」不一致，授权未生效（已按 observe 模式加入）`,
+      };
+    }
+    return {
+      grant: {
+        id: parsed.id,
+        kind: "join",
+        expectedRoom: parsed.expectedRoom,
+        policy: parsed.policy,
+        issuedAt: parsed.issuedAt,
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd,
+        ...(typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}),
+      },
+    };
+  } catch {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      /* ignore */
+    }
+    return { grant: null };
   }
 }

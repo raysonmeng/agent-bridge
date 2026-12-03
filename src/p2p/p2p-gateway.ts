@@ -15,7 +15,7 @@ import {
   type GatewayProxyRegistration,
 } from "./port-router";
 import { listAllRoomSnapshots, defaultSnapshotDir } from "./room-snapshot";
-import { formatInboxItemLine, formatModeSummary, type InboxItem } from "./session-policy";
+import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant, type InboxItem } from "./session-policy";
 import { p2pRuntimeRoot } from "./mode-grant";
 import type { P2PControlAction } from "./p2p-daemon";
 import type { P2PAgentType } from "./protocol";
@@ -699,6 +699,21 @@ export class P2PGatewayServer {
 
       switch (body.action) {
         case "join": {
+          // Contract #1: any initialPolicy that elevates execution trust (`trust` / `full-trust`)
+          // MUST arrive via the dedicated human-approval grant channel header.
+          if (initialPolicyRequiresGrant(body.options?.initialPolicy)) {
+            if (req.headers.get("x-abg-grant-channel") !== "p2p-grant") {
+              if (isNewSession) this.sessions.delete(sessionKey);
+              return Response.json(
+                {
+                  ok: false,
+                  error:
+                    "安全策略拒绝在普通通道提权进房：请改用人工审批单命令 `abg p2p-grant join <房间名> ... --full-trust`（或 --trust <peerId>）",
+                },
+                { status: 403 },
+              );
+            }
+          }
           node.setSessionToken(sess.sessionToken);
           try {
             const res = await node.join(body.options);

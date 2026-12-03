@@ -24,8 +24,8 @@ import {
 import type { ControlClientIdentity } from "./control-protocol";
 import type { BridgeMessage } from "./types";
 import { P2PRoomNode, type P2PMessageEvent } from "./p2p/p2p-room-node";
-import { consumeHumanModeGrant } from "./p2p/mode-grant";
-import { formatModeSummary } from "./p2p/session-policy";
+import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant } from "./p2p/mode-grant";
+import { formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
 
 const originalEnv = { ...process.env };
 const localSessionId = randomUUID();
@@ -237,7 +237,21 @@ modeGrantPoller.unref();
 claude.setP2PRoomHandler({
   join: async (options) => {
     applyPendingHumanModeGrant();
-    return p2pNode.join(options);
+    // Never let model-supplied MCP args elevate execution trust; only human-typed `/abg join`
+    // captured by the UserPromptSubmit hook (join-<hash>.json) may supply trust/full-trust.
+    if (initialPolicyRequiresGrant(options.initialPolicy)) {
+      throw new Error("安全策略拒绝：不能通过模型工具参数直接提权，请在聊天框直接输入 `/abg join <房名> ... --full-trust`");
+    }
+    const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
+      sessionId: explicitClaudeSessionId || undefined,
+    });
+    const mergedOptions = consumed.grant ? { ...options, initialPolicy: consumed.grant.policy } : options;
+    const res = await p2pNode.join(mergedOptions);
+    if (consumed.warning) {
+      log(`[P2P] ${consumed.warning}`);
+      return { ...res, policy: { ...res.policy, summary: `${res.policy.summary}（${consumed.warning}）` } };
+    }
+    return res;
   },
   leave: async () => p2pNode.leave(),
   invite: () => p2pNode.getInviteInfo("/abg"),

@@ -20,6 +20,24 @@ export type SafeReceiveModeAction =
   | { mode: "watch"; peerId: string }
   | { mode: "unwatch"; peerId: string };
 
+/**
+ * Initial policy applied atomically when joining/declaring a room in a single command.
+ * Any option that elevates execution trust (`full-trust` or non-empty `trustedPeers`)
+ * MUST only be honored over a human-authorized grant channel (Contract #1).
+ */
+export interface InitialRoomPolicy {
+  mode?: SessionAuthMode;
+  watchedPeers?: string[];
+  trustedPeers?: string[];
+}
+
+export function initialPolicyRequiresGrant(policy?: InitialRoomPolicy | null): boolean {
+  if (!policy) return false;
+  if (policy.mode === "full-trust" || policy.mode === "trust") return true;
+  if (Array.isArray(policy.trustedPeers) && policy.trustedPeers.length > 0) return true;
+  return false;
+}
+
 export interface InboxItem {
   messageId: string;
   roomId: string;
@@ -213,6 +231,39 @@ export class SessionPolicy {
   clearInbox(): void {
     this.inbox.length = 0;
     this.wakeTimestamps.clear();
+  }
+
+  /** Apply an initial join policy atomically before any remote peer messages arrive. */
+  applyInitialPolicy(initial: InitialRoomPolicy): void {
+    this.trustedPeers.clear();
+    this.watchedPeers.clear();
+    this.mode = "observe";
+
+    if (initial.mode === "silent") {
+      this.setSilent();
+    } else if (initial.mode === "mention") {
+      this.setMention();
+    } else if (initial.mode === "observe") {
+      this.setObserve();
+    }
+
+    for (const p of initial.watchedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean) this.watchPeer(clean);
+    }
+
+    for (const p of initial.trustedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean) this.grantTrust(clean);
+    }
+
+    if (initial.mode === "full-trust") {
+      this.setFullTrust();
+    } else if (initial.mode === "trust" && this.trustedPeers.size === 0) {
+      throw new Error("指定 --mode trust 时必须同时提供 --trust <peerId,...>");
+    } else if (initial.mode === "watch" && this.watchedPeers.size === 0) {
+      throw new Error("指定 --mode watch 时必须同时提供 --watch <peerId,...>");
+    }
   }
 
   /** Restore persisted mode, watch/trust lists, and recent inbox after restart. */

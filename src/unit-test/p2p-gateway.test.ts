@@ -815,4 +815,51 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(a.unpinPeerIdentity(resB.peerId)).toBe(true);
     expect(a.unpinPeerIdentity(resB.peerId)).toBe(false);
   });
+
+  test("single-command join with initialPolicy: blocks ungranted trust elevation (403) and applies full-trust atomically via grant channel", async () => {
+    const runtimeRoot = mkTemp("abg-onecmd-rt-");
+    const snapshotDir = mkTemp("abg-onecmd-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    // 1. Receive-only initialPolicy (`silent`) succeeds over normal channel without grant header
+    const silentJoin = await gwControl(gw, "agy:one-silent", {
+      action: "join",
+      options: { room: "one-cmd-room", public: true, initialPolicy: { mode: "silent" } },
+    });
+    expect(silentJoin.ok).toBe(true);
+    expect((silentJoin.data as any).policy.mode).toBe("silent");
+
+    // 2. Execution-trust initialPolicy (`full-trust`) without grantChannel MUST be rejected (403)
+    const deniedJoin = await gwControl(gw, "agy:one-denied", {
+      action: "join",
+      options: { room: "one-cmd-room", public: true, initialPolicy: { mode: "full-trust" } },
+    });
+    expect(deniedJoin.ok).toBe(false);
+    expect(deniedJoin.error).toContain("安全策略拒绝");
+
+    // 3. Single-command join with `full-trust` via grantChannel succeeds atomically & persists to snapshot
+    const grantedJoin = await gwControl(
+      gw,
+      "agy:one-trusted",
+      {
+        action: "join",
+        options: { room: "one-cmd-room", public: true, initialPolicy: { mode: "full-trust" } },
+      },
+      { grantChannel: true },
+    );
+    expect(grantedJoin.ok).toBe(true);
+    expect((grantedJoin.data as any).policy.mode).toBe("full-trust");
+    const snap = loadRoomSnapshot("agy:one-trusted", { dir: snapshotDir });
+    expect(snap?.policy.mode).toBe("full-trust");
+  });
 });

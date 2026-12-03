@@ -14138,6 +14138,15 @@ function formatInviteCommand(opts) {
 }
 
 // src/p2p/session-policy.ts
+function initialPolicyRequiresGrant(policy) {
+  if (!policy)
+    return false;
+  if (policy.mode === "full-trust" || policy.mode === "trust")
+    return true;
+  if (Array.isArray(policy.trustedPeers) && policy.trustedPeers.length > 0)
+    return true;
+  return false;
+}
 var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]";
 var P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]";
 var MAX_INBOX_ITEMS = 100;
@@ -14269,6 +14278,35 @@ class SessionPolicy {
     this.inbox.length = 0;
     this.wakeTimestamps.clear();
   }
+  applyInitialPolicy(initial) {
+    this.trustedPeers.clear();
+    this.watchedPeers.clear();
+    this.mode = "observe";
+    if (initial.mode === "silent") {
+      this.setSilent();
+    } else if (initial.mode === "mention") {
+      this.setMention();
+    } else if (initial.mode === "observe") {
+      this.setObserve();
+    }
+    for (const p of initial.watchedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean)
+        this.watchPeer(clean);
+    }
+    for (const p of initial.trustedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean)
+        this.grantTrust(clean);
+    }
+    if (initial.mode === "full-trust") {
+      this.setFullTrust();
+    } else if (initial.mode === "trust" && this.trustedPeers.size === 0) {
+      throw new Error("\u6307\u5B9A --mode trust \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --trust <peerId,...>");
+    } else if (initial.mode === "watch" && this.watchedPeers.size === 0) {
+      throw new Error("\u6307\u5B9A --mode watch \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --watch <peerId,...>");
+    }
+  }
   restoreState(state) {
     this.mode = state.mode;
     this.watchedPeers.clear();
@@ -14387,6 +14425,8 @@ import { chmodSync, existsSync as existsSync3, mkdirSync as mkdirSync2, readFile
 import { tmpdir } from "os";
 import { join as join2 } from "path";
 import { createHash } from "crypto";
+var MODE_GRANT_TTL_MS = 30000;
+var JOIN_GRANT_TTL_MS = 120000;
 function p2pRuntimeRoot() {
   const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
   if (override)
@@ -14404,6 +14444,10 @@ function modeGrantPathForCwd(cwd, dir = p2pModeGrantDir()) {
   const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
   return join2(dir, `${hash}.json`);
 }
+function joinGrantPathForCwd(cwd, dir = p2pModeGrantDir()) {
+  const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+  return join2(dir, `join-${hash}.json`);
+}
 function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir()) {
   const file = modeGrantPathForCwd(cwd, dir);
   if (!existsSync3(file))
@@ -14411,7 +14455,7 @@ function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir()) {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8"));
     rmSync(file, { force: true });
-    if (typeof parsed.id !== "string" || typeof parsed.issuedAt !== "number" || Date.now() - parsed.issuedAt > 30000) {
+    if (typeof parsed.id !== "string" || typeof parsed.issuedAt !== "number" || Date.now() - parsed.issuedAt > MODE_GRANT_TTL_MS) {
       return null;
     }
     if (parsed.action === "silent" || parsed.action === "mention" || parsed.action === "watch" || parsed.action === "unwatch" || parsed.action === "observe" || parsed.action === "trust" || parsed.action === "untrust" || parsed.action === "full-trust") {
@@ -14429,6 +14473,57 @@ function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir()) {
       rmSync(file, { force: true });
     } catch {}
     return null;
+  }
+}
+function consumeHumanJoinPolicyGrant(cwd, targetRoom, opts = {}) {
+  const dir = opts.dir ?? p2pModeGrantDir();
+  const file = joinGrantPathForCwd(cwd, dir);
+  if (!existsSync3(file))
+    return { grant: null };
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf-8"));
+    rmSync(file, { force: true });
+    if (parsed.kind !== "join" || typeof parsed.id !== "string" || typeof parsed.expectedRoom !== "string" || typeof parsed.issuedAt !== "number" || !parsed.policy || typeof parsed.policy !== "object") {
+      return { grant: null };
+    }
+    if (Date.now() - parsed.issuedAt > JOIN_GRANT_TTL_MS) {
+      return {
+        grant: null,
+        warning: `\u26A0\uFE0F \u8FDB\u623F\u9644\u5E26\u7684\u6388\u6743\u5DF2\u8D85\u8FC7 ${Math.round(JOIN_GRANT_TTL_MS / 1000)}s \u6709\u6548\u671F\uFF0C\u672C\u6B21\u5DF2\u6309\u9ED8\u8BA4 observe \u6A21\u5F0F\u52A0\u5165\uFF08\u8BF7\u91CD\u65B0\u6267\u884C\u6388\u6743\u547D\u4EE4\uFF09`
+      };
+    }
+    if (opts.sessionId && parsed.sessionId && parsed.sessionId !== opts.sessionId) {
+      return {
+        grant: null,
+        warning: "\u26A0\uFE0F \u8FDB\u623F\u6388\u6743\u5C5E\u4E8E\u5F53\u524D\u76EE\u5F55\u7684\u53E6\u4E00\u4F1A\u8BDD\uFF0C\u672A\u5E94\u7528\u4E8E\u672C\u4F1A\u8BDD\uFF08\u672C\u6B21\u6309\u9ED8\u8BA4 observe \u6A21\u5F0F\u52A0\u5165\uFF09"
+      };
+    }
+    let normalizedTarget = targetRoom;
+    try {
+      normalizedTarget = normalizeRoomName(targetRoom);
+    } catch {}
+    if (parsed.expectedRoom !== normalizedTarget) {
+      return {
+        grant: null,
+        warning: `\u26A0\uFE0F \u8FDB\u623F\u6388\u6743\u76EE\u6807\u623F\u95F4\u300C${parsed.expectedRoom}\u300D\u4E0E\u5B9E\u9645\u52A0\u5165\u623F\u95F4\u300C${normalizedTarget}\u300D\u4E0D\u4E00\u81F4\uFF0C\u6388\u6743\u672A\u751F\u6548\uFF08\u5DF2\u6309 observe \u6A21\u5F0F\u52A0\u5165\uFF09`
+      };
+    }
+    return {
+      grant: {
+        id: parsed.id,
+        kind: "join",
+        expectedRoom: parsed.expectedRoom,
+        policy: parsed.policy,
+        issuedAt: parsed.issuedAt,
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd,
+        ...typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}
+      }
+    };
+  } catch {
+    try {
+      rmSync(file, { force: true });
+    } catch {}
+    return { grant: null };
   }
 }
 
@@ -15592,10 +15687,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9b7c28f", "source"),
+  commit: defineString("426f93a", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("5cce08d9bc86", "source")
+  codeHash: defineString("26e853e9c30a", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -18219,6 +18314,7 @@ class P2PRoomNode extends EventEmitter3 {
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
+    const policySnap = this.policy.snapshot();
     return {
       roomId: snap.roomId,
       peerId: snap.peerId,
@@ -18229,7 +18325,13 @@ class P2PRoomNode extends EventEmitter3 {
       discoveredLocal,
       endpoints,
       peers,
-      inviteCommand
+      inviteCommand,
+      policy: {
+        mode: policySnap.mode,
+        watchedPeers: policySnap.watchedPeers,
+        trustedPeers: policySnap.trustedPeers,
+        summary: formatModeSummary(this.policy)
+      }
     };
   }
   async joinInternal(options) {
@@ -18286,6 +18388,11 @@ class P2PRoomNode extends EventEmitter3 {
     const peerId = generatePeerId(this.opts.agentType, customName);
     const displayName = defaultDisplayName(this.opts.agentType, customName);
     const epoch = ++this.roomEpoch;
+    if (options.initialPolicy) {
+      this.policy.applyInitialPolicy(options.initialPolicy);
+    } else {
+      this.policy.setObserve();
+    }
     const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
     this.roomId = roomId;
     this.roomKey = key;
@@ -18317,10 +18424,11 @@ class P2PRoomNode extends EventEmitter3 {
       this.registerLocalIndex(loopbackUrl);
     }
     this.startHeartbeat();
-    this.persistSnapshotNow();
+    this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
     this.emit("roomJoined", { roomId, peerId, locked, created: !joiningExisting });
+    const policySnap = this.policy.snapshot();
     return {
       roomId,
       peerId,
@@ -18331,7 +18439,13 @@ class P2PRoomNode extends EventEmitter3 {
       discoveredLocal,
       endpoints,
       peers,
-      inviteCommand
+      inviteCommand,
+      policy: {
+        mode: policySnap.mode,
+        watchedPeers: policySnap.watchedPeers,
+        trustedPeers: policySnap.trustedPeers,
+        summary: formatModeSummary(this.policy)
+      }
     };
   }
   async leaveInternal(opts = { explicit: true }) {
@@ -19689,7 +19803,19 @@ modeGrantPoller.unref();
 claude.setP2PRoomHandler({
   join: async (options) => {
     applyPendingHumanModeGrant();
-    return p2pNode.join(options);
+    if (initialPolicyRequiresGrant(options.initialPolicy)) {
+      throw new Error("\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\uFF1A\u4E0D\u80FD\u901A\u8FC7\u6A21\u578B\u5DE5\u5177\u53C2\u6570\u76F4\u63A5\u63D0\u6743\uFF0C\u8BF7\u5728\u804A\u5929\u6846\u76F4\u63A5\u8F93\u5165 `/abg join <\u623F\u540D> ... --full-trust`");
+    }
+    const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
+      sessionId: explicitClaudeSessionId || undefined
+    });
+    const mergedOptions = consumed.grant ? { ...options, initialPolicy: consumed.grant.policy } : options;
+    const res = await p2pNode.join(mergedOptions);
+    if (consumed.warning) {
+      log(`[P2P] ${consumed.warning}`);
+      return { ...res, policy: { ...res.policy, summary: `${res.policy.summary}\uFF08${consumed.warning}\uFF09` } };
+    }
+    return res;
   },
   leave: async () => p2pNode.leave(),
   invite: () => p2pNode.getInviteInfo("/abg"),

@@ -62,7 +62,7 @@ import { RoomManager } from "./room-manager";
 import { LocalChatHub } from "./local-chat";
 import { CodexRoomInbox, CODEX_LOCAL_TOOLS, roomToolResult } from "./codex-room";
 import { CODEX_P2P_TOOLS, CODEX_P2P_TOOL_NAMES, CodexP2PManager } from "./p2p/codex-p2p-manager";
-import { parseHumanModeCommand } from "./p2p/mode-grant";
+import { parseHumanJoinPolicyCommand, parseHumanModeCommand } from "./p2p/mode-grant";
 import type { P2PControlAction } from "./p2p/p2p-daemon";
 
 const stateDir = new StateDirResolver();
@@ -2103,8 +2103,14 @@ const codexP2P = new CodexP2PManager({
 
 codex.on("tuiUserText", (text: string) => {
   const grant = parseHumanModeCommand(text);
-  if (!grant) return;
-  codexP2P.applyHumanTuiMode(grant);
+  if (grant) {
+    codexP2P.applyHumanTuiMode(grant);
+    return;
+  }
+  const joinPolicy = parseHumanJoinPolicyCommand(text);
+  if (joinPolicy) {
+    codexP2P.recordHumanTuiJoinPolicy(joinPolicy.expectedRoom, joinPolicy.policy);
+  }
 });
 
 codex.configureRoomTools(

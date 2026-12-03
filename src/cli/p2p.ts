@@ -2,7 +2,8 @@ import { resolve as resolvePath } from "node:path";
 import type { P2PControlAction, P2PControlResponse } from "../p2p/p2p-daemon";
 import type { InviteInfo, JoinRoomResult, RoomStatusSnapshot } from "../p2p/p2p-room-node";
 import { listLiveLocalRooms } from "../p2p/local-index";
-import { formatInboxItemLine, type InboxItem } from "../p2p/session-policy";
+import { formatInboxItemLine, initialPolicyRequiresGrant, type InboxItem } from "../p2p/session-policy";
+import { parseJoinCliArgs } from "../p2p/mode-grant";
 import { ensureGatewayRunning, getLiveGateway, listGatewayRooms } from "../p2p/gateway-client";
 import { readGatewayRecord, type GatewayRecord } from "../p2p/port-router";
 import {
@@ -329,20 +330,120 @@ async function dispatchControl(
 
 function printP2PUsage(): void {
   console.log(`用法（Session 级无房主 P2P 房间）：
-  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <ws://ip:port,...>] [--name <昵称>]
+  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <ws://ip:port,...>] [--name <昵称>] [--mode <observe|watch|mention|silent>] [--watch <peerId,...>] [--observe|--mention|--silent]
   abg p2p rooms
   abg p2p invite
   abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
   abg p2p inbox [条数]
   abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
+  abg p2p gateway [status | start | stop | install | uninstall]
   abg p2p leave
 
-安全执行授权提升（仅人类审批通道）：
+安全执行授权提升（仅人类审批通道，请勿设为 Always Allow）：
+  abg p2p-grant join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] --full-trust
+  abg p2p-grant join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] --trust <peerId,...>
   abg p2p-grant trust <peerId>
   abg p2p-grant untrust <peerId>
   abg p2p-grant full-trust
+  abg p2p-grant unpin <peerId>
   abg p2p-grant observe | watch <peerId> | unwatch <peerId> | mention | silent`);
+}
+
+async function executeJoinSubcommand(params: {
+  args: string[];
+  pairFlag?: string;
+  sessionFlag?: string;
+  jsonOutput: boolean;
+  grantChannel: boolean;
+}): Promise<void> {
+  let parsed;
+  try {
+    parsed = parseJoinCliArgs(params.args);
+  } catch (err: any) {
+    const msg = err?.message ?? String(err);
+    if (params.jsonOutput) {
+      console.log(JSON.stringify({ ok: false, error: msg }));
+    } else {
+      console.error(`❌ 参数错误：${msg}`);
+    }
+    process.exitCode = 1;
+    return;
+  }
+
+  let key = parsed.key;
+  if (parsed.keyStdin) key = await readKeyFromStdin();
+  if (!parsed.room) {
+    const msg = "缺少房间名称：abg p2p join <房间名> [--key <密钥> | --public] [--peer <url,...>]";
+    if (params.jsonOutput) console.log(JSON.stringify({ ok: false, error: msg }));
+    else console.error(msg);
+    process.exitCode = 1;
+    return;
+  }
+
+  // Contract #1: fail loudly if execution-trust flags were passed to normal `abg p2p join`
+  if (!params.grantChannel && initialPolicyRequiresGrant(parsed.initialPolicy)) {
+    const msg =
+      "⛔ 安全策略拒绝：进房附带 --full-trust / --trust 执行授权必须通过单条人工审批命令执行：`abg p2p-grant join <房间名> ... --full-trust`（或 --trust <peerId>）";
+    if (params.jsonOutput) console.log(JSON.stringify({ ok: false, error: msg }));
+    else console.error(msg);
+    process.exitCode = 1;
+    return;
+  }
+
+  const resp = await dispatchControl(
+    params.pairFlag,
+    params.sessionFlag,
+    {
+      action: "join",
+      options: {
+        room: parsed.room,
+        key,
+        public: parsed.isPublic,
+        peer: parsed.peer,
+        name: parsed.name,
+        ...(parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}),
+      },
+    },
+    { spawnIfMissing: true, grantChannel: params.grantChannel },
+  );
+  if (params.jsonOutput) {
+    console.log(JSON.stringify(resp));
+    if (!resp.ok) process.exitCode = 1;
+    return;
+  }
+  if (!resp.ok || !resp.data) {
+    console.error(`❌ 加入房间失败：${resp.error ?? "未知错误"}`);
+    process.exitCode = 1;
+    return;
+  }
+  const r = resp.data as JoinRoomResult;
+  const how = r.created
+    ? "已声明并创建房间（等待其他人加入）"
+    : r.discoveredLocal
+      ? "已通过本机唯一房间名自动发现并加入"
+      : "已加入房间";
+  console.log(`✅ ${how}：「${r.roomId}」`);
+  const modeSummary =
+    r.policy?.summary ??
+    "observe（默认实时推送让你看见来信，但绝不自动干活；可切 silent / mention / watch <id>，授权干活用 abg p2p-grant）";
+  console.log(`当前模式：${modeSummary}`);
+  if (r.peers && r.peers.length > 0) {
+    console.log(
+      `在线成员（${r.peers.length}）：${r.peers.map((p) => `${p.displayName} (${p.peerId})`).join("、")}`,
+    );
+  }
+  console.log("");
+  console.log(
+    formatInviteCardText({
+      roomId: r.roomId,
+      peerId: r.peerId,
+      locked: r.locked,
+      key: r.key,
+      endpoints: r.endpoints,
+      command: r.inviteCommand,
+    }),
+  );
 }
 
 export async function runP2P(rawArgs: string[]): Promise<void> {
@@ -356,68 +457,13 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "join") {
-    const args = rest.slice(1);
-    let room = "";
-    let key: string | undefined;
-    let keyStdin = false;
-    let isPublic = false;
-    let peer: string | undefined;
-    let name: string | undefined;
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i]!;
-      if (a === "--key") key = args[++i];
-      else if (a.startsWith("--key=")) key = a.slice("--key=".length);
-      else if (a === "--key-stdin") keyStdin = true;
-      else if (a === "--public") isPublic = true;
-      else if (a === "--lock") isPublic = false;
-      else if (a === "--peer") peer = args[++i];
-      else if (a.startsWith("--peer=")) peer = a.slice("--peer=".length);
-      else if (a === "--name") name = args[++i];
-      else if (a.startsWith("--name=")) name = a.slice("--name=".length);
-      else if (!a.startsWith("-") && !room) room = a;
-    }
-    if (keyStdin) key = await readKeyFromStdin();
-    if (!room) {
-      console.error("缺少房间名称：abg p2p join <房间名> [--key <密钥> | --public] [--peer <url,...>]");
-      process.exitCode = 1;
-      return;
-    }
-
-    const resp = await dispatchControl(
+    await executeJoinSubcommand({
+      args: rest.slice(1),
       pairFlag,
       sessionFlag,
-      { action: "join", options: { room, key, public: isPublic, peer, name } },
-      { spawnIfMissing: true },
-    );
-    if (jsonOutput) {
-      console.log(JSON.stringify(resp));
-      if (!resp.ok) process.exitCode = 1;
-      return;
-    }
-    if (!resp.ok || !resp.data) {
-      console.error(`❌ 加入房间失败：${resp.error ?? "未知错误"}`);
-      process.exitCode = 1;
-      return;
-    }
-    const r = resp.data as JoinRoomResult;
-    const how = r.created
-      ? "已声明并创建房间（等待其他人加入）"
-      : r.discoveredLocal
-        ? "已通过本机唯一房间名自动发现并加入"
-        : "已加入房间";
-    console.log(`✅ ${how}：「${r.roomId}」`);
-    console.log(`当前模式：observe（默认实时推送让你看见来信，但绝不自动干活；可切 silent / mention / watch <id>，授权干活用 abg p2p-grant）`);
-    console.log("");
-    console.log(
-      formatInviteCardText({
-        roomId: r.roomId,
-        peerId: r.peerId,
-        locked: r.locked,
-        key: r.key,
-        endpoints: r.endpoints,
-        command: r.inviteCommand,
-      }),
-    );
+      jsonOutput,
+      grantChannel: false,
+    });
     return;
   }
 
@@ -727,7 +773,21 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
   const sub = rest[0];
 
   if (!sub || sub === "--help" || sub === "-h") {
-    console.log("用法：abg p2p-grant observe | trust <peerId> | untrust <peerId> | full-trust");
+    console.log(
+      "用法：abg p2p-grant join <房间名> [--key <密钥>|--public] [--peer <url>] [--name <昵称>] --full-trust|--trust <peerId,...>\n" +
+        "      abg p2p-grant observe | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId>",
+    );
+    return;
+  }
+
+  if (sub === "join") {
+    await executeJoinSubcommand({
+      args: rest.slice(1),
+      pairFlag,
+      sessionFlag,
+      jsonOutput,
+      grantChannel: true,
+    });
     return;
   }
 

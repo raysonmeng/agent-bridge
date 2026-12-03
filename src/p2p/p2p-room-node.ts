@@ -37,7 +37,14 @@ import {
   type PeerIdentityKeypair,
   type PeerInfo,
 } from "./protocol";
-import { SessionPolicy, type InboxItem, type PolicyEvaluation } from "./session-policy";
+import {
+  SessionPolicy,
+  formatModeSummary,
+  type InboxItem,
+  type InitialRoomPolicy,
+  type PolicyEvaluation,
+  type SessionAuthMode,
+} from "./session-policy";
 import {
   discoverLiveLocalRoom,
   removeLocalRoomEntry,
@@ -94,6 +101,11 @@ export interface JoinRoomOptions {
   peer?: string | string[];
   /** Optional custom display name / peer label for this session. */
   name?: string;
+  /**
+   * Optional initial authorization/receive policy applied atomically on join.
+   * Execution elevation (`trust` / `full-trust`) must be gated by the caller's human grant channel.
+   */
+  initialPolicy?: InitialRoomPolicy;
   /** Connection handshake timeout in ms (default 8000). */
   timeoutMs?: number;
 }
@@ -110,6 +122,12 @@ export interface JoinRoomResult {
   endpoints: string[];
   peers: PeerInfo[];
   inviteCommand: string;
+  policy: {
+    mode: SessionAuthMode;
+    watchedPeers: string[];
+    trustedPeers: string[];
+    summary: string;
+  };
 }
 
 export interface SendMessageOptions {
@@ -633,6 +651,7 @@ export class P2PRoomNode extends EventEmitter {
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
+    const policySnap = this.policy.snapshot();
     return {
       roomId: snap.roomId,
       peerId: snap.peerId,
@@ -644,6 +663,12 @@ export class P2PRoomNode extends EventEmitter {
       endpoints,
       peers,
       inviteCommand,
+      policy: {
+        mode: policySnap.mode,
+        watchedPeers: policySnap.watchedPeers,
+        trustedPeers: policySnap.trustedPeers,
+        summary: formatModeSummary(this.policy),
+      },
     };
   }
 
@@ -710,6 +735,14 @@ export class P2PRoomNode extends EventEmitter {
     const displayName = defaultDisplayName(this.opts.agentType, customName);
     const epoch = ++this.roomEpoch;
 
+    // Validate & apply initialPolicy atomically BEFORE binding/dialing so the very first message
+    // and first persisted snapshot reflect the requested mode (failed dial rolls back via leaveInternal).
+    if (options.initialPolicy) {
+      this.policy.applyInitialPolicy(options.initialPolicy);
+    } else {
+      this.policy.setObserve();
+    }
+
     const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
 
     this.roomId = roomId;
@@ -745,11 +778,13 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     this.startHeartbeat();
-    this.persistSnapshotNow();
+    // Ensure initial policy (including trust/full-trust) is durably persisted to disk before reporting join success
+    this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
 
     this.emit("roomJoined", { roomId, peerId, locked, created: !joiningExisting });
+    const policySnap = this.policy.snapshot();
     return {
       roomId,
       peerId,
@@ -761,6 +796,12 @@ export class P2PRoomNode extends EventEmitter {
       endpoints,
       peers,
       inviteCommand,
+      policy: {
+        mode: policySnap.mode,
+        watchedPeers: policySnap.watchedPeers,
+        trustedPeers: policySnap.trustedPeers,
+        summary: formatModeSummary(this.policy),
+      },
     };
   }
 

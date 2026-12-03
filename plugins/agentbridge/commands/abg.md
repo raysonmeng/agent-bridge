@@ -7,7 +7,7 @@ Handle the user's `/abg` P2P room command in the current session.
 
 If the user runs bare `/abg` with no arguments (or `/abg help`), print this concise cheat-sheet immediately without calling any write tool:
 ```text
-/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>]  # 建房(默认加密)或进房
+/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <模式>]  # 建房或进房（可一步带授权）
 /abg rooms                                                                        # 查看本机活跃房间列表
 /abg invite                                                                       # 打印带局域网地址+密钥的邀请卡
 /abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]                  # 发言 / @某人 / @所有人 / 私信
@@ -20,8 +20,8 @@ If the user runs bare `/abg` with no arguments (or `/abg help`), print this conc
 
 Otherwise parse the user's arguments after `/abg`:
 
-- **`join <room> [--key <key> | --public] [--peer <url,...>] [--name <name>]`**:
-  Call `abg_room_join` with the parsed parameters. Display the returned room status and full invite card clearly.
+- **`join <room> [--key <key> | --public] [--peer <url,...>] [--name <name>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <mode>]`**:
+  Call `abg_room_join` with `room`, `key`, `public`, `peer`, `name` (any human-typed `--full-trust` / `--trust` / `--mode` / `--watch` is automatically captured by the `UserPromptSubmit` hook and applied atomically on join). Display the returned room status, effective authorization mode, online peers, and full invite card clearly.
 - **`rooms`** or **`list`**:
   Call `abg_room_rooms` to list active local rooms on this machine.
 - **`invite`**:

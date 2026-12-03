@@ -8,7 +8,7 @@ import {
   sendAntigravityMessage,
 } from "../antigravity-transport";
 import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent } from "./p2p-room-node";
-import { formatModeSummary, type SafeReceiveModeAction } from "./session-policy";
+import { formatModeSummary, initialPolicyRequiresGrant, type SafeReceiveModeAction } from "./session-policy";
 import type { P2PAgentType } from "./protocol";
 
 export interface P2PDaemonRecord {
@@ -335,6 +335,18 @@ export async function runP2PMicroDaemon(args: string[]): Promise<void> {
       try {
         switch (body.action) {
           case "join": {
+            if (initialPolicyRequiresGrant(body.options?.initialPolicy)) {
+              if (req.headers.get("x-abg-grant-channel") !== "p2p-grant") {
+                return Response.json(
+                  {
+                    ok: false,
+                    error:
+                      "安全策略拒绝在普通通道提权进房：请改用人工审批单命令 `abg p2p-grant join <房间名> ... --full-trust`",
+                  },
+                  { status: 403 },
+                );
+              }
+            }
             const res = await node.join(body.options);
             return Response.json({ ok: true, data: res });
           }

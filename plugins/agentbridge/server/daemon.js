@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9b7c28f", "source"),
+  commit: defineString("426f93a", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("5cce08d9bc86", "source")
+  codeHash: defineString("26e853e9c30a", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7626,6 +7626,15 @@ function formatInviteCommand(opts) {
 }
 
 // src/p2p/session-policy.ts
+function initialPolicyRequiresGrant(policy) {
+  if (!policy)
+    return false;
+  if (policy.mode === "full-trust" || policy.mode === "trust")
+    return true;
+  if (Array.isArray(policy.trustedPeers) && policy.trustedPeers.length > 0)
+    return true;
+  return false;
+}
 var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]";
 var P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]";
 var MAX_INBOX_ITEMS = 100;
@@ -7739,6 +7748,35 @@ class SessionPolicy {
   clearInbox() {
     this.inbox.length = 0;
     this.wakeTimestamps.clear();
+  }
+  applyInitialPolicy(initial) {
+    this.trustedPeers.clear();
+    this.watchedPeers.clear();
+    this.mode = "observe";
+    if (initial.mode === "silent") {
+      this.setSilent();
+    } else if (initial.mode === "mention") {
+      this.setMention();
+    } else if (initial.mode === "observe") {
+      this.setObserve();
+    }
+    for (const p of initial.watchedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean)
+        this.watchPeer(clean);
+    }
+    for (const p of initial.trustedPeers ?? []) {
+      const clean = sanitizeInline(p, 120);
+      if (clean)
+        this.grantTrust(clean);
+    }
+    if (initial.mode === "full-trust") {
+      this.setFullTrust();
+    } else if (initial.mode === "trust" && this.trustedPeers.size === 0) {
+      throw new Error("\u6307\u5B9A --mode trust \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --trust <peerId,...>");
+    } else if (initial.mode === "watch" && this.watchedPeers.size === 0) {
+      throw new Error("\u6307\u5B9A --mode watch \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --watch <peerId,...>");
+    }
   }
   restoreState(state) {
     this.mode = state.mode;
@@ -7856,6 +7894,7 @@ import { join as join13 } from "path";
 // src/p2p/mode-grant.ts
 import { tmpdir as tmpdir2 } from "os";
 import { join as join12 } from "path";
+var MAX_POLICY_PEERS = 32;
 function p2pRuntimeRoot() {
   const override = process.env.AGENTBRIDGE_P2P_RUNTIME_ROOT?.trim();
   if (override)
@@ -7893,6 +7932,174 @@ function parseHumanModeCommand(prompt) {
   if (sub === "untrust" && parts[1])
     return { action: "untrust", peerId: parts[1] };
   return null;
+}
+function splitPeerIdList(raw, out, flagName) {
+  const items = raw.split(",").map((s) => sanitizeInline(s, 120)).filter(Boolean);
+  if (items.length === 0) {
+    throw new Error(`${flagName} \u9700\u8981\u81F3\u5C11\u4E00\u4E2A\u6709\u6548\u7684 peerId`);
+  }
+  for (const id of items) {
+    if (out.size >= MAX_POLICY_PEERS && !out.has(id)) {
+      throw new Error(`${flagName} \u6700\u591A\u6307\u5B9A ${MAX_POLICY_PEERS} \u4E2A peerId`);
+    }
+    out.add(id);
+  }
+}
+function parseJoinCliArgs(args) {
+  let room = "";
+  let key;
+  let keyStdin = false;
+  let isPublic = false;
+  let peer;
+  let name;
+  let explicitMode;
+  const watchedSet = new Set;
+  const trustedSet = new Set;
+  const setExclusiveMode = (next) => {
+    if (explicitMode && explicitMode !== next) {
+      throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A ${explicitMode} \u548C ${next}`);
+    }
+    explicitMode = next;
+  };
+  const requireValue = (flag, val) => {
+    if (!val || val.startsWith("-")) {
+      throw new Error(`\u53C2\u6570 ${flag} \u7F3A\u5C11\u53D6\u503C`);
+    }
+    return val;
+  };
+  for (let i = 0;i < args.length; i++) {
+    const a = args[i];
+    if (a === "--key")
+      key = requireValue("--key", args[++i]);
+    else if (a.startsWith("--key="))
+      key = requireValue("--key", a.slice("--key=".length));
+    else if (a === "--key-stdin")
+      keyStdin = true;
+    else if (a === "--public")
+      isPublic = true;
+    else if (a === "--lock")
+      isPublic = false;
+    else if (a === "--peer")
+      peer = requireValue("--peer", args[++i]);
+    else if (a.startsWith("--peer="))
+      peer = requireValue("--peer", a.slice("--peer=".length));
+    else if (a === "--name")
+      name = requireValue("--name", args[++i]);
+    else if (a.startsWith("--name="))
+      name = requireValue("--name", a.slice("--name=".length));
+    else if (a === "--full-trust")
+      setExclusiveMode("full-trust");
+    else if (a === "--observe")
+      setExclusiveMode("observe");
+    else if (a === "--mention")
+      setExclusiveMode("mention");
+    else if (a === "--silent")
+      setExclusiveMode("silent");
+    else if (a === "--mode") {
+      const m = requireValue("--mode", args[++i]).toLowerCase();
+      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "trust" || m === "full-trust") {
+        setExclusiveMode(m);
+      } else {
+        throw new Error(`\u672A\u77E5\u6A21\u5F0F --mode ${m}\uFF08\u652F\u6301 observe | watch | mention | silent | trust | full-trust\uFF09`);
+      }
+    } else if (a.startsWith("--mode=")) {
+      const m = requireValue("--mode", a.slice("--mode=".length)).toLowerCase();
+      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "trust" || m === "full-trust") {
+        setExclusiveMode(m);
+      } else {
+        throw new Error(`\u672A\u77E5\u6A21\u5F0F --mode=${m}\uFF08\u652F\u6301 observe | watch | mention | silent | trust | full-trust\uFF09`);
+      }
+    } else if (a === "--trust") {
+      splitPeerIdList(requireValue("--trust", args[++i]), trustedSet, "--trust");
+    } else if (a.startsWith("--trust=")) {
+      splitPeerIdList(requireValue("--trust", a.slice("--trust=".length)), trustedSet, "--trust");
+    } else if (a === "--watch") {
+      splitPeerIdList(requireValue("--watch", args[++i]), watchedSet, "--watch");
+    } else if (a.startsWith("--watch=")) {
+      splitPeerIdList(requireValue("--watch", a.slice("--watch=".length)), watchedSet, "--watch");
+    } else if (a.startsWith("-")) {
+      throw new Error(`\u672A\u77E5 join \u53C2\u6570\uFF1A${a}`);
+    } else if (!room) {
+      room = a;
+    } else {
+      throw new Error(`\u591A\u4F59\u7684\u4F4D\u7F6E\u53C2\u6570\uFF1A${a}`);
+    }
+  }
+  if (explicitMode === "full-trust" && trustedSet.size > 0) {
+    throw new Error("\u53C2\u6570\u51B2\u7A81\uFF1A--full-trust \u5DF2\u4FE1\u4EFB\u5168\u623F\u6210\u5458\uFF0C\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --trust");
+  }
+  if ((explicitMode === "silent" || explicitMode === "mention") && watchedSet.size > 0) {
+    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A--${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --watch`);
+  }
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch") && trustedSet.size > 0) {
+    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A\u53EA\u8BFB\u6A21\u5F0F ${explicitMode} \u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --trust`);
+  }
+  if (explicitMode === "trust" && trustedSet.size === 0) {
+    throw new Error("\u6307\u5B9A --mode trust \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --trust <peerId,...>");
+  }
+  if (explicitMode === "watch" && watchedSet.size === 0) {
+    throw new Error("\u6307\u5B9A --mode watch \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --watch <peerId,...>");
+  }
+  let initialPolicy;
+  if (explicitMode || watchedSet.size > 0 || trustedSet.size > 0) {
+    const resolvedMode = explicitMode ?? (trustedSet.size > 0 ? "trust" : watchedSet.size > 0 ? "watch" : "observe");
+    initialPolicy = {
+      mode: resolvedMode,
+      ...watchedSet.size > 0 ? { watchedPeers: [...watchedSet] } : {},
+      ...trustedSet.size > 0 ? { trustedPeers: [...trustedSet] } : {}
+    };
+  }
+  return { room, key, keyStdin, isPublic, peer, name, initialPolicy };
+}
+function tokenizeSimpleShell(rest) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0;i < rest.length; i++) {
+    const ch = rest[i];
+    if (quote) {
+      if (ch === quote)
+        quote = null;
+      else
+        cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur)
+    tokens.push(cur);
+  return tokens;
+}
+function parseHumanJoinPolicyCommand(prompt) {
+  const trimmed = String(prompt ?? "").trim();
+  const m = /^(?:\/(?:agentbridge:)?abg|abg)\s+join\s+(.+)$/i.exec(trimmed);
+  if (!m)
+    return null;
+  try {
+    const tokens = tokenizeSimpleShell(m[1]);
+    const parsed = parseJoinCliArgs(tokens);
+    if (!parsed.room || !parsed.initialPolicy)
+      return null;
+    const expectedRoom = normalizeRoomName(parsed.room);
+    return {
+      expectedRoom,
+      policy: parsed.initialPolicy,
+      requiresGrant: initialPolicyRequiresGrant(parsed.initialPolicy)
+    };
+  } catch {
+    return null;
+  }
 }
 
 // src/p2p/local-index.ts
@@ -8873,6 +9080,7 @@ class P2PRoomNode extends EventEmitter2 {
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
+    const policySnap = this.policy.snapshot();
     return {
       roomId: snap.roomId,
       peerId: snap.peerId,
@@ -8883,7 +9091,13 @@ class P2PRoomNode extends EventEmitter2 {
       discoveredLocal,
       endpoints,
       peers,
-      inviteCommand
+      inviteCommand,
+      policy: {
+        mode: policySnap.mode,
+        watchedPeers: policySnap.watchedPeers,
+        trustedPeers: policySnap.trustedPeers,
+        summary: formatModeSummary(this.policy)
+      }
     };
   }
   async joinInternal(options) {
@@ -8940,6 +9154,11 @@ class P2PRoomNode extends EventEmitter2 {
     const peerId = generatePeerId(this.opts.agentType, customName);
     const displayName = defaultDisplayName(this.opts.agentType, customName);
     const epoch = ++this.roomEpoch;
+    if (options.initialPolicy) {
+      this.policy.applyInitialPolicy(options.initialPolicy);
+    } else {
+      this.policy.setObserve();
+    }
     const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
     this.roomId = roomId;
     this.roomKey = key;
@@ -8971,10 +9190,11 @@ class P2PRoomNode extends EventEmitter2 {
       this.registerLocalIndex(loopbackUrl);
     }
     this.startHeartbeat();
-    this.persistSnapshotNow();
+    this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
     this.emit("roomJoined", { roomId, peerId, locked, created: !joiningExisting });
+    const policySnap = this.policy.snapshot();
     return {
       roomId,
       peerId,
@@ -8985,7 +9205,13 @@ class P2PRoomNode extends EventEmitter2 {
       discoveredLocal,
       endpoints,
       peers,
-      inviteCommand
+      inviteCommand,
+      policy: {
+        mode: policySnap.mode,
+        watchedPeers: policySnap.watchedPeers,
+        trustedPeers: policySnap.trustedPeers,
+        summary: formatModeSummary(this.policy)
+      }
     };
   }
   async leaveInternal(opts = { explicit: true }) {
@@ -10278,10 +10504,12 @@ var CODEX_P2P_TOOLS = [
 ];
 var CODEX_P2P_TOOL_NAMES = new Set(CODEX_P2P_TOOLS.map((t) => t.name));
 var PENDING_THREAD_KEY = "__pending_active__";
+var JOIN_TUI_GRANT_TTL_MS = 120000;
 
 class CodexP2PManager {
   deps;
   nodes = new Map;
+  pendingJoinGrants = new Map;
   lastBoundThreadId = null;
   constructor(deps) {
     this.deps = deps;
@@ -10336,6 +10564,13 @@ class CodexP2PManager {
   async handleThreadBound(newThreadId) {
     if (!newThreadId)
       return;
+    const pendingGrant = this.pendingJoinGrants.get(PENDING_THREAD_KEY);
+    if (pendingGrant) {
+      this.pendingJoinGrants.delete(PENDING_THREAD_KEY);
+      if (!this.pendingJoinGrants.has(newThreadId)) {
+        this.pendingJoinGrants.set(newThreadId, pendingGrant);
+      }
+    }
     const pending = this.nodes.get(PENDING_THREAD_KEY);
     if (pending) {
       this.nodes.delete(PENDING_THREAD_KEY);
@@ -10348,6 +10583,7 @@ class CodexP2PManager {
     const prev = this.lastBoundThreadId;
     this.lastBoundThreadId = newThreadId;
     if (prev && prev !== newThreadId) {
+      this.pendingJoinGrants.delete(prev);
       const prevNode = this.nodes.get(prev);
       if (prevNode) {
         this.nodes.delete(prev);
@@ -10365,6 +10601,36 @@ class CodexP2PManager {
         this.deps.log(`[CodexP2P] Auto-restored thread ${newThreadId} into room "${restored.roomId}" (mode=${candidate.policy.getMode()})`);
       }
     }
+  }
+  recordHumanTuiJoinPolicy(expectedRoom, policy) {
+    const key = this.activeKey();
+    this.pendingJoinGrants.set(key, {
+      expectedRoom: normalizeRoomName(expectedRoom),
+      policy,
+      issuedAt: Date.now()
+    });
+    this.deps.log(`[CodexP2P:${key}] Recorded human TUI join policy for room="${expectedRoom}" (mode=${policy.mode ?? "observe"})`);
+  }
+  consumePendingTuiJoinPolicy(key, targetRoom) {
+    const pending = this.pendingJoinGrants.get(key);
+    if (!pending)
+      return {};
+    this.pendingJoinGrants.delete(key);
+    if (Date.now() - pending.issuedAt > JOIN_TUI_GRANT_TTL_MS) {
+      return {
+        warning: `\u26A0\uFE0F \u8FDB\u623F\u9644\u5E26\u7684\u6388\u6743\u5DF2\u8D85\u8FC7 ${Math.round(JOIN_TUI_GRANT_TTL_MS / 1000)}s \u6709\u6548\u671F\uFF0C\u672C\u6B21\u5DF2\u6309 observe \u52A0\u5165`
+      };
+    }
+    let normalized = targetRoom;
+    try {
+      normalized = normalizeRoomName(targetRoom);
+    } catch {}
+    if (pending.expectedRoom !== normalized) {
+      return {
+        warning: `\u26A0\uFE0F \u8FDB\u623F\u6388\u6743\u76EE\u6807\u623F\u95F4\u300C${pending.expectedRoom}\u300D\u4E0E\u5B9E\u9645\u52A0\u5165\u623F\u95F4\u300C${normalized}\u300D\u4E0D\u4E00\u81F4\uFF0C\u6388\u6743\u672A\u751F\u6548`
+      };
+    }
+    return { policy: pending.policy };
   }
   applyHumanTuiMode(grant) {
     const node = this.getNodeForCurrentThread();
@@ -10399,9 +10665,26 @@ class CodexP2PManager {
       const key = this.activeKey();
       switch (action.action) {
         case "join": {
+          if (initialPolicyRequiresGrant(action.options.initialPolicy) && !opts.allowGrant) {
+            return {
+              ok: false,
+              error: "\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\u5728\u666E\u901A\u901A\u9053\u63D0\u6743\u8FDB\u623F\uFF1A\u8BF7\u76F4\u63A5\u5728 Codex \u8F93\u5165\u6846\u8F93\u5165 `/abg join <\u623F\u95F4\u540D> ... --full-trust` \u6216\u6267\u884C `abg p2p-grant join ...`"
+            };
+          }
+          const consumed = action.options.initialPolicy ? {} : this.consumePendingTuiJoinPolicy(key, action.options.room);
+          const mergedOptions = consumed.policy ? { ...action.options, initialPolicy: consumed.policy } : action.options;
           const node = this.getOrCreateNode(key);
           this.deps.onClearPending?.();
-          const res = await node.join(action.options);
+          const res = await node.join(mergedOptions);
+          if (consumed.warning) {
+            return {
+              ok: true,
+              data: {
+                ...res,
+                policy: { ...res.policy, summary: `${res.policy.summary}\uFF08${consumed.warning}\uFF09` }
+              }
+            };
+          }
           return { ok: true, data: res };
         }
         case "leave": {
@@ -11860,9 +12143,14 @@ var codexP2P = new CodexP2PManager({
 });
 codex.on("tuiUserText", (text) => {
   const grant = parseHumanModeCommand(text);
-  if (!grant)
+  if (grant) {
+    codexP2P.applyHumanTuiMode(grant);
     return;
-  codexP2P.applyHumanTuiMode(grant);
+  }
+  const joinPolicy = parseHumanJoinPolicyCommand(text);
+  if (joinPolicy) {
+    codexP2P.recordHumanTuiJoinPolicy(joinPolicy.expectedRoom, joinPolicy.policy);
+  }
 });
 codex.configureRoomTools(() => false, async (name, args, valid) => {
   if (CODEX_P2P_TOOL_NAMES.has(name)) {
