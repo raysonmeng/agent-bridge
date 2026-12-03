@@ -851,9 +851,12 @@ async function connectToDaemon(isReconnect = false) {
     }
     assertAttachedToExpectedDaemon(status);
     daemonDisabledReason = null;
-    if (!isReconnect) {
+    if (!isReconnect && status.bridgeReady) {
+      // Only push a startup notification when a paired Codex TUI is actually connected;
+      // otherwise stay completely silent so clean `abg claude` windows don't waste an LLM
+      // turn crying "Waiting for Codex TUI" on boot!
       void claude.pushNotification(systemMessage(
-        status.bridgeReady ? "system_bridge_ready" : "system_bridge_waiting",
+        "system_bridge_ready",
         initialAttachMessage(status),
       ));
     }

@@ -15769,10 +15769,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("312bae2", "source"),
+  commit: defineString("b72a082", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("ec29561a1090", "source")
+  codeHash: defineString("5097b523b939", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -20459,8 +20459,8 @@ async function connectToDaemon(isReconnect = false) {
     }
     assertAttachedToExpectedDaemon(status);
     daemonDisabledReason = null;
-    if (!isReconnect) {
-      claude.pushNotification(systemMessage(status.bridgeReady ? "system_bridge_ready" : "system_bridge_waiting", initialAttachMessage(status)));
+    if (!isReconnect && status.bridgeReady) {
+      claude.pushNotification(systemMessage("system_bridge_ready", initialAttachMessage(status)));
     }
   } catch (err) {
     log(`Failed to connect to daemon: ${err.message}`);

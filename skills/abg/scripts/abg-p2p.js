@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("312bae2", "source"),
+    commit: defineString("b72a082", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("ec29561a1090", "source")
+    codeHash: defineString("5097b523b939", "source")
   });
 });
 
@@ -3560,13 +3560,15 @@ async function runClaude(args) {
     ...rest
   ];
   const profile = launchAgentProfile(rest, "Claude", process.env.ANTHROPIC_MODEL);
+  const p2pOnly = pairFlag === undefined && !pair.manual && process.env.AGENTBRIDGE_P2P_ONLY !== "0";
   const child = spawn2("claude", fullArgs, {
     stdio: "inherit",
     env: {
       ...process.env,
       AGENTBRIDGE_CLAUDE_NAME: profile.name,
       AGENTBRIDGE_CLAUDE_MODEL: profile.model ?? "",
-      AGENTBRIDGE_CLAUDE_CHANNEL: "1"
+      AGENTBRIDGE_CLAUDE_CHANNEL: "1",
+      ...p2pOnly ? { AGENTBRIDGE_P2P_ONLY: "1" } : {}
     }
   });
   child.on("exit", (code, signal) => {

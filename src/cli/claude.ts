@@ -113,12 +113,18 @@ export async function runClaude(args: string[]) {
   ];
 
   const profile = launchAgentProfile(rest, "Claude", process.env.ANTHROPIC_MODEL);
+  // Plain `abg claude` (without `--pair`) is a clean room-agnostic shell: inject ONLY
+  // the MCP Channel Push flag + P2P-only mode so it never spawns an unused local Codex
+  // daemon or pushes "Waiting for Codex TUI" noise on startup. Classic 1v1 pair mode
+  // (`abg --pair <name> claude` or `AGENTBRIDGE_MANUAL=1`) still attaches to the pair daemon.
+  const p2pOnly = pairFlag === undefined && !pair.manual && process.env.AGENTBRIDGE_P2P_ONLY !== "0";
   const child = spawn("claude", fullArgs, {
     stdio: "inherit",
     env: { ...process.env,
       AGENTBRIDGE_CLAUDE_NAME: profile.name,
       AGENTBRIDGE_CLAUDE_MODEL: profile.model ?? "",
       AGENTBRIDGE_CLAUDE_CHANNEL: "1",
+      ...(p2pOnly ? { AGENTBRIDGE_P2P_ONLY: "1" } : {}),
     },
   });
 
