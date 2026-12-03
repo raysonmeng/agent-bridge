@@ -32,6 +32,7 @@ export interface CodexQueueRegistration {
   threadId: string;
   codexBin?: string;
   pathEnv?: string;
+  desktop?: boolean;
 }
 
 interface HostedSession {
@@ -143,8 +144,8 @@ export interface GatewayOptions {
   throttleLoopback?: boolean;
   /** Optional custom Antigravity sender (for unit testing backlog flush). */
   agySender?: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
-  /** Optional custom Codex queue sender (for unit testing standalone codex queue wake). */
-  codexQueueSender?: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string }) => Promise<unknown>;
+  /** Optional custom Codex queue sender (for unit testing standalone/desktop codex queue wake). */
+  codexQueueSender?: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string; desktop?: boolean }) => Promise<unknown>;
   log?: (msg: string) => void;
 }
 
@@ -165,7 +166,7 @@ export class P2PGatewayServer {
   private shuttingDown = false;
   private agyReplyRunner: string;
   private readonly agySender: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
-  private readonly codexQueueSender: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string }) => Promise<unknown>;
+  private readonly codexQueueSender: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string; desktop?: boolean }) => Promise<unknown>;
   private readonly sessionIdleTtlMs: number;
   private readonly reapIntervalMs: number;
 
@@ -372,7 +373,11 @@ export class P2PGatewayServer {
     // Only auto-host agy / cli / standalone codex-queue snapshots inside the gateway;
     // managed Claude MCP bridge and managed Codex pair daemon own their own process lifecycles.
     const hostable = snapshots.filter(
-      (s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:"),
+      (s) =>
+        s.agentType === "agy" ||
+        s.agentType === "cli" ||
+        s.snapshotKey.startsWith("codex-queue:") ||
+        s.snapshotKey.startsWith("codex-desktop:"),
     );
     if (hostable.length === 0) {
       onPhase1Ready?.();
@@ -443,8 +448,10 @@ export class P2PGatewayServer {
     node.setSessionToken(token);
 
     const initialCodexQueue: CodexQueueRegistration | null = sessionKey.startsWith("codex-queue:")
-      ? { threadId: sessionKey.slice("codex-queue:".length) }
-      : null;
+      ? { threadId: sessionKey.slice("codex-queue:".length), desktop: false }
+      : sessionKey.startsWith("codex-desktop:")
+        ? { threadId: sessionKey.slice("codex-desktop:".length), desktop: true }
+        : null;
 
     const hosted: HostedSession = {
       sessionKey,
@@ -616,6 +623,7 @@ export class P2PGatewayServer {
             text: payload,
             codexBin: sess.codexQueueContext.codexBin,
             pathEnv: sess.codexQueueContext.pathEnv,
+            desktop: sess.codexQueueContext.desktop,
           });
           sess.codexQueueFailures = 0;
         } catch (err) {
@@ -974,7 +982,12 @@ export class P2PGatewayServer {
       if (sess && envelope.agyContext) {
         this.refreshAgyContext(sess, envelope.agyContext);
       }
-      if (sess && envelope.codexQueueContext && sess.sessionKey === `codex-queue:${envelope.codexQueueContext.threadId}`) {
+      if (
+        sess &&
+        envelope.codexQueueContext &&
+        (sess.sessionKey === `codex-queue:${envelope.codexQueueContext.threadId}` ||
+          sess.sessionKey === `codex-desktop:${envelope.codexQueueContext.threadId}`)
+      ) {
         sess.codexQueueContext = envelope.codexQueueContext;
         sess.codexQueueFailures = 0;
       }

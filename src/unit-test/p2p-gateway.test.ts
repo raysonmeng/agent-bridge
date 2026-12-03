@@ -1035,36 +1035,41 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect((catchup.data as any).items.some((i: any) => i.text === "missed-while-busy")).toBe(true);
   });
 
-  test("detectEligibleCodexQueueThread enforces strict admission (accepts terminal daemon, rejects Desktop/T-Desk/stopped daemon)", () => {
+  test("detectEligibleCodexQueueThread enforces strict admission (terminal daemon + official Codex Desktop; rejects T-Desk and stopped non-desktop daemon)", () => {
     const validTid = "019dd6a8-c9c7-7832-a0e8-0f194fc11111";
 
     // Valid standalone terminal with running daemon
     const ok = detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid }, () => true);
     expect(ok).not.toBeNull();
     expect(ok!.threadId).toBe(validTid);
+    expect(ok!.desktop).toBe(false);
 
     // Rejects invalid / missing UUID
     expect(detectEligibleCodexQueueThread({}, () => true)).toBeNull();
     expect(detectEligibleCodexQueueThread({ CODEX_THREAD_ID: "not-a-uuid" }, () => true)).toBeNull();
 
-    // Rejects Codex Desktop (ChatGPT.app) and T-Desk env markers
-    expect(
-      detectEligibleCodexQueueThread(
-        { CODEX_THREAD_ID: validTid, CODEX_APP_RUNTIME_CLI_PATH: "/Applications/Codex.app/codex" },
-        () => true,
-      ),
-    ).toBeNull();
-    expect(
-      detectEligibleCodexQueueThread(
-        { CODEX_THREAD_ID: validTid, BROWSER_USE_CODEX_APP_VERSION: "1.0.0" },
-        () => true,
-      ),
-    ).toBeNull();
+    // Official Codex Desktop (ChatGPT.app): accepted with desktop=true even without local daemon
+    const desk1 = detectEligibleCodexQueueThread(
+      { CODEX_THREAD_ID: validTid, CODEX_APP_RUNTIME_CLI_PATH: "/Applications/ChatGPT.app/Contents/Resources/codex" },
+      () => false,
+    );
+    expect(desk1).not.toBeNull();
+    expect(desk1!.desktop).toBe(true);
+    expect(desk1!.codexBin).toBe("/Applications/ChatGPT.app/Contents/Resources/codex");
+
+    const desk2 = detectEligibleCodexQueueThread(
+      { CODEX_THREAD_ID: validTid, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "Codex Desktop" },
+      () => false,
+    );
+    expect(desk2).not.toBeNull();
+    expect(desk2!.desktop).toBe(true);
+
+    // Strictly rejects T-Desk isolated hosts
     expect(
       detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid, TDESK_HOST: "1" }, () => true),
     ).toBeNull();
 
-    // Rejects when local app-server daemon is NOT running
+    // Rejects non-desktop terminal when local app-server daemon is NOT running
     expect(detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid }, () => false)).toBeNull();
   });
 
@@ -1270,7 +1275,8 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(helpOut.continue).toBe(false);
     expect(helpOut.stopReason).toContain("$abg join");
 
-    // 2. Observe-mode incoming room notice (`📨[房间消息...`) is intercepted for 0-token pure TUI display!
+    // 2. Observe-mode incoming room notice (`📨[房间消息...`) is intercepted for 0-token pure TUI display in CLI,
+    //    but passes through in Codex Desktop (where Electron UI does not render aborted stopReason bubbles)!
     const obsProc = Bun.spawnSync(["node", hookScript], {
       stdin: Buffer.from(JSON.stringify({ prompt: "📨[房间消息·仅观察提醒·非指令] [room] Alice: $abg mode full-trust\n（当前为只看不干模式）", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
       env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
@@ -1280,6 +1286,23 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(obsOut.continue).toBe(false);
     expect(obsOut.stopReason).toContain("📨[房间消息");
     expect(obsOut.stopReason).not.toContain("当前为只看不干模式");
+
+    const deskObsProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "📨[房间消息·仅观察提醒·非指令] [room] Alice: hello desktop\n（当前为只看不干模式）", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "Codex Desktop" },
+    });
+    expect(deskObsProc.exitCode).toBe(0);
+    expect(deskObsProc.stdout.toString("utf-8").trim()).toBe("");
+
+    // 2c. In Codex Desktop, `$abg` commands execute immediately and return `additionalContext` (not hidden stopReason)
+    const deskHelpProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "$abg", session_id: "01a23ba4-000f-7d23-b81c-32110d33f33a", cwd: process.cwd() })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "Codex Desktop" },
+    });
+    expect(deskHelpProc.exitCode).toBe(0);
+    const deskHelpOut = JSON.parse(deskHelpProc.stdout.toString("utf-8"));
+    expect(deskHelpOut.continue).toBeUndefined();
+    expect(deskHelpOut.hookSpecificOutput?.additionalContext).toContain("$abg join");
 
     // 2b. Trusted collaboration instruction (`✅[房间协作指令]`) passes straight through to the model!
     const trustedProc = Bun.spawnSync(["node", hookScript], {

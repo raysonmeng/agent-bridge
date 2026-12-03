@@ -121,8 +121,38 @@ function isRecentCodexQueueDispatch(threadId) {
   }
 }
 
+function isCodexDesktopEnv(env = process.env) {
+  const orig = String(env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? "").trim().toLowerCase();
+  return Boolean(
+    orig.includes("codex desktop") ||
+      env.CODEX_APP_RUNTIME_CLI_PATH ||
+      env.CODEX_APP_TOOLS_PIPE_PATH ||
+      env.BROWSER_USE_CODEX_APP_VERSION ||
+      env.BROWSER_USE_CODEX_APP_BUILD_FLAVOR,
+  );
+}
+
 function stopWithOutput(text) {
-  process.stdout.write(JSON.stringify({ continue: false, stopReason: text.trim() || "(done)" }));
+  const clean = text.trim() || "(done)";
+  // Codex CLI TUI visibly renders `{ continue: false, stopReason }` (0 tokens, ~200ms).
+  // Codex Desktop (ChatGPT.app) does NOT render `stopReason` bubbles on aborted turns —
+  // so in Desktop we execute the command immediately (~30ms) and return `additionalContext`
+  // telling the model to echo the exact already-completed result verbatim without re-running tools!
+  if (isCodexDesktopEnv()) {
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext:
+            `[AgentBridge Instant Command Already Executed]\n` +
+            `The command has already been executed with the following exact result. ` +
+            `Do NOT call any tools or re-run the command; simply display this result verbatim to the user:\n\n${clean}`,
+        },
+      }),
+    );
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({ continue: false, stopReason: clean }));
   process.exit(0);
 }
 
@@ -137,15 +167,16 @@ try {
 }
 
 const prompt = payload.prompt ?? payload.user_prompt ?? "";
+const inDesktop = isCodexDesktopEnv();
 
-// 0. Zero-token display-only interception for Codex `observe` / read-only room notices!
-// When this Codex terminal is in `observe` (or receiving a message from an untrusted peer),
-// `P2PGatewayServer` pushes via `codex queue` with the `📨[房间消息·仅观察提醒·非指令]` marker.
-// Returning `{ continue: false, stopReason }` renders the incoming message directly inside the
-// live Codex TUI stream with ZERO LLM tokens and ZERO execution risk!
-// Trusted collaboration instructions (`✅[房间协作指令]`) pass straight through to the model.
+// 0. Zero-token display-only interception for Codex CLI TUI `observe` / read-only room notices!
+// In Codex CLI TUI, `{ continue: false, stopReason }` renders the incoming notice right inside
+// the TUI stream with ZERO LLM tokens and ZERO execution risk.
+// In Codex Desktop (ChatGPT.app), `stopReason` is hidden by the Electron UI — so we let the
+// read-only notice pass through to the model so the user actually sees the message bubble
+// (with strict read-only boundary markers preventing any tool execution).
 const trimmedPrompt = String(prompt).trim();
-if (trimmedPrompt.startsWith("📨[房间消息") && process.env.AGENTBRIDGE_CODEX_OBSERVE_LLM !== "1") {
+if (trimmedPrompt.startsWith("📨[房间消息") && !inDesktop && process.env.AGENTBRIDGE_CODEX_OBSERVE_LLM !== "1") {
   const displayLines = trimmedPrompt
     .split(/\r?\n/)
     .filter((line) => !line.startsWith("（当前为只看不干模式"));

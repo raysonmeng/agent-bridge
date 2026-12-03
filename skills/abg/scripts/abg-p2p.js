@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("a1cba85", "source"),
+    commit: defineString("0e4c616", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("e51a56a47610", "source")
+    codeHash: defineString("ffeca5e1386f", "source")
   });
 });
 
@@ -8954,21 +8954,35 @@ import { execFile as execFile3, execFileSync as execFileSync8 } from "child_proc
 import { chmodSync as chmodSync4, mkdirSync as mkdirSync12, writeFileSync as writeFileSync7 } from "fs";
 import { join as join25 } from "path";
 import { promisify as promisify3 } from "util";
+function isCodexDesktopHost(env = process.env) {
+  const orig = env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE?.trim().toLowerCase() ?? "";
+  return Boolean(orig.includes("codex desktop") || env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_APP_TOOLS_PIPE_PATH || env.BROWSER_USE_CODEX_APP_VERSION || env.BROWSER_USE_CODEX_APP_BUILD_FLAVOR);
+}
 function detectEligibleCodexQueueThread(env = process.env, checkDaemonRunning = isCodexLocalDaemonRunning) {
   const threadId = env.CODEX_THREAD_ID?.trim();
   if (!threadId || !UUID_RE.test(threadId))
     return null;
-  if (env.CODEX_APP_RUNTIME_CLI_PATH || env.BROWSER_USE_CODEX_APP_VERSION || env.BROWSER_USE_CODEX_APP_BUILD_FLAVOR || Object.keys(env).some((k) => k.startsWith("TDESK_"))) {
+  if (Object.keys(env).some((k) => k.startsWith("TDESK_"))) {
     return null;
+  }
+  if (isCodexDesktopHost(env)) {
+    return {
+      threadId,
+      codexBin: resolveCodexQueueBin(env),
+      desktop: true
+    };
   }
   if (!checkDaemonRunning())
     return null;
-  return { threadId, codexBin: resolveCodexQueueBin(env) };
+  return { threadId, codexBin: resolveCodexQueueBin(env), desktop: false };
 }
 function resolveCodexQueueBin(env = process.env) {
   const override = env.AGENTBRIDGE_CODEX_BIN?.trim();
   if (override)
     return override;
+  const runtimeCli = env.CODEX_APP_RUNTIME_CLI_PATH?.trim();
+  if (runtimeCli)
+    return runtimeCli;
   return process.platform === "win32" ? "codex.cmd" : "codex";
 }
 function isCodexLocalDaemonRunning(env = process.env) {
@@ -9003,8 +9017,9 @@ async function sendCodexQueueMessage(params, run = execFileAsync) {
     if (k.startsWith("ANTIGRAVITY_"))
       delete env[k];
   }
+  const queueArgs = params.desktop ? ["queue", "--thread", params.threadId, "--message", text] : ["queue", "--thread", params.threadId, "--resume", "--message", text];
   const file = process.platform === "win32" && bin.toLowerCase().endsWith(".cmd") ? "cmd.exe" : bin;
-  const args = file === "cmd.exe" ? ["/c", bin, "queue", "--thread", params.threadId, "--resume", "--message", text] : ["queue", "--thread", params.threadId, "--resume", "--message", text];
+  const args = file === "cmd.exe" ? ["/c", bin, ...queueArgs] : queueArgs;
   try {
     const dir = join25(p2pRuntimeRoot(), "codex-queue-recent");
     mkdirSync12(dir, { recursive: true, mode: 448 });
@@ -11146,7 +11161,7 @@ class P2PGatewayServer {
       onPhase1Ready?.();
       return 0;
     }
-    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:"));
+    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:"));
     if (hostable.length === 0) {
       onPhase1Ready?.();
       return 0;
@@ -11198,7 +11213,7 @@ class P2PGatewayServer {
       log: (m) => this.log(`[${sessionKey}] ${m}`)
     });
     node.setSessionToken(token);
-    const initialCodexQueue = sessionKey.startsWith("codex-queue:") ? { threadId: sessionKey.slice("codex-queue:".length) } : null;
+    const initialCodexQueue = sessionKey.startsWith("codex-queue:") ? { threadId: sessionKey.slice("codex-queue:".length), desktop: false } : sessionKey.startsWith("codex-desktop:") ? { threadId: sessionKey.slice("codex-desktop:".length), desktop: true } : null;
     const hosted = {
       sessionKey,
       agentType,
@@ -11348,7 +11363,8 @@ ${replyHint}`;
             threadId: sess.codexQueueContext.threadId,
             text: payload,
             codexBin: sess.codexQueueContext.codexBin,
-            pathEnv: sess.codexQueueContext.pathEnv
+            pathEnv: sess.codexQueueContext.pathEnv,
+            desktop: sess.codexQueueContext.desktop
           });
           sess.codexQueueFailures = 0;
         } catch (err) {
@@ -11646,7 +11662,7 @@ ${replyHint}`;
       if (sess && envelope.agyContext) {
         this.refreshAgyContext(sess, envelope.agyContext);
       }
-      if (sess && envelope.codexQueueContext && sess.sessionKey === `codex-queue:${envelope.codexQueueContext.threadId}`) {
+      if (sess && envelope.codexQueueContext && (sess.sessionKey === `codex-queue:${envelope.codexQueueContext.threadId}` || sess.sessionKey === `codex-desktop:${envelope.codexQueueContext.threadId}`)) {
         sess.codexQueueContext = envelope.codexQueueContext;
         sess.codexQueueFailures = 0;
       }
@@ -12021,12 +12037,13 @@ function resolveSessionContext(explicitSession, opts = {}) {
     const codexQueue = detectEligibleCodexQueueThread(process.env);
     if (codexQueue) {
       return {
-        sessionKey: `codex-queue:${codexQueue.threadId}`,
+        sessionKey: `${codexQueue.desktop ? "codex-desktop" : "codex-queue"}:${codexQueue.threadId}`,
         agentType: "codex",
         codexQueueContext: {
           threadId: codexQueue.threadId,
           codexBin: codexQueue.codexBin,
-          pathEnv: process.env.PATH
+          pathEnv: process.env.PATH,
+          desktop: codexQueue.desktop
         }
       };
     }
@@ -12355,7 +12372,11 @@ async function executeJoinSubcommand(params) {
   if (!params.sessionFlag) {
     const resolved = resolveSessionContext(undefined);
     if (resolved.codexQueueContext) {
-      console.log(`\u26A1 \u5B9E\u65F6\u5524\u9192\uFF1A\u5DF2\u81EA\u52A8\u7ED1\u5B9A\u539F\u751F Codex \u7EC8\u7AEF\u7EBF\u7A0B\uFF08${resolved.codexQueueContext.threadId}\uFF09\uFF0C\u6765\u4FE1\u5C06\u901A\u8FC7 codex queue \u5B9E\u65F6\u5524\u9192\u5F53\u524D\u7A97\u53E3\uFF08\u53D1\u5B8C\u6D88\u606F\u8BF7\u76F4\u63A5\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E25\u7981\u518D\u8C03 abg p2p wait \u5E72\u7B49\uFF09\uFF01`);
+      if (resolved.codexQueueContext.desktop) {
+        console.log(`\u26A1 \u5B9E\u65F6\u5524\u9192\uFF1A\u5DF2\u81EA\u52A8\u7ED1\u5B9A Codex Desktop \u7EBF\u7A0B\uFF08${resolved.codexQueueContext.threadId}\uFF09\uFF0C\u4FDD\u6301\u672C\u4F1A\u8BDD\u6253\u5F00\u5373\u53EF\u901A\u8FC7\u5171\u4EAB\u961F\u5217\u81EA\u52A8\u5524\u9192\uFF08\u7EA6 ~10s \u8F6E\u8BE2\uFF0C\u53D1\u5B8C\u6D88\u606F\u76F4\u63A5\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E25\u7981\u518D\u8C03 p2p wait\uFF09\uFF01`);
+      } else {
+        console.log(`\u26A1 \u5B9E\u65F6\u5524\u9192\uFF1A\u5DF2\u81EA\u52A8\u7ED1\u5B9A\u539F\u751F Codex \u7EC8\u7AEF\u7EBF\u7A0B\uFF08${resolved.codexQueueContext.threadId}\uFF09\uFF0C\u6765\u4FE1\u5C06\u901A\u8FC7 codex queue \u5B9E\u65F6\u5524\u9192\u5F53\u524D\u7A97\u53E3\uFF08\u53D1\u5B8C\u6D88\u606F\u8BF7\u76F4\u63A5\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E25\u7981\u518D\u8C03 abg p2p wait \u5E72\u7B49\uFF09\uFF01`);
+      }
     } else if (resolved.agentType === "cli") {
       console.log("\u2139\uFE0F \u5B9E\u65F6\u5524\u9192\u63D0\u793A\uFF1A\u5F53\u524D\u4E3A\u666E\u901A\u72EC\u7ACB CLI / \u684C\u9762\u7AEF\u4F1A\u8BDD\uFF08\u65E0\u81EA\u52A8\u63A8\u9001\u901A\u9053\uFF09\uFF0C\u8BF7\u7528 `abg p2p wait --timeout 120` \u6216 `abg p2p listen` \u5B9E\u65F6\u6536\u6D88\u606F\u3002");
     }

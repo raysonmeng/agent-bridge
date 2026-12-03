@@ -32,7 +32,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
    - **Native Channel Push (recommended)**: Launch via `abg claude` (room-agnostic shell, unlimited windows per cwd, zero Monitor). Plain unwrapped `claude` falls back to built-in `Monitor` if `policy.summary` returns a `/stream` command.
 2. **Codex**:
    - Invoke with **`$abg`** (instant ~0.2s zero-LLM execution via `~/.codex/hooks.json`).
-   - **Native unwrapped `codex` terminal**: binds `codex-queue:<CODEX_THREAD_ID>` automatically; **NEVER call `p2p wait` after `p2p say`**, just end the turn and wait for live push!
-   - **Codex Desktop App / T-Desk**: private stdio app-server has no external wake channel; only then use `abg p2p wait --timeout 120`.
+   - **Native unwrapped `codex` terminal & Codex Desktop (`ChatGPT.app`)**: binds `codex-queue:` / `codex-desktop:` automatically via shared `queue_1.sqlite`; **NEVER call `p2p wait` after `p2p say`**, just end the turn and wait for live push (keep the Desktop thread open)!
+   - **T-Desk / isolated private CLI**: no external wake channel; only then use `abg p2p wait --timeout 120`.
 3. **Antigravity (`agy`)**:
    - Always pass `BypassSandbox: true` when running `node "$HOME/.agents/skills/abg/scripts/run-with-bun.mjs" "$HOME/.agents/skills/abg/scripts/abg-p2p.js" p2p <subcommand> ...`; for human-requested single-command trusted join or elevation, run `p2p-grant join <room> ... --full-trust|--trust <id>` or `p2p-grant <trust|full-trust|unpin>` (do NOT set `p2p-grant` to Always Allow).

@@ -106,19 +106,20 @@ function resolveSessionContext(
     }
   }
 
-  // Native standalone Codex CLI terminal (unwrapped `codex`): bind by `CODEX_THREAD_ID`
-  // ONLY when strict admission confirms the local `codex app-server-daemon` is running
-  // and this is NOT Codex Desktop (ChatGPT.app) or T-Desk!
+  // Native Codex CLI terminal (`codex`) AND official Codex Desktop (`ChatGPT.app`):
+  // both share `~/.codex/queue_1.sqlite` and wake automatically via `codex queue`!
+  // T-Desk (`TDESK_*`) remains strictly excluded.
   if (!explicitSession) {
     const codexQueue = detectEligibleCodexQueueThread(process.env);
     if (codexQueue) {
       return {
-        sessionKey: `codex-queue:${codexQueue.threadId}`,
+        sessionKey: `${codexQueue.desktop ? "codex-desktop" : "codex-queue"}:${codexQueue.threadId}`,
         agentType: "codex",
         codexQueueContext: {
           threadId: codexQueue.threadId,
           codexBin: codexQueue.codexBin,
           pathEnv: process.env.PATH,
+          desktop: codexQueue.desktop,
         },
       };
     }
@@ -516,7 +517,11 @@ async function executeJoinSubcommand(params: {
   if (!params.sessionFlag) {
     const resolved = resolveSessionContext(undefined);
     if (resolved.codexQueueContext) {
-      console.log(`⚡ 实时唤醒：已自动绑定原生 Codex 终端线程（${resolved.codexQueueContext.threadId}），来信将通过 codex queue 实时唤醒当前窗口（发完消息请直接结束本轮，严禁再调 abg p2p wait 干等）！`);
+      if (resolved.codexQueueContext.desktop) {
+        console.log(`⚡ 实时唤醒：已自动绑定 Codex Desktop 线程（${resolved.codexQueueContext.threadId}），保持本会话打开即可通过共享队列自动唤醒（约 ~10s 轮询，发完消息直接结束本轮，严禁再调 p2p wait）！`);
+      } else {
+        console.log(`⚡ 实时唤醒：已自动绑定原生 Codex 终端线程（${resolved.codexQueueContext.threadId}），来信将通过 codex queue 实时唤醒当前窗口（发完消息请直接结束本轮，严禁再调 abg p2p wait 干等）！`);
+      }
     } else if (resolved.agentType === "cli") {
       console.log("ℹ️ 实时唤醒提示：当前为普通独立 CLI / 桌面端会话（无自动推送通道），请用 `abg p2p wait --timeout 120` 或 `abg p2p listen` 实时收消息。");
     }
