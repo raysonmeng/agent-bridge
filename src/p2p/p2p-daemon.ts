@@ -8,7 +8,7 @@ import {
   sendAntigravityMessage,
 } from "../antigravity-transport";
 import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent } from "./p2p-room-node";
-import { formatModeSummary, initialPolicyRequiresGrant, type SafeReceiveModeAction } from "./session-policy";
+import { formatModeSummary, initialPolicyRequiresGrant, type SafeReceiveModeAction, type WakeScope } from "./session-policy";
 import type { P2PAgentType } from "./protocol";
 
 export interface P2PDaemonRecord {
@@ -43,7 +43,7 @@ export type P2PControlAction =
   | { action: "mode_read" }
   | { action: "mode_observe" }
   | { action: "mode_receive"; receive: SafeReceiveModeAction }
-  | { action: "mode_grant"; grant: "trust" | "untrust" | "full-trust"; peerId?: string }
+  | { action: "mode_grant"; grant: "trust" | "untrust" | "full-trust"; peerId?: string; wakeScope?: WakeScope }
   | { action: "unpin_peer"; peerId: string }
   | { action: "shutdown" };
 

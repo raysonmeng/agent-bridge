@@ -445,6 +445,7 @@ export class P2PRoomNode extends EventEmitter {
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer!.peerId),
       policy: {
         mode: snap.mode,
+        wakeScope: snap.wakeScope,
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
         inboxMaxItems: snap.inboxMaxItems,
@@ -678,6 +679,7 @@ export class P2PRoomNode extends EventEmitter {
     // Exact authorization & inbox restoration (including trust / full-trust & inbox capacity)
     this.policy.restoreState({
       mode: snap.policy.mode,
+      wakeScope: snap.policy.wakeScope,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
       inbox: snap.inbox,

@@ -1480,4 +1480,90 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(agyName).toContain("Agy");
     expect(agyName).toContain("demo-proj");
   });
+
+  test("orthogonal wakeScope (`--all` vs `--mention-only`) works across observe and full-trust, persists across restart, and blocks silent conflict", async () => {
+    const runtimeRoot = mkTemp("abg-scope-rt-");
+    const snapshotDir = mkTemp("abg-scope-snap-");
+    const indexDir = mkTemp("abg-scope-idx-");
+
+    // 1. CLI parser + hook parser validate `--all` / `--mention-only` and reject conflicts
+    const { parseJoinCliArgs } = await import("../p2p/mode-grant");
+    const parsedJoin = parseJoinCliArgs(["dev", "--full-trust", "--mention-only"]);
+    expect(parsedJoin.initialPolicy).toEqual({ mode: "full-trust", wakeScope: "mention-only" });
+    expect(() => parseJoinCliArgs(["dev", "--silent", "--mention-only"])).toThrow(/参数冲突/);
+    expect(() => parseJoinCliArgs(["dev", "--observe", "--all", "--mention-only"])).toThrow(/参数冲突/);
+    expect(parseHumanModeCommand("/abg mode full-trust --mention-only")).toEqual({
+      action: "full-trust",
+      wakeScope: "mention-only",
+    });
+    expect(parseHumanModeCommand("$abg mode observe --all")).toEqual({
+      action: "observe",
+      wakeScope: "all",
+    });
+
+    // 2. Live gateway: Session A joins with `full-trust` + `mention-only`
+    //    Ambient broadcast from B stays in inbox (`wokeSession=false`, does NOT trigger codexQueueSender),
+    //    while direct `@A` or DM wakes immediately as trusted instruction!
+    const wokeTexts: string[] = [];
+    const tid = "019dd6a8-c9c7-7832-a0e8-0f194fc99999";
+    const keyA = `codex-queue:${tid}`;
+
+    const gw1 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      codexQueueSender: async (params) => {
+        wokeTexts.push(params.text);
+      },
+      log: () => {},
+    });
+    gateways.push(gw1);
+    const { lanPort } = await gw1.start();
+
+    const jA = await gwControl(
+      gw1,
+      keyA,
+      { action: "join", options: { room: "scope-room", public: true, name: "WorkerA", initialPolicy: { mode: "full-trust", wakeScope: "mention-only" } } },
+      { agentType: "codex", grantChannel: true, codexQueueContext: { threadId: tid } },
+    );
+    const jB = await gwControl(gw1, "agy:scope-b", { action: "join", options: { room: "scope-room", name: "BossB" } }, { agentType: "agy" });
+    expect(jA.ok && jB.ok).toBe(true);
+    const peerA = (jA.data as any).peerId as string;
+    await waitFor(async () => ((await gwControl(gw1, keyA, { action: "who" }, { agentType: "codex" })).data as any).peers.length === 2);
+
+    // Ambient broadcast (no @A, no DM) -> stored in inbox, MUST NOT wake WorkerA!
+    await gwControl(gw1, "agy:scope-b", { action: "say", text: "ambient chatter not for A" }, { agentType: "agy" });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(wokeTexts.length).toBe(0);
+    const cnt = (await gwControl(gw1, keyA, { action: "inbox", countOnly: true }, { agentType: "codex" })).data as any;
+    expect(cnt.remaining).toBe(1);
+
+    // Direct @A -> wakes immediately as trusted instruction!
+    await gwControl(gw1, "agy:scope-b", { action: "say", text: "run task X", mentions: [peerA] }, { agentType: "agy" });
+    await waitFor(() => wokeTexts.length === 1);
+    expect(wokeTexts[0]).toContain("run task X");
+    expect(wokeTexts[0]).toContain("✅[房间协作指令]");
+
+    // 3. Restart gateway -> verify `wakeScope: "mention-only"` + `full-trust` survived persistence!
+    await gw1.shutdown("scope_restart");
+    gateways.pop();
+    const gw2 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      codexQueueSender: async () => {},
+      log: () => {},
+    });
+    gateways.push(gw2);
+    await gw2.start();
+    const restoredStatus = (await gwControl(gw2, keyA, { action: "who" }, { agentType: "codex" })).data as any;
+    expect(restoredStatus.policy.mode).toBe("full-trust");
+    expect(restoredStatus.policy.wakeScope).toBe("mention-only");
+  });
 });

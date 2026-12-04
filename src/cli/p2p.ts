@@ -1002,10 +1002,22 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
     if (target === "observe") {
-      const peersArg = rest.slice(2).join(",").split(",").map((s) => s.trim()).filter(Boolean);
+      let wakeScope: "all" | "mention-only" | undefined;
+      const peerTokens: string[] = [];
+      for (const tok of rest.slice(2)) {
+        const low = tok.toLowerCase();
+        if (low === "--mention-only" || low === "--mention") wakeScope = "mention-only";
+        else if (low === "--all") wakeScope = "all";
+        else peerTokens.push(tok);
+      }
+      const peersArg = peerTokens.join(",").split(",").map((s) => s.trim()).filter(Boolean);
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
-        receive: peersArg.length > 0 ? { mode: "observe", peers: peersArg } : { mode: "observe" },
+        receive: {
+          mode: "observe",
+          ...(peersArg.length > 0 ? { peers: peersArg } : {}),
+          ...(wakeScope ? { wakeScope } : {}),
+        },
       });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
@@ -1115,29 +1127,52 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
     return;
   }
 
+  // Extract optional --all / --mention-only wakeScope flag from remaining args
+  let grantWakeScope: "all" | "mention-only" | undefined;
+  const grantArgs: string[] = [];
+  for (const tok of rest.slice(1)) {
+    const low = tok.toLowerCase();
+    if (low === "--mention-only" || low === "--mention") grantWakeScope = "mention-only";
+    else if (low === "--all") grantWakeScope = "all";
+    else grantArgs.push(tok);
+  }
+
   let action: P2PControlAction;
-  if (sub === "observe" || sub === "silent" || sub === "mention") {
+  if (sub === "observe") {
+    const peersArg = grantArgs.join(",").split(",").map((s) => s.trim()).filter(Boolean);
+    action = {
+      action: "mode_receive",
+      receive: {
+        mode: "observe",
+        ...(peersArg.length > 0 ? { peers: peersArg } : {}),
+        ...(grantWakeScope ? { wakeScope: grantWakeScope } : {}),
+      },
+    };
+  } else if (sub === "silent" || sub === "mention") {
     action = { action: "mode_receive", receive: { mode: sub } };
   } else if (sub === "watch" || sub === "unwatch") {
-    const peerId = rest[1];
+    const peerId = grantArgs[0];
     if (!peerId) {
       console.error(`缺少 peerId：abg p2p-grant ${sub} <peerId>`);
       process.exitCode = 1;
       return;
     }
-    action = { action: "mode_receive", receive: { mode: sub, peerId } };
+    action = {
+      action: "mode_receive",
+      receive: sub === "watch" ? { mode: "watch", peerId, ...(grantWakeScope ? { wakeScope: grantWakeScope } : {}) } : { mode: "unwatch", peerId },
+    };
   } else if (sub === "full-trust") {
-    action = { action: "mode_grant", grant: "full-trust" };
+    action = { action: "mode_grant", grant: "full-trust", ...(grantWakeScope ? { wakeScope: grantWakeScope } : {}) };
   } else if (sub === "trust") {
-    const peerId = rest[1];
+    const peerId = grantArgs[0];
     if (!peerId) {
-      console.error("缺少 peerId：abg p2p-grant trust <peerId>");
+      console.error("缺少 peerId：abg p2p-grant trust <peerId> [--all | --mention-only]");
       process.exitCode = 1;
       return;
     }
-    action = { action: "mode_grant", grant: "trust", peerId };
+    action = { action: "mode_grant", grant: "trust", peerId, ...(grantWakeScope ? { wakeScope: grantWakeScope } : {}) };
   } else if (sub === "untrust") {
-    const peerId = rest[1];
+    const peerId = grantArgs[0];
     if (!peerId) {
       console.error("缺少 peerId：abg p2p-grant untrust <peerId>");
       process.exitCode = 1;
@@ -1145,7 +1180,7 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
     }
     action = { action: "mode_grant", grant: "untrust", peerId };
   } else if (sub === "unpin") {
-    const peerId = rest[1];
+    const peerId = grantArgs[0];
     if (!peerId) {
       console.error("缺少 peerId：abg p2p-grant unpin <peerId>");
       process.exitCode = 1;
@@ -1153,7 +1188,7 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
     }
     action = { action: "unpin_peer", peerId };
   } else {
-    console.error(`未知授权模式：${sub}（支持 observe | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId>）`);
+    console.error(`未知授权模式：${sub}（支持 observe | silent | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId> [--all | --mention-only]）`);
     process.exitCode = 1;
     return;
   }

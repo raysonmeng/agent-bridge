@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { atomicWriteJson } from "../atomic-json";
 import { StateDirResolver } from "../state-dir";
 import type { P2PAgentType, PeerIdentityKeypair, PeerInfo } from "./protocol";
-import type { InboxItem, SessionAuthMode } from "./session-policy";
+import type { InboxItem, SessionAuthMode, WakeScope } from "./session-policy";
 
 export interface P2PRoomSnapshot {
   version: 2;
@@ -27,6 +27,7 @@ export interface P2PRoomSnapshot {
   knownPeers: PeerInfo[];
   policy: {
     mode: SessionAuthMode;
+    wakeScope?: WakeScope;
     watchedPeers: string[];
     trustedPeers: string[];
     inboxMaxItems?: number;
@@ -132,6 +133,9 @@ function parseSnapshotRaw(
     knownPeers: Array.isArray(raw.knownPeers) ? (raw.knownPeers as PeerInfo[]) : [],
     policy: {
       mode,
+      ...(raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all"
+        ? { wakeScope: raw.policy.wakeScope }
+        : {}),
       watchedPeers: Array.isArray(raw.policy?.watchedPeers)
         ? raw.policy.watchedPeers.filter((x): x is string => typeof x === "string")
         : [],

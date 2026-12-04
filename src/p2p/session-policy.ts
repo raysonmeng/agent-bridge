@@ -14,11 +14,18 @@ import { sanitizeInline, type ChatPayload } from "./protocol";
  */
 export type SessionAuthMode = "silent" | "mention" | "watch" | "observe" | "trust" | "full-trust";
 
+/**
+ * Orthogonal wake trigger scope for `observe`, `watch`, `trust`, and `full-trust`:
+ *  - `"all"` (default): wake on any broadcast/mention/DM from eligible peers
+ *  - `"mention-only"`: wake ONLY on direct `@me`, `@all`, or DM (other ambient broadcasts stay in deque inbox)
+ */
+export type WakeScope = "all" | "mention-only";
+
 export type SafeReceiveModeAction =
   | { mode: "silent" }
   | { mode: "mention" }
-  | { mode: "observe"; peers?: string[] }
-  | { mode: "watch"; peerId: string }
+  | { mode: "observe"; peers?: string[]; wakeScope?: WakeScope }
+  | { mode: "watch"; peerId: string; wakeScope?: WakeScope }
   | { mode: "unwatch"; peerId: string };
 
 export interface InboxPullOptions {
@@ -49,6 +56,7 @@ export interface InitialRoomPolicy {
   mode?: SessionAuthMode;
   watchedPeers?: string[];
   trustedPeers?: string[];
+  wakeScope?: WakeScope;
 }
 
 export function initialPolicyRequiresGrant(policy?: InitialRoomPolicy | null): boolean {
@@ -136,6 +144,7 @@ export function formatInboxItemLine(item: InboxItem, selfPeerId?: string | null)
  */
 export class SessionPolicy {
   private mode: SessionAuthMode = "observe";
+  private wakeScope: WakeScope = "all";
   private readonly watchedPeers = new Set<string>();
   private readonly trustedPeers = new Set<string>();
   private readonly inbox: InboxItem[] = [];
@@ -145,6 +154,14 @@ export class SessionPolicy {
 
   getMode(): SessionAuthMode {
     return this.mode;
+  }
+
+  getWakeScope(): WakeScope {
+    return this.wakeScope;
+  }
+
+  setWakeScope(scope: WakeScope): void {
+    this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
   }
 
   getTrustedPeers(): string[] {
@@ -178,6 +195,7 @@ export class SessionPolicy {
 
   snapshot(): {
     mode: SessionAuthMode;
+    wakeScope: WakeScope;
     watchedPeers: string[];
     trustedPeers: string[];
     inboxCount: number;
@@ -185,6 +203,7 @@ export class SessionPolicy {
   } {
     return {
       mode: this.mode,
+      wakeScope: this.wakeScope,
       watchedPeers: this.getWatchedPeers(),
       trustedPeers: this.getTrustedPeers(),
       inboxCount: this.inbox.length,
@@ -196,10 +215,17 @@ export class SessionPolicy {
    * Receive-only: relay/summarize without executing.
    * - When `peers` is omitted/empty: relay ALL room messages (clears selective filter).
    * - When `peers` is provided: relay ONLY those peerIds (unlisted peers go silently to inbox).
+   * - `wakeScope`: `"all"` (default) or `"mention-only"` (`@me` / `@all` / DM only).
    */
-  setObserve(peers?: string[]): void {
+  setObserve(peers?: string[], wakeScope?: WakeScope): void {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (this.mode === "silent" || this.mode === "mention") {
+      // Switching out of `silent`/`mention` into `observe` resets wakeScope to `"all"` unless explicitly specified
+      this.wakeScope = "all";
+    }
     if (Array.isArray(peers) && peers.length > 0) {
       for (const raw of peers) {
         const clean = sanitizeInline(raw, 120);
@@ -226,10 +252,16 @@ export class SessionPolicy {
   }
 
   /** Receive-only: selectively watch a specific peer's messages (never grants execution trust). */
-  watchPeer(peerId: string): void {
+  watchPeer(peerId: string, wakeScope?: WakeScope): void {
     const clean = sanitizeInline(peerId, 120);
     if (!clean) throw new Error("peerId 不能为空");
     this.watchedPeers.add(clean);
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (this.mode === "silent" || this.mode === "mention") {
+      // Switching out of `silent`/`mention` into `observe` resets wakeScope to `"all"` unless explicitly specified
+      this.wakeScope = "all";
+    }
     if (this.mode === "silent" || this.mode === "mention" || this.mode === "observe") {
       this.mode = "watch";
     }
@@ -254,10 +286,10 @@ export class SessionPolicy {
         this.setMention();
         return;
       case "observe":
-        this.setObserve(action.peers);
+        this.setObserve(action.peers, action.wakeScope);
         return;
       case "watch":
-        this.watchPeer(action.peerId);
+        this.watchPeer(action.peerId, action.wakeScope);
         return;
       case "unwatch":
         this.unwatchPeer(action.peerId);
@@ -266,10 +298,16 @@ export class SessionPolicy {
   }
 
   /** Human-authorized only: trust a specific peerId to drive collaboration tasks in this session. */
-  grantTrust(peerId: string): void {
+  grantTrust(peerId: string, wakeScope?: WakeScope): void {
     const clean = sanitizeInline(peerId, 120);
     if (!clean) throw new Error("peerId 不能为空");
     this.trustedPeers.add(clean);
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (this.mode === "silent" || this.mode === "mention") {
+      // Switching out of `silent`/`mention` into `observe` resets wakeScope to `"all"` unless explicitly specified
+      this.wakeScope = "all";
+    }
     if (this.mode !== "full-trust") {
       this.mode = "trust";
     }
@@ -285,8 +323,14 @@ export class SessionPolicy {
   }
 
   /** Human-authorized only: trust all authenticated room peers in this session. */
-  setFullTrust(): void {
+  setFullTrust(wakeScope?: WakeScope): void {
+    const prevMode = this.mode;
     this.mode = "full-trust";
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (prevMode === "silent" || prevMode === "mention") {
+      this.wakeScope = "all";
+    }
   }
 
   isPeerTrusted(peerId: string): boolean {
@@ -305,13 +349,14 @@ export class SessionPolicy {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
     this.mode = "observe";
+    this.wakeScope = initial.wakeScope === "mention-only" ? "mention-only" : "all";
 
     if (initial.mode === "silent") {
       this.setSilent();
     } else if (initial.mode === "mention") {
       this.setMention();
     } else if (initial.mode === "observe") {
-      this.setObserve();
+      this.setObserve(undefined, this.wakeScope);
     }
 
     for (const p of initial.watchedPeers ?? []) {
@@ -325,7 +370,7 @@ export class SessionPolicy {
     }
 
     if (initial.mode === "full-trust") {
-      this.setFullTrust();
+      this.setFullTrust(this.wakeScope);
     } else if (initial.mode === "trust" && this.trustedPeers.size === 0) {
       throw new Error("指定 --mode trust 时必须同时提供 --trust <peerId,...>");
     } else if (initial.mode === "watch" && this.watchedPeers.size === 0) {
@@ -333,15 +378,17 @@ export class SessionPolicy {
     }
   }
 
-  /** Restore persisted mode, watch/trust lists, inbox capacity, and recent inbox after restart. */
+  /** Restore persisted mode, wakeScope, watch/trust lists, inbox capacity, and recent inbox after restart. */
   restoreState(state: {
     mode: SessionAuthMode;
+    wakeScope?: WakeScope;
     watchedPeers?: string[];
     trustedPeers?: string[];
     inbox?: InboxItem[];
     inboxMaxItems?: number;
   }): void {
     this.mode = state.mode;
+    this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
     }
@@ -419,26 +466,34 @@ export class SessionPolicy {
     const isAtAll = mentions.includes("*");
     const isWatched = this.watchedPeers.has(payload.originPeerId);
 
-    // Wake / push-to-dialog decision:
-    //  - trusted peers always wake immediately as actionable instructions.
+    const isAddressedToMe = isDmToMe || isDirectMention || isAtAll;
+    const mentionOnly = this.wakeScope === "mention-only";
+
+    // Wake / push-to-dialog decision (orthogonal to mode via `wakeScope`):
     //  - silent: never push to dialog (inbox only).
-    //  - observe (default): push ALL messages to dialog as read-only reminders (user sees everything, agent does NOT act).
-    //  - watch: push watchedPeers + @me + @all + DM as read-only reminders.
-    //  - mention: push only @me + @all + DM as read-only reminders.
-    //  - trust: trusted peers wake as instructions; untrusted peers wake on watch/@me/@all/DM as reminders.
+    //  - trusted peers: wake as actionable instructions — all broadcasts if `wakeScope === "all"`,
+    //    or ONLY when `@me` / `@all` / DM if `wakeScope === "mention-only"` (others stay in inbox).
+    //  - observe: push read-only reminders — all broadcasts if `wakeScope === "all"`,
+    //    or ONLY `@me` / `@all` / DM if `wakeScope === "mention-only"`.
+    //  - watch / trust (untrusted peer): if `mentionOnly`, require `isAddressedToMe` (and watched if any? wait: watched OR addressed);
+    //    in `all` scope, wake on `isWatched || isAddressedToMe`; in `mention-only` scope, require `isAddressedToMe`.
+    //  - mention: always `isAddressedToMe`.
     let shouldWake = false;
-    if (trusted) {
-      shouldWake = true;
-    } else if (this.mode === "silent") {
+    if (this.mode === "silent") {
       shouldWake = false;
+    } else if (trusted) {
+      shouldWake = mentionOnly ? isAddressedToMe : true;
     } else if (this.mode === "observe") {
-      shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
+      if (!mentionOnly || isAddressedToMe) {
+        shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
+      }
     } else if (this.mode === "watch" || this.mode === "trust") {
-      if (isWatched || isDmToMe || isDirectMention || isAtAll) {
+      const eligible = mentionOnly ? isAddressedToMe && (this.watchedPeers.size === 0 || isWatched || isDmToMe || isDirectMention) : isWatched || isAddressedToMe;
+      if (eligible) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     } else if (this.mode === "mention") {
-      if (isDmToMe || isDirectMention || isAtAll) {
+      if (isAddressedToMe) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     }
@@ -489,21 +544,22 @@ export class SessionPolicy {
 
 export function formatModeSummary(policy: SessionPolicy): string {
   const snap = policy.snapshot();
+  const scopeTag = snap.wakeScope === "mention-only" ? "仅@你/私信触发" : "全盘接收";
   switch (snap.mode) {
     case "full-trust":
-      return "full-trust（完全信任：全房消息实时推送并按协作指令执行）";
+      return `full-trust（完全信任·${scopeTag}：${snap.wakeScope === "mention-only" ? "仅 @你/@所有人/私信 触发协作执行，普通广播静默存 inbox" : "全房消息实时推送并按协作指令执行"}）`;
     case "trust": {
       const watchNote = snap.watchedPeers.length ? `；同时定向观察 [${snap.watchedPeers.join(", ")}]` : "";
-      return `trust（定向信任：仅 [${snap.trustedPeers.join(", ")}] 可驱动执行${watchNote}，其余仅 @你/私信 提醒）`;
+      return `trust（定向信任·${scopeTag}：仅 [${snap.trustedPeers.join(", ")}] 可驱动执行${watchNote}）`;
     }
     case "watch":
-      return `observe（定向转述·不执行：仅 [${snap.watchedPeers.join(", ")}] 及 @你/私信 实时推送，其余静默存 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]）`;
+      return `observe（定向转述·不执行·${scopeTag}：仅 [${snap.watchedPeers.join(", ")}] 及 @你/私信 实时推送，其余静默存 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]）`;
     case "mention":
-      return `mention（仅 @你/私信 提醒，其余静默存 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]）`;
+      return `observe（仅@你/私信转述·不执行：其余静默存 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]）`;
     case "silent":
       return `silent（完全免打扰：全部消息静默存入双端消息盒子 [${snap.inboxCount}/${snap.inboxMaxItems}]，手动拉取）`;
     case "observe":
     default:
-      return `observe（转述不执行：全房消息实时推送让你看见，绝不自动干活；消息盒子 [${snap.inboxCount}/${snap.inboxMaxItems}]）`;
+      return `observe（转述不执行·${scopeTag}：${snap.wakeScope === "mention-only" ? "仅 @你/@所有人/私信 推送转述，其余静默存 inbox" : "全房消息实时推送让你看见，绝不自动干活"}；消息盒子 [${snap.inboxCount}/${snap.inboxMaxItems}]）`;
   }
 }

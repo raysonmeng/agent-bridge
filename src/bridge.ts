@@ -195,15 +195,15 @@ function applyPendingHumanModeGrant(): void {
       } else if (grant.action === "mention") {
         policy.setMention();
       } else if (grant.action === "observe") {
-        policy.setObserve();
+        policy.setObserve(grant.peers, grant.wakeScope);
       } else if (grant.action === "watch" && grant.peerId) {
-        policy.watchPeer(grant.peerId);
+        policy.watchPeer(grant.peerId, grant.wakeScope);
       } else if (grant.action === "unwatch" && grant.peerId) {
         policy.unwatchPeer(grant.peerId);
       } else if (grant.action === "full-trust") {
-        policy.setFullTrust();
+        policy.setFullTrust(grant.wakeScope);
       } else if (grant.action === "trust" && grant.peerId) {
-        policy.grantTrust(grant.peerId);
+        policy.grantTrust(grant.peerId, grant.wakeScope);
       } else if (grant.action === "untrust" && grant.peerId) {
         policy.revokeTrust(grant.peerId);
       }
@@ -364,6 +364,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     const peers = Array.isArray(body.peers)
       ? body.peers.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : undefined;
+    const wakeScope = body.wakeScope === "mention-only" ? "mention-only" : body.wakeScope === "all" ? "all" : undefined;
     if (!modeAction) {
       return { ok: true, text: formatQuickStatusText() };
     }
@@ -373,15 +374,15 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent") policy.setSilent();
       else if (modeAction === "mention") policy.setMention();
-      else if (modeAction === "observe") policy.setObserve(peers);
-      else if (modeAction === "full-trust") policy.setFullTrust();
-      else if (modeAction === "watch" && peerId) policy.watchPeer(peerId);
+      else if (modeAction === "observe") policy.setObserve(peers, wakeScope);
+      else if (modeAction === "full-trust") policy.setFullTrust(wakeScope);
+      else if (modeAction === "watch" && peerId) policy.watchPeer(peerId, wakeScope);
       else if (modeAction === "unwatch" && peerId) policy.unwatchPeer(peerId);
-      else if (modeAction === "trust" && peerId) policy.grantTrust(peerId);
+      else if (modeAction === "trust" && peerId) policy.grantTrust(peerId, wakeScope);
       else if (modeAction === "untrust" && peerId) policy.revokeTrust(peerId);
       else throw new Error(`未知或缺少参数的模式指令：${modeAction}`);
     });
-    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : peers?.length ? ` (${peers.join(",")})` : ""}`);
+    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : peers?.length ? ` (${peers.join(",")})` : ""}${wakeScope ? ` [${wakeScope}]` : ""}`);
     return { ok: true, text: `✅ 模式已即时更新：${formatModeSummary(p2pNode.policy)}` };
   }
   if (action === "join") {

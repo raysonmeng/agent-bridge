@@ -28,14 +28,14 @@ const RUN_WITH_BUN = join(__dirname, "run-with-bun.mjs");
 const ABG_P2P_JS = join(__dirname, "abg-p2p.js");
 
 const HELP_CHEATSHEET = [
-  "$abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>]  # 建房/进房（未传 --name 自动按会话取名）",
+  "$abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房",
   "$abg rooms                                                       # 查看本机活跃房间列表",
   "$abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "$abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
   "$abg who | status                                                # 查看当前房间在线成员与模式",
   "$abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
-  "$abg mode [silent | observe [peerId,...]]                        # 2 档只读模式：完全不打扰 / 转述不执行（可指定成员）",
-  "$abg mode [trust <id> | untrust <id> | full-trust]               # 执行授权（即时生效）",
+  "$abg mode [silent | observe [peerId,...]] [--all | --mention-only] # 只读模式 + 触发范围（全盘/仅被@）",
+  "$abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 执行授权 + 触发范围（即时生效）",
   "$abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");
 
@@ -88,14 +88,23 @@ function parseCodexAbgPrompt(prompt) {
     return { sub, tokens: rest ? tokenize(rest) : [] };
   }
   const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
-  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(fullRest)) {
-    return { sub: "mode", tokens: ["full-trust"] };
+  const zhScope = /\s*(?:仅@|被@|艾特|mention(?:-only)?)\s*$/i.test(fullRest)
+    ? ["--mention-only"]
+    : /\s*(?:全盘|全部|广播|all)\s*$/i.test(fullRest)
+      ? ["--all"]
+      : [];
+  const zhBase = zhScope.length > 0 ? fullRest.replace(/\s*(?:仅@|被@|艾特|mention(?:-only)?|全盘|全部|广播|all)\s*$/i, "").trim() : fullRest;
+  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(zhBase)) {
+    return { sub: "mode", tokens: ["full-trust", ...zhScope] };
   }
-  if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(fullRest)) {
-    return { sub: "mode", tokens: ["observe"] };
+  if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(zhBase)) {
+    return { sub: "mode", tokens: ["observe", ...zhScope] };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:静音|免打扰)(?:模式)?$/.test(fullRest)) {
     return { sub: "mode", tokens: ["silent"] };
+  }
+  if (/^(?:开启|切[换到]?|设为?)?(?:仅@|提[及到]|mention)(?:模式)?$/i.test(fullRest)) {
+    return { sub: "mode", tokens: ["observe", "--mention-only"] };
   }
   if (/^(?:退房|退出房间|离开房间)$/.test(fullRest)) {
     return { sub: "leave", tokens: [] };

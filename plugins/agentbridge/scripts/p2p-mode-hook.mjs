@@ -21,14 +21,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const HELP_CHEATSHEET = [
-  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>]  # 建房/进房（未传 --name 自动按会话取名）",
+  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房",
   "/abg rooms                                                       # 查看本机活跃房间列表",
   "/abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "/abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
   "/abg who | status                                                # 查看当前房间在线成员与模式",
   "/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
-  "/abg mode [silent | observe [peerId,...]]                        # 2 档只读模式：完全不打扰 / 转述不执行（可指定成员）",
-  "/abg mode [trust <id> | untrust <id> | full-trust]               # 执行授权（即时生效）",
+  "/abg mode [silent | observe [peerId,...]] [--all | --mention-only] # 只读模式 + 触发范围（全盘/仅被@）",
+  "/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 执行授权 + 触发范围（即时生效）",
   "/abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");
 
@@ -82,16 +82,37 @@ function tokenize(rest) {
 function parseModeArgs(rest) {
   const trimmed = rest.trim();
   if (!trimmed) return { action: "" };
-  const parts = trimmed.split(/\s+/);
+  const rawParts = trimmed.split(/\s+/);
+  let wakeScope;
+  const parts = [];
+  for (const tok of rawParts) {
+    const low = tok.toLowerCase();
+    if (low === "--mention-only" || low === "--mention") {
+      if (wakeScope && wakeScope !== "mention-only") return null;
+      wakeScope = "mention-only";
+    } else if (low === "--all") {
+      if (wakeScope && wakeScope !== "all") return null;
+      wakeScope = "all";
+    } else {
+      parts.push(tok);
+    }
+  }
+  if (parts.length === 0) return null;
   const sub = parts[0].toLowerCase();
   if (sub === "observe") {
     const peers = parts.slice(1).join(",").split(",").map((s) => s.trim()).filter(Boolean);
-    return peers.length > 0 ? { action: "observe", peers } : { action: "observe" };
+    return { action: "observe", ...(peers.length > 0 ? { peers } : {}), ...(wakeScope ? { wakeScope } : {}) };
   }
-  if (sub === "silent" || sub === "mention" || sub === "full-trust") {
+  if (sub === "silent" || sub === "mention") {
     return { action: sub };
   }
-  if ((sub === "watch" || sub === "unwatch" || sub === "trust" || sub === "untrust") && parts[1]) {
+  if (sub === "full-trust") {
+    return { action: "full-trust", ...(wakeScope ? { wakeScope } : {}) };
+  }
+  if ((sub === "watch" || sub === "trust") && parts[1]) {
+    return { action: sub, peerId: parts[1], ...(wakeScope ? { wakeScope } : {}) };
+  }
+  if ((sub === "unwatch" || sub === "untrust") && parts[1]) {
     return { action: sub, peerId: parts[1] };
   }
   return null;
@@ -136,12 +157,18 @@ function parseJoinFull(rest) {
   let peer;
   let name;
   let explicitMode;
+  let explicitWakeScope;
   const watched = new Set();
   const trusted = new Set();
 
   const setExclusive = (next) => {
     if (explicitMode && explicitMode !== next) return false;
     explicitMode = next;
+    return true;
+  };
+  const setExclusiveWake = (next) => {
+    if (explicitWakeScope && explicitWakeScope !== next) return false;
+    explicitWakeScope = next;
     return true;
   };
   const addList = (raw, set) => {
@@ -176,6 +203,10 @@ function parseJoinFull(rest) {
       if (!setExclusive("observe")) return null;
     } else if (a === "--mention") {
       if (!setExclusive("mention")) return null;
+    } else if (a === "--mention-only") {
+      if (!setExclusiveWake("mention-only")) return null;
+    } else if (a === "--all") {
+      if (!setExclusiveWake("all")) return null;
     } else if (a === "--silent") {
       if (!setExclusive("silent")) return null;
     } else if (a === "--mode" || a.startsWith("--mode=")) {
@@ -203,15 +234,17 @@ function parseJoinFull(rest) {
   if (["silent", "mention", "observe", "watch"].includes(explicitMode) && trusted.size > 0) return null;
   if (explicitMode === "trust" && trusted.size === 0) return null;
   if (explicitMode === "watch" && watched.size === 0) return null;
+  if (explicitMode === "silent" && explicitWakeScope) return null;
 
   const expectedRoom = normalizeRoomName(room);
   if (!expectedRoom) return null;
 
   let initialPolicy;
-  if (explicitMode || watched.size > 0 || trusted.size > 0) {
+  if (explicitMode || explicitWakeScope || watched.size > 0 || trusted.size > 0) {
     const mode = explicitMode ?? (trusted.size > 0 ? "trust" : watched.size > 0 ? "watch" : "observe");
     initialPolicy = {
       mode,
+      ...(explicitWakeScope ? { wakeScope: explicitWakeScope } : {}),
       ...(watched.size > 0 ? { watchedPeers: [...watched] } : {}),
       ...(trusted.size > 0 ? { trustedPeers: [...trusted] } : {}),
     };
@@ -271,17 +304,23 @@ function parseAbgPrompt(prompt) {
   // Natural-language Chinese instant shortcuts so users typing `/abg 开启全信任` or `/abg 观察模式`
   // get the exact same ~200ms zero-LLM local mode switch on THIS Claude window (never misrouting to Bash!).
   const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
-  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(fullRest)) {
-    return { sub: "mode", rest: "full-trust" };
+  const zhScope = /\s*(?:仅@|被@|艾特|mention(?:-only)?)\s*$/i.test(fullRest)
+    ? " --mention-only"
+    : /\s*(?:全盘|全部|广播|all)\s*$/i.test(fullRest)
+      ? " --all"
+      : "";
+  const zhBase = zhScope ? fullRest.replace(/\s*(?:仅@|被@|艾特|mention(?:-only)?|全盘|全部|广播|all)\s*$/i, "").trim() : fullRest;
+  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(zhBase)) {
+    return { sub: "mode", rest: `full-trust${zhScope}` };
   }
-  if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(fullRest)) {
-    return { sub: "mode", rest: "observe" };
+  if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(zhBase)) {
+    return { sub: "mode", rest: `observe${zhScope}` };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:静音|免打扰)(?:模式)?$/.test(fullRest)) {
     return { sub: "mode", rest: "silent" };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:仅@|提[及到]|mention)(?:模式)?$/i.test(fullRest)) {
-    return { sub: "mode", rest: "mention" };
+    return { sub: "mode", rest: "observe --mention-only" };
   }
   if (/^(?:退房|退出房间|离开房间)$/.test(fullRest)) {
     return { sub: "leave", rest: "" };
@@ -419,6 +458,7 @@ if (bridgeRec) {
           modeAction: parsedMode.action,
           ...(parsedMode.peerId ? { peerId: parsedMode.peerId } : {}),
           ...(parsedMode.peers ? { peers: parsedMode.peers } : {}),
+          ...(parsedMode.wakeScope ? { wakeScope: parsedMode.wakeScope } : {}),
         });
         if (r?.text) stopWithOutput(r.text);
       }

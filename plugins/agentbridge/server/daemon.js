@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("6c0404d", "source"),
+  commit: defineString("0c8746c", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("82d13cc28b5e", "source")
+  codeHash: defineString("d66dd2151c36", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7699,6 +7699,7 @@ function formatInboxItemLine(item, selfPeerId) {
 
 class SessionPolicy {
   mode = "observe";
+  wakeScope = "all";
   watchedPeers = new Set;
   trustedPeers = new Set;
   inbox = [];
@@ -7707,6 +7708,12 @@ class SessionPolicy {
   wakeTimestamps = new Map;
   getMode() {
     return this.mode;
+  }
+  getWakeScope() {
+    return this.wakeScope;
+  }
+  setWakeScope(scope) {
+    this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
   }
   getTrustedPeers() {
     return [...this.trustedPeers];
@@ -7735,15 +7742,21 @@ class SessionPolicy {
   snapshot() {
     return {
       mode: this.mode,
+      wakeScope: this.wakeScope,
       watchedPeers: this.getWatchedPeers(),
       trustedPeers: this.getTrustedPeers(),
       inboxCount: this.inbox.length,
       inboxMaxItems: this.inboxMaxItems
     };
   }
-  setObserve(peers) {
+  setObserve(peers, wakeScope) {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (this.mode === "silent" || this.mode === "mention") {
+      this.wakeScope = "all";
+    }
     if (Array.isArray(peers) && peers.length > 0) {
       for (const raw of peers) {
         const clean = sanitizeInline(raw, 120);
@@ -7765,11 +7778,16 @@ class SessionPolicy {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
   }
-  watchPeer(peerId) {
+  watchPeer(peerId, wakeScope) {
     const clean = sanitizeInline(peerId, 120);
     if (!clean)
       throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
     this.watchedPeers.add(clean);
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (this.mode === "silent" || this.mode === "mention") {
+      this.wakeScope = "all";
+    }
     if (this.mode === "silent" || this.mode === "mention" || this.mode === "observe") {
       this.mode = "watch";
     }
@@ -7790,21 +7808,26 @@ class SessionPolicy {
         this.setMention();
         return;
       case "observe":
-        this.setObserve(action.peers);
+        this.setObserve(action.peers, action.wakeScope);
         return;
       case "watch":
-        this.watchPeer(action.peerId);
+        this.watchPeer(action.peerId, action.wakeScope);
         return;
       case "unwatch":
         this.unwatchPeer(action.peerId);
         return;
     }
   }
-  grantTrust(peerId) {
+  grantTrust(peerId, wakeScope) {
     const clean = sanitizeInline(peerId, 120);
     if (!clean)
       throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
     this.trustedPeers.add(clean);
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (this.mode === "silent" || this.mode === "mention") {
+      this.wakeScope = "all";
+    }
     if (this.mode !== "full-trust") {
       this.mode = "trust";
     }
@@ -7816,8 +7839,14 @@ class SessionPolicy {
     }
     return removed;
   }
-  setFullTrust() {
+  setFullTrust(wakeScope) {
+    const prevMode = this.mode;
     this.mode = "full-trust";
+    if (wakeScope) {
+      this.setWakeScope(wakeScope);
+    } else if (prevMode === "silent" || prevMode === "mention") {
+      this.wakeScope = "all";
+    }
   }
   isPeerTrusted(peerId) {
     if (this.mode === "full-trust")
@@ -7834,12 +7863,13 @@ class SessionPolicy {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
     this.mode = "observe";
+    this.wakeScope = initial.wakeScope === "mention-only" ? "mention-only" : "all";
     if (initial.mode === "silent") {
       this.setSilent();
     } else if (initial.mode === "mention") {
       this.setMention();
     } else if (initial.mode === "observe") {
-      this.setObserve();
+      this.setObserve(undefined, this.wakeScope);
     }
     for (const p of initial.watchedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
@@ -7852,7 +7882,7 @@ class SessionPolicy {
         this.grantTrust(clean);
     }
     if (initial.mode === "full-trust") {
-      this.setFullTrust();
+      this.setFullTrust(this.wakeScope);
     } else if (initial.mode === "trust" && this.trustedPeers.size === 0) {
       throw new Error("\u6307\u5B9A --mode trust \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --trust <peerId,...>");
     } else if (initial.mode === "watch" && this.watchedPeers.size === 0) {
@@ -7861,6 +7891,7 @@ class SessionPolicy {
   }
   restoreState(state) {
     this.mode = state.mode;
+    this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
     }
@@ -7920,19 +7951,24 @@ class SessionPolicy {
     const isDirectMention = mentions.includes(selfPeerId);
     const isAtAll = mentions.includes("*");
     const isWatched = this.watchedPeers.has(payload.originPeerId);
+    const isAddressedToMe = isDmToMe || isDirectMention || isAtAll;
+    const mentionOnly = this.wakeScope === "mention-only";
     let shouldWake = false;
-    if (trusted) {
-      shouldWake = true;
-    } else if (this.mode === "silent") {
+    if (this.mode === "silent") {
       shouldWake = false;
+    } else if (trusted) {
+      shouldWake = mentionOnly ? isAddressedToMe : true;
     } else if (this.mode === "observe") {
-      shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
+      if (!mentionOnly || isAddressedToMe) {
+        shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
+      }
     } else if (this.mode === "watch" || this.mode === "trust") {
-      if (isWatched || isDmToMe || isDirectMention || isAtAll) {
+      const eligible = mentionOnly ? isAddressedToMe && (this.watchedPeers.size === 0 || isWatched || isDmToMe || isDirectMention) : isWatched || isAddressedToMe;
+      if (eligible) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     } else if (this.mode === "mention") {
-      if (isDmToMe || isDirectMention || isAtAll) {
+      if (isAddressedToMe) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
       }
     }
@@ -7975,22 +8011,23 @@ class SessionPolicy {
 }
 function formatModeSummary(policy) {
   const snap = policy.snapshot();
+  const scopeTag = snap.wakeScope === "mention-only" ? "\u4EC5@\u4F60/\u79C1\u4FE1\u89E6\u53D1" : "\u5168\u76D8\u63A5\u6536";
   switch (snap.mode) {
     case "full-trust":
-      return "full-trust\uFF08\u5B8C\u5168\u4FE1\u4EFB\uFF1A\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u5E76\u6309\u534F\u4F5C\u6307\u4EE4\u6267\u884C\uFF09";
+      return `full-trust\uFF08\u5B8C\u5168\u4FE1\u4EFB\xB7${scopeTag}\uFF1A${snap.wakeScope === "mention-only" ? "\u4EC5 @\u4F60/@\u6240\u6709\u4EBA/\u79C1\u4FE1 \u89E6\u53D1\u534F\u4F5C\u6267\u884C\uFF0C\u666E\u901A\u5E7F\u64AD\u9759\u9ED8\u5B58 inbox" : "\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u5E76\u6309\u534F\u4F5C\u6307\u4EE4\u6267\u884C"}\uFF09`;
     case "trust": {
       const watchNote = snap.watchedPeers.length ? `\uFF1B\u540C\u65F6\u5B9A\u5411\u89C2\u5BDF [${snap.watchedPeers.join(", ")}]` : "";
-      return `trust\uFF08\u5B9A\u5411\u4FE1\u4EFB\uFF1A\u4EC5 [${snap.trustedPeers.join(", ")}] \u53EF\u9A71\u52A8\u6267\u884C${watchNote}\uFF0C\u5176\u4F59\u4EC5 @\u4F60/\u79C1\u4FE1 \u63D0\u9192\uFF09`;
+      return `trust\uFF08\u5B9A\u5411\u4FE1\u4EFB\xB7${scopeTag}\uFF1A\u4EC5 [${snap.trustedPeers.join(", ")}] \u53EF\u9A71\u52A8\u6267\u884C${watchNote}\uFF09`;
     }
     case "watch":
-      return `observe\uFF08\u5B9A\u5411\u8F6C\u8FF0\xB7\u4E0D\u6267\u884C\uFF1A\u4EC5 [${snap.watchedPeers.join(", ")}] \u53CA @\u4F60/\u79C1\u4FE1 \u5B9E\u65F6\u63A8\u9001\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
+      return `observe\uFF08\u5B9A\u5411\u8F6C\u8FF0\xB7\u4E0D\u6267\u884C\xB7${scopeTag}\uFF1A\u4EC5 [${snap.watchedPeers.join(", ")}] \u53CA @\u4F60/\u79C1\u4FE1 \u5B9E\u65F6\u63A8\u9001\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "mention":
-      return `mention\uFF08\u4EC5 @\u4F60/\u79C1\u4FE1 \u63D0\u9192\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
+      return `observe\uFF08\u4EC5@\u4F60/\u79C1\u4FE1\u8F6C\u8FF0\xB7\u4E0D\u6267\u884C\uFF1A\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "silent":
       return `silent\uFF08\u5B8C\u5168\u514D\u6253\u6270\uFF1A\u5168\u90E8\u6D88\u606F\u9759\u9ED8\u5B58\u5165\u53CC\u7AEF\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF0C\u624B\u52A8\u62C9\u53D6\uFF09`;
     case "observe":
     default:
-      return `observe\uFF08\u8F6C\u8FF0\u4E0D\u6267\u884C\uFF1A\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF1B\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
+      return `observe\uFF08\u8F6C\u8FF0\u4E0D\u6267\u884C\xB7${scopeTag}\uFF1A${snap.wakeScope === "mention-only" ? "\u4EC5 @\u4F60/@\u6240\u6709\u4EBA/\u79C1\u4FE1 \u63A8\u9001\u8F6C\u8FF0\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox" : "\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B"}\uFF1B\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
   }
 }
 
@@ -8021,22 +8058,42 @@ function parseHumanModeCommand(prompt) {
   const rest = (m[1] ?? "").trim();
   if (!rest)
     return null;
-  const parts = rest.split(/\s+/);
+  const rawParts = rest.split(/\s+/);
+  let wakeScope;
+  const parts = [];
+  for (const tok of rawParts) {
+    const low = tok.toLowerCase();
+    if (low === "--mention-only" || low === "--mention") {
+      if (wakeScope && wakeScope !== "mention-only")
+        return null;
+      wakeScope = "mention-only";
+    } else if (low === "--all") {
+      if (wakeScope && wakeScope !== "all")
+        return null;
+      wakeScope = "all";
+    } else {
+      parts.push(tok);
+    }
+  }
+  if (parts.length === 0)
+    return null;
   const sub = parts[0].toLowerCase();
   if (sub === "silent")
     return { action: "silent" };
   if (sub === "mention")
     return { action: "mention" };
-  if (sub === "observe")
-    return { action: "observe" };
+  if (sub === "observe") {
+    const peers = parts.slice(1).join(",").split(",").map((s) => s.trim()).filter(Boolean);
+    return { action: "observe", ...peers.length > 0 ? { peers } : {}, ...wakeScope ? { wakeScope } : {} };
+  }
   if (sub === "full-trust")
-    return { action: "full-trust" };
+    return { action: "full-trust", ...wakeScope ? { wakeScope } : {} };
   if (sub === "watch" && parts[1])
-    return { action: "watch", peerId: parts[1] };
+    return { action: "watch", peerId: parts[1], ...wakeScope ? { wakeScope } : {} };
   if (sub === "unwatch" && parts[1])
     return { action: "unwatch", peerId: parts[1] };
   if (sub === "trust" && parts[1])
-    return { action: "trust", peerId: parts[1] };
+    return { action: "trust", peerId: parts[1], ...wakeScope ? { wakeScope } : {} };
   if (sub === "untrust" && parts[1])
     return { action: "untrust", peerId: parts[1] };
   return null;
@@ -8061,6 +8118,7 @@ function parseJoinCliArgs(args) {
   let peer;
   let name;
   let explicitMode;
+  let explicitWakeScope;
   const watchedSet = new Set;
   const trustedSet = new Set;
   const setExclusiveMode = (next) => {
@@ -8068,6 +8126,12 @@ function parseJoinCliArgs(args) {
       throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A ${explicitMode} \u548C ${next}`);
     }
     explicitMode = next;
+  };
+  const setExclusiveWakeScope = (next) => {
+    if (explicitWakeScope && explicitWakeScope !== next) {
+      throw new Error("\u53C2\u6570\u51B2\u7A81\uFF1A\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --all \u548C --mention-only");
+    }
+    explicitWakeScope = next;
   };
   const requireValue = (flag, val) => {
     if (!val || val.startsWith("-")) {
@@ -8101,6 +8165,10 @@ function parseJoinCliArgs(args) {
       setExclusiveMode("observe");
     else if (a === "--mention")
       setExclusiveMode("mention");
+    else if (a === "--mention-only")
+      setExclusiveWakeScope("mention-only");
+    else if (a === "--all")
+      setExclusiveWakeScope("all");
     else if (a === "--silent")
       setExclusiveMode("silent");
     else if (a === "--mode") {
@@ -8148,11 +8216,15 @@ function parseJoinCliArgs(args) {
   if (explicitMode === "watch" && watchedSet.size === 0) {
     throw new Error("\u6307\u5B9A --mode watch \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --watch <peerId,...>");
   }
+  if (explicitMode === "silent" && explicitWakeScope) {
+    throw new Error(`\u53C2\u6570\u51B2\u7A81\uFF1A--silent \u514D\u6253\u6270\u6A21\u5F0F\u4E0D\u80FD\u540C\u65F6\u6307\u5B9A --${explicitWakeScope}`);
+  }
   let initialPolicy;
-  if (explicitMode || watchedSet.size > 0 || trustedSet.size > 0) {
+  if (explicitMode || explicitWakeScope || watchedSet.size > 0 || trustedSet.size > 0) {
     const resolvedMode = explicitMode ?? (trustedSet.size > 0 ? "trust" : watchedSet.size > 0 ? "watch" : "observe");
     initialPolicy = {
       mode: resolvedMode,
+      ...explicitWakeScope ? { wakeScope: explicitWakeScope } : {},
       ...watchedSet.size > 0 ? { watchedPeers: [...watchedSet] } : {},
       ...trustedSet.size > 0 ? { trustedPeers: [...trustedSet] } : {}
     };
@@ -8469,6 +8541,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     knownPeers: Array.isArray(raw.knownPeers) ? raw.knownPeers : [],
     policy: {
       mode,
+      ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
       trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
       ...typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems) ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) } : {}
@@ -9014,6 +9087,7 @@ class P2PRoomNode extends EventEmitter2 {
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer.peerId),
       policy: {
         mode: snap.mode,
+        wakeScope: snap.wakeScope,
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
         inboxMaxItems: snap.inboxMaxItems
@@ -9207,6 +9281,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.outbox.length = 0;
     this.policy.restoreState({
       mode: snap.policy.mode,
+      wakeScope: snap.policy.wakeScope,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
       inbox: snap.inbox,
@@ -10815,12 +10890,13 @@ var CODEX_P2P_TOOLS = [
   {
     type: "function",
     name: "agentbridge_p2p_mode_observe",
-    description: "Set receive-only mode: `silent` (no push, inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only specified peerIds while unlisted peers go to inbox). Legacy `watch`/`unwatch`/`mention` supported.",
+    description: "Set receive-only mode: `silent` (no push, inbox only) or `observe` (relay without executing; optionally pass `peers` and `wake_scope`: `'all'` or `'mention-only'`). Legacy `watch`/`unwatch`/`mention` supported.",
     inputSchema: {
       type: "object",
       properties: {
         mode: { type: "string", enum: ["observe", "silent", "watch", "unwatch", "mention"] },
         peers: { type: "array", items: { type: "string", minLength: 1, maxLength: 128 } },
+        wake_scope: { type: "string", enum: ["all", "mention-only"] },
         peer_id: { type: "string", minLength: 1, maxLength: 128 }
       },
       additionalProperties: false
@@ -11169,9 +11245,9 @@ class CodexP2PManager {
           if (!node || !node.active)
             return { ok: false, error: "\u5F53\u524D Codex \u7EBF\u7A0B\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4" };
           if (action.grant === "full-trust")
-            node.commitPolicy((p) => p.setFullTrust());
+            node.commitPolicy((p) => p.setFullTrust(action.wakeScope));
           else if (action.grant === "trust" && action.peerId)
-            node.commitPolicy((p) => p.grantTrust(action.peerId));
+            node.commitPolicy((p) => p.grantTrust(action.peerId, action.wakeScope));
           else if (action.grant === "untrust" && action.peerId)
             node.commitPolicy((p) => p.revokeTrust(action.peerId));
           else
@@ -11255,16 +11331,24 @@ class CodexP2PManager {
       const mode = typeof args.mode === "string" ? args.mode.toLowerCase() : "observe";
       const peerId = typeof args.peer_id === "string" ? args.peer_id.trim() : "";
       const peers = Array.isArray(args.peers) ? args.peers.filter((x) => typeof x === "string" && x.trim().length > 0) : undefined;
+      const wakeScope = args.wake_scope === "mention-only" ? "mention-only" : args.wake_scope === "all" ? "all" : undefined;
       if (mode === "watch" || mode === "unwatch") {
         if (!peerId)
           return wrap(false, `peer_id is required for mode=${mode}`);
-        const resp = await this.handleControl({ action: "mode_receive", receive: { mode, peerId } });
+        const resp = await this.handleControl({
+          action: "mode_receive",
+          receive: mode === "watch" ? { mode, peerId, ...wakeScope ? { wakeScope } : {} } : { mode, peerId }
+        });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }
       if (mode === "observe") {
         const resp = await this.handleControl({
           action: "mode_receive",
-          receive: peers?.length ? { mode: "observe", peers } : { mode: "observe" }
+          receive: {
+            mode: "observe",
+            ...peers?.length ? { peers } : {},
+            ...wakeScope ? { wakeScope } : {}
+          }
         });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }

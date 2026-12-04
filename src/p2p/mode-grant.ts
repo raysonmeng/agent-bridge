@@ -3,12 +3,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { normalizeRoomName, sanitizeInline } from "./protocol";
-import { initialPolicyRequiresGrant, type InitialRoomPolicy, type SessionAuthMode } from "./session-policy";
+import {
+  initialPolicyRequiresGrant,
+  type InitialRoomPolicy,
+  type SessionAuthMode,
+  type WakeScope,
+} from "./session-policy";
 
 export interface ModeCommandGrant {
   id: string;
   action: "silent" | "mention" | "watch" | "unwatch" | "observe" | "trust" | "untrust" | "full-trust";
   peerId?: string;
+  peers?: string[];
+  wakeScope?: WakeScope;
   issuedAt: number;
   cwd: string;
 }
@@ -52,15 +59,33 @@ export function parseHumanModeCommand(prompt: string): Omit<ModeCommandGrant, "i
   if (!m) return null;
   const rest = (m[1] ?? "").trim();
   if (!rest) return null;
-  const parts = rest.split(/\s+/);
+  const rawParts = rest.split(/\s+/);
+  let wakeScope: WakeScope | undefined;
+  const parts: string[] = [];
+  for (const tok of rawParts) {
+    const low = tok.toLowerCase();
+    if (low === "--mention-only" || low === "--mention") {
+      if (wakeScope && wakeScope !== "mention-only") return null;
+      wakeScope = "mention-only";
+    } else if (low === "--all") {
+      if (wakeScope && wakeScope !== "all") return null;
+      wakeScope = "all";
+    } else {
+      parts.push(tok);
+    }
+  }
+  if (parts.length === 0) return null;
   const sub = parts[0]!.toLowerCase();
   if (sub === "silent") return { action: "silent" };
   if (sub === "mention") return { action: "mention" };
-  if (sub === "observe") return { action: "observe" };
-  if (sub === "full-trust") return { action: "full-trust" };
-  if (sub === "watch" && parts[1]) return { action: "watch", peerId: parts[1] };
+  if (sub === "observe") {
+    const peers = parts.slice(1).join(",").split(",").map((s) => s.trim()).filter(Boolean);
+    return { action: "observe", ...(peers.length > 0 ? { peers } : {}), ...(wakeScope ? { wakeScope } : {}) };
+  }
+  if (sub === "full-trust") return { action: "full-trust", ...(wakeScope ? { wakeScope } : {}) };
+  if (sub === "watch" && parts[1]) return { action: "watch", peerId: parts[1], ...(wakeScope ? { wakeScope } : {}) };
   if (sub === "unwatch" && parts[1]) return { action: "unwatch", peerId: parts[1] };
-  if (sub === "trust" && parts[1]) return { action: "trust", peerId: parts[1] };
+  if (sub === "trust" && parts[1]) return { action: "trust", peerId: parts[1], ...(wakeScope ? { wakeScope } : {}) };
   if (sub === "untrust" && parts[1]) return { action: "untrust", peerId: parts[1] };
   return null;
 }
@@ -104,6 +129,7 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
   let name: string | undefined;
 
   let explicitMode: SessionAuthMode | undefined;
+  let explicitWakeScope: WakeScope | undefined;
   const watchedSet = new Set<string>();
   const trustedSet = new Set<string>();
 
@@ -112,6 +138,13 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
       throw new Error(`参数冲突：不能同时指定 ${explicitMode} 和 ${next}`);
     }
     explicitMode = next;
+  };
+
+  const setExclusiveWakeScope = (next: WakeScope) => {
+    if (explicitWakeScope && explicitWakeScope !== next) {
+      throw new Error("参数冲突：不能同时指定 --all 和 --mention-only");
+    }
+    explicitWakeScope = next;
   };
 
   const requireValue = (flag: string, val: string | undefined): string => {
@@ -135,6 +168,8 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     else if (a === "--full-trust") setExclusiveMode("full-trust");
     else if (a === "--observe") setExclusiveMode("observe");
     else if (a === "--mention") setExclusiveMode("mention");
+    else if (a === "--mention-only") setExclusiveWakeScope("mention-only");
+    else if (a === "--all") setExclusiveWakeScope("all");
     else if (a === "--silent") setExclusiveMode("silent");
     else if (a === "--mode") {
       const m = requireValue("--mode", args[++i]).toLowerCase();
@@ -184,12 +219,17 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     throw new Error("指定 --mode watch 时必须同时提供 --watch <peerId,...>");
   }
 
+  if (explicitMode === "silent" && explicitWakeScope) {
+    throw new Error(`参数冲突：--silent 免打扰模式不能同时指定 --${explicitWakeScope}`);
+  }
+
   let initialPolicy: InitialRoomPolicy | undefined;
-  if (explicitMode || watchedSet.size > 0 || trustedSet.size > 0) {
+  if (explicitMode || explicitWakeScope || watchedSet.size > 0 || trustedSet.size > 0) {
     const resolvedMode: SessionAuthMode =
       explicitMode ?? (trustedSet.size > 0 ? "trust" : watchedSet.size > 0 ? "watch" : "observe");
     initialPolicy = {
       mode: resolvedMode,
+      ...(explicitWakeScope ? { wakeScope: explicitWakeScope } : {}),
       ...(watchedSet.size > 0 ? { watchedPeers: [...watchedSet] } : {}),
       ...(trustedSet.size > 0 ? { trustedPeers: [...trustedSet] } : {}),
     };

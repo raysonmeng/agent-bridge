@@ -639,7 +639,7 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_mode_observe",
           description:
-            "Set receive-only mode: `silent` (no push, bounded deque inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only listed peerIds while unlisted peers go silently to inbox). Legacy `watch`/`unwatch`/`mention` still supported. Execution trust elevation is human-only.",
+            "Set receive-only mode: `silent` (no push, bounded deque inbox only) or `observe` (relay without executing; optionally pass `peers` and `wake_scope`: `'all'` for all broadcasts or `'mention-only'` for @you/@all/DM only). Legacy `watch`/`unwatch`/`mention` still supported. Execution trust elevation is human-only.",
           inputSchema: {
             type: "object" as const,
             properties: {
@@ -652,6 +652,11 @@ export class ClaudeAdapter extends EventEmitter {
                 type: "array",
                 items: { type: "string" },
                 description: "Optional list of peerIds to observe when mode='observe' (unlisted peers go to inbox).",
+              },
+              wake_scope: {
+                type: "string",
+                enum: ["all", "mention-only"],
+                description: "Wake scope: 'all' (all broadcasts) or 'mention-only' (@you / @all / DM only).",
               },
               peer_id: {
                 type: "string",
@@ -1233,6 +1238,7 @@ export class ClaudeAdapter extends EventEmitter {
     const peers = Array.isArray(args?.peers)
       ? args.peers.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : undefined;
+    const wakeScope = args?.wake_scope === "mention-only" ? "mention-only" : args?.wake_scope === "all" ? "all" : undefined;
     if (mode === "watch" || mode === "unwatch") {
       if (!peerId) {
         return { content: [{ type: "text" as const, text: `Error: mode=${mode} requires peer_id.` }], isError: true };
@@ -1240,11 +1246,17 @@ export class ClaudeAdapter extends EventEmitter {
       if (!this.p2pHandler.setReceiveMode) {
         return { content: [{ type: "text" as const, text: "Error: receive mode handler unavailable." }], isError: true };
       }
-      const res = this.p2pHandler.setReceiveMode({ mode, peerId });
+      const res = this.p2pHandler.setReceiveMode(
+        mode === "watch" ? { mode, peerId, ...(wakeScope ? { wakeScope } : {}) } : { mode, peerId },
+      );
       return { content: [{ type: "text" as const, text: `✅ 定向接收已更新：${res.summary}` }] };
     }
     if (mode === "observe" && this.p2pHandler.setReceiveMode) {
-      const res = this.p2pHandler.setReceiveMode(peers?.length ? { mode: "observe", peers } : { mode: "observe" });
+      const res = this.p2pHandler.setReceiveMode({
+        mode: "observe",
+        ...(peers?.length ? { peers } : {}),
+        ...(wakeScope ? { wakeScope } : {}),
+      });
       return { content: [{ type: "text" as const, text: `✅ 接收模式已更新：${res.summary}` }] };
     }
     if ((mode === "silent" || mode === "mention") && this.p2pHandler.setReceiveMode) {

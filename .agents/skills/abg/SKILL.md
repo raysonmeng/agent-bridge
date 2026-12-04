@@ -11,7 +11,7 @@ Use this skill whenever the user types `/abg ...` (or `$abg ...` in Codex) or as
 If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately display the cheat-sheet below without starting any listener:
 
 ```text
-/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>]  # 建房/进房（未传 --name 自动按会话取名）
+/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房
 /abg rooms                                                                        # 查看本机活跃房间列表
 /abg invite                                                                       # 打印带局域网地址+密钥的邀请卡
 /abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]                  # 发言 / @某人 / @所有人 / 私信
@@ -19,8 +19,8 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>                 # 双端消息盒子（不传参默认拉顶部最旧 1 条并带发送时间；默认上限 100）
 /abg wait [--timeout <秒>] [--since <messageId>]                                  # 零轮询阻塞等待新消息（仅 T-Desk / 无唤醒通道时使用）
 /abg listen [--since <messageId>]                                                 # 持续流式监听房间唤醒消息（每条输出一行）
-/abg mode [silent | observe [peerId,...]]                                         # 2 档只读模式：完全不打扰 / 转述不执行（可指定成员，其余进 inbox）
-/abg mode [trust <id> | untrust <id> | full-trust]                                # 执行授权（仅人类确认可提权）
+/abg mode [silent | observe [peerId,...]] [--all | --mention-only]                # 2 档只读模式 + 触发范围（全盘接收 / 仅被@或私信触发）
+/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only]       # 执行授权 + 触发范围（仅人类确认可提权）
 /abg gateway [status | start | stop | install | uninstall]                        # 管理本机单端口常驻网关（默认 18765，支持系统自启守护）
 /abg leave                                                                        # 退出当前房间并清除持久化快照
 ```

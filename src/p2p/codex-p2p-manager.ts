@@ -81,12 +81,13 @@ export const CODEX_P2P_TOOLS = [
     type: "function",
     name: "agentbridge_p2p_mode_observe",
     description:
-      "Set receive-only mode: `silent` (no push, inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only specified peerIds while unlisted peers go to inbox). Legacy `watch`/`unwatch`/`mention` supported.",
+      "Set receive-only mode: `silent` (no push, inbox only) or `observe` (relay without executing; optionally pass `peers` and `wake_scope`: `'all'` or `'mention-only'`). Legacy `watch`/`unwatch`/`mention` supported.",
     inputSchema: {
       type: "object",
       properties: {
         mode: { type: "string", enum: ["observe", "silent", "watch", "unwatch", "mention"] },
         peers: { type: "array", items: { type: "string", minLength: 1, maxLength: 128 } },
+        wake_scope: { type: "string", enum: ["all", "mention-only"] },
         peer_id: { type: "string", minLength: 1, maxLength: 128 },
       },
       additionalProperties: false,
@@ -481,8 +482,8 @@ export class CodexP2PManager {
           }
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
-          if (action.grant === "full-trust") node.commitPolicy((p) => p.setFullTrust());
-          else if (action.grant === "trust" && action.peerId) node.commitPolicy((p) => p.grantTrust(action.peerId!));
+          if (action.grant === "full-trust") node.commitPolicy((p) => p.setFullTrust(action.wakeScope));
+          else if (action.grant === "trust" && action.peerId) node.commitPolicy((p) => p.grantTrust(action.peerId!, action.wakeScope));
           else if (action.grant === "untrust" && action.peerId) node.commitPolicy((p) => p.revokeTrust(action.peerId!));
           else return { ok: false, error: "缺少 peerId 参数" };
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
@@ -574,15 +575,23 @@ export class CodexP2PManager {
       const peers = Array.isArray(args.peers)
         ? args.peers.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
         : undefined;
+      const wakeScope = args.wake_scope === "mention-only" ? "mention-only" : args.wake_scope === "all" ? "all" : undefined;
       if (mode === "watch" || mode === "unwatch") {
         if (!peerId) return wrap(false, `peer_id is required for mode=${mode}`);
-        const resp = await this.handleControl({ action: "mode_receive", receive: { mode, peerId } });
+        const resp = await this.handleControl({
+          action: "mode_receive",
+          receive: mode === "watch" ? { mode, peerId, ...(wakeScope ? { wakeScope } : {}) } : { mode, peerId },
+        });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }
       if (mode === "observe") {
         const resp = await this.handleControl({
           action: "mode_receive",
-          receive: peers?.length ? { mode: "observe", peers } : { mode: "observe" },
+          receive: {
+            mode: "observe",
+            ...(peers?.length ? { peers } : {}),
+            ...(wakeScope ? { wakeScope } : {}),
+          },
         });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }
