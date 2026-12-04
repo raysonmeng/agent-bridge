@@ -30,6 +30,7 @@ import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant, p2pRuntimeRoot } fr
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
 import { resolveSessionDisplayName } from "./p2p/session-naming";
+import { parkGatewayMailbox, reclaimGatewayMailbox } from "./p2p/gateway-client";
 
 const originalEnv = { ...process.env };
 const localSessionId = randomUUID();
@@ -173,16 +174,22 @@ const p2pNode = new P2PRoomNode({
 });
 
 if (claudeSnapshotKey) {
-  void p2pNode
-    .restore({ timeoutMs: 2_500 })
-    .then((restored) => {
+  void (async () => {
+    try {
+      // If this machine's 18765 gateway was holding an offline mailbox while the Claude window was closed,
+      // reclaim it first so every message received while offline is flushed to the snapshot on disk!
+      const reclaimed = await reclaimGatewayMailbox(claudeSnapshotKey);
+      const restored = await p2pNode.restore({ timeoutMs: 2_500 });
       if (restored) {
-        log(`[P2P] Auto-restored Claude session ${claudeSnapshotKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()})`);
+        const stats = p2pNode.getInboxStats();
+        log(
+          `[P2P] Auto-restored Claude session ${claudeSnapshotKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()}, inbox=${stats.remaining}/${stats.maxSize}${reclaimed.reclaimed ? ", reclaimed machine mailbox" : ""})`,
+        );
       }
-    })
-    .catch((err) => {
+    } catch (err) {
       log(`[P2P] Claude session restore skipped: ${String(err)}`);
-    });
+    }
+  })();
 }
 
 function applyPendingHumanModeGrant(): void {
@@ -274,6 +281,7 @@ function formatQuickStatusText(): string {
       const tags: string[] = [p.agentType];
       if (p.peerId === s.peerId) tags.push("你");
       if (p.reconnecting) tags.push("重连中");
+      else if (p.offline) tags.push("离线");
       else if (!p.connected) tags.push("经中继");
       if (p.trusted) tags.push("已授信✅");
       else if (p.watched) tags.push("定向接收👁️");
@@ -1237,11 +1245,25 @@ function shutdown(reason: string) {
     /* ignore */
   }
   monitorStreamServer = null;
-  // Contract #3: when bound to an explicit Claude session ID, suspend (preserve snapshot & auth);
-  // otherwise leave promptly so ephemeral sessions never linger.
-  const p2pShutdown = claudeSnapshotKey ? p2pNode.suspend() : p2pNode.leave();
+  // Contract #3: when bound to an explicit Claude session ID, suspend (preserve snapshot & auth)
+  // AND hand off the route to this machine's always-on 18765 gateway as a machine-level offline
+  // mailbox so remote peers can deliver directly to THIS machine while the Claude window is closed!
+  const activeRoomBeforeShutdown = p2pNode.currentRoomId;
+  const activePeerBeforeShutdown = p2pNode.currentPeerId;
+  const p2pShutdown = claudeSnapshotKey
+    ? p2pNode.suspend().then(async (res) => {
+        if (res.suspended && activeRoomBeforeShutdown && activePeerBeforeShutdown) {
+          await parkGatewayMailbox({
+            snapshotKey: claudeSnapshotKey,
+            roomId: activeRoomBeforeShutdown,
+            peerId: activePeerBeforeShutdown,
+            agentType: "claude",
+          });
+        }
+      })
+    : p2pNode.leave();
   void Promise.allSettled([
-    Promise.race([p2pShutdown, new Promise<void>((r) => setTimeout(r, 500))]),
+    Promise.race([p2pShutdown, new Promise<void>((r) => setTimeout(r, 1_500))]),
     daemonClient.disconnect(),
   ]).finally(() => {
     clearTimeout(hardExit);

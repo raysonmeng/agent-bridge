@@ -310,6 +310,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     const tags: string[] = [p.agentType];
     if (p.peerId === s.peerId) tags.push("你");
     if (p.reconnecting) tags.push("重连中");
+    else if (p.offline) tags.push("离线");
     else if (!p.connected) tags.push("经中继");
     if (p.trusted) tags.push("已授信✅");
     else if (p.watched) tags.push("定向接收👁️");

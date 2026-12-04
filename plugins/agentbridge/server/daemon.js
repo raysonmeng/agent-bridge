@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("0c8746c", "source"),
+  commit: defineString("53386f2", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("d66dd2151c36", "source")
+  codeHash: defineString("f358d0672490", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -8539,6 +8539,10 @@ function parseSnapshotRaw(raw, expectedKey) {
     ...typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {},
     ...typeof raw.preferredPort === "number" && raw.preferredPort > 0 ? { preferredPort: raw.preferredPort } : {},
     knownPeers: Array.isArray(raw.knownPeers) ? raw.knownPeers : [],
+    ...Array.isArray(raw.offlinePeerIds) ? { offlinePeerIds: raw.offlinePeerIds.filter((x) => typeof x === "string" && x.length > 0) } : {},
+    ...raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer) ? {
+      offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-50)]))
+    } : {},
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
@@ -8920,7 +8924,7 @@ async function unregisterGatewayProxyRoute(roomId, peerId, opts = {}) {
         "Content-Type": "application/json",
         "X-ABG-Gateway-Secret": gw.controlSecret
       },
-      body: JSON.stringify({ roomId, peerId }),
+      body: JSON.stringify({ roomId, peerId, ...opts.snapshotKey ? { snapshotKey: opts.snapshotKey } : {} }),
       signal: AbortSignal.timeout(1500)
     });
   } catch {}
@@ -8965,6 +8969,8 @@ class P2PRoomNode extends EventEmitter2 {
   links = new Map;
   knownPeers = new Map;
   reconnecting = new Map;
+  offlinePeers = new Set;
+  offlineOutboxByPeer = new Map;
   dialingPeers = new Set;
   seenMessages = new Map;
   outbox = [];
@@ -9071,6 +9077,13 @@ class P2PRoomNode extends EventEmitter2 {
     for (const [pid, pub] of this.peerPublicKeys) {
       peerPubRecord[pid] = pub;
     }
+    const offlineOutboxRecord = {};
+    const nowMs = Date.now();
+    for (const [pid, msgs] of this.offlineOutboxByPeer) {
+      const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-50);
+      if (fresh.length > 0)
+        offlineOutboxRecord[pid] = fresh;
+    }
     const record = {
       version: 2,
       snapshotKey: this.opts.snapshotKey,
@@ -9085,6 +9098,8 @@ class P2PRoomNode extends EventEmitter2 {
       ...this.sessionToken ? { sessionToken: this.sessionToken } : {},
       ...this.server?.port && !this.opts.portRouter && !this.externalProxyRegistered ? { preferredPort: this.server.port } : {},
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer.peerId),
+      ...this.offlinePeers.size > 0 ? { offlinePeerIds: [...this.offlinePeers] } : {},
+      ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
       policy: {
         mode: snap.mode,
         wakeScope: snap.wakeScope,
@@ -9279,6 +9294,20 @@ class P2PRoomNode extends EventEmitter2 {
     }
     this.seenMessages.clear();
     this.outbox.length = 0;
+    this.offlinePeers.clear();
+    for (const pid of snap.offlinePeerIds ?? []) {
+      if (pid && pid !== snap.peerId)
+        this.offlinePeers.add(pid);
+    }
+    this.offlineOutboxByPeer.clear();
+    if (snap.offlineOutboxByPeer) {
+      const nowMs = Date.now();
+      for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
+        const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
+        if (fresh.length > 0)
+          this.offlineOutboxByPeer.set(pid, fresh);
+      }
+    }
     this.policy.restoreState({
       mode: snap.policy.mode,
       wakeScope: snap.policy.wakeScope,
@@ -9395,6 +9424,8 @@ class P2PRoomNode extends EventEmitter2 {
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
+    this.offlinePeers.clear();
+    this.offlineOutboxByPeer.clear();
     this.policy.clearInbox();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -9487,7 +9518,10 @@ class P2PRoomNode extends EventEmitter2 {
     }
     if (this.externalProxyRegistered && previousRoom && selfId) {
       this.externalProxyRegistered = false;
-      await unregisterGatewayProxyRoute(previousRoom, selfId, { runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(() => {});
+      await unregisterGatewayProxyRoute(previousRoom, selfId, {
+        runtimeRoot: this.opts.gatewayRuntimeRoot,
+        ...opts.explicit && this.opts.snapshotKey ? { snapshotKey: this.opts.snapshotKey } : {}
+      }).catch(() => {});
     }
     const srv = this.server;
     this.server = null;
@@ -9512,6 +9546,8 @@ class P2PRoomNode extends EventEmitter2 {
     if (opts.explicit)
       this.sessionToken = undefined;
     this.knownPeers.clear();
+    this.offlinePeers.clear();
+    this.offlineOutboxByPeer.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
@@ -9826,6 +9862,7 @@ class P2PRoomNode extends EventEmitter2 {
         roomId: this.roomId,
         peers: this.listKnownPeers()
       });
+      this.flushPeerOfflineOutbox(peer.peerId, link);
       this.scheduleGossip();
       this.flushOutbox();
       return;
@@ -10100,6 +10137,7 @@ class P2PRoomNode extends EventEmitter2 {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
           } else {
             this.mergePeers(frame.peers);
+            this.flushPeerOfflineOutbox(remotePeer.peerId, link);
             this.scheduleGossip();
             this.flushOutbox();
           }
@@ -10138,6 +10176,7 @@ class P2PRoomNode extends EventEmitter2 {
     }
     const wasKnown = this.knownPeers.has(peer.peerId);
     const wasReconnecting = this.reconnecting.has(peer.peerId);
+    const wasOffline = this.offlinePeers.delete(peer.peerId);
     if (wasReconnecting) {
       const rec = this.reconnecting.get(peer.peerId);
       if (rec.timer)
@@ -10147,9 +10186,9 @@ class P2PRoomNode extends EventEmitter2 {
     this.links.set(peer.peerId, link);
     this.knownPeers.set(peer.peerId, peer);
     this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
-    if (!wasKnown && !wasReconnecting) {
+    if (!wasKnown && !wasReconnecting && !wasOffline) {
       this.emit("peerJoined", peer);
-    } else if (wasReconnecting) {
+    } else if (wasReconnecting || wasOffline) {
       this.emit("peerReconnected", peer);
     }
     this.persistSnapshotNow();
@@ -10168,7 +10207,7 @@ class P2PRoomNode extends EventEmitter2 {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
-      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
+      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
         this.dialPeerMesh(p);
       }
     }
@@ -10344,6 +10383,35 @@ class P2PRoomNode extends EventEmitter2 {
     }
     this.rememberMessageId(payload.messageId);
     const delivered = this.dispatchPayload(payload);
+    const queuedForPeers = [];
+    if (dmTo) {
+      if (!this.links.has(dmTo) && (this.reconnecting.has(dmTo) || this.offlinePeers.has(dmTo))) {
+        this.enqueuePeerOfflineOutbox(dmTo, payload);
+        queuedForPeers.push(this.knownPeers.get(dmTo)?.displayName ?? dmTo);
+      }
+    } else {
+      for (const [pid, peerInfo] of this.knownPeers) {
+        if (pid === this.selfPeer.peerId || this.links.has(pid))
+          continue;
+        if (this.reconnecting.has(pid) || this.offlinePeers.has(pid)) {
+          this.enqueuePeerOfflineOutbox(pid, payload);
+          queuedForPeers.push(peerInfo.displayName || pid);
+        }
+      }
+    }
+    if (queuedForPeers.length > 0) {
+      this.persistSnapshotNow();
+    }
+    if (delivered === 0 && queuedForPeers.length > 0) {
+      const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? `\uFF08@${mentions.join(", ")}\uFF09` : "";
+      return {
+        ok: true,
+        messageId: payload.messageId,
+        deliveredPeers: 0,
+        queued: true,
+        info: `\u76EE\u6807\u79BB\u7EBF/\u91CD\u8FDE\u4E2D\uFF0C\u6D88\u606F${tag}\u5DF2\u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1\u7ED9 [${queuedForPeers.join("\u3001")}]`
+      };
+    }
     if (delivered === 0 && this.reconnecting.size > 0) {
       if (this.outbox.length >= MAX_OUTBOX)
         this.outbox.shift();
@@ -10366,13 +10434,45 @@ class P2PRoomNode extends EventEmitter2 {
       };
     }
     const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? `\uFF08@${mentions.join(", ")}\uFF09` : "";
+    const offlineNote = queuedForPeers.length > 0 ? `\uFF1B\u53E6\u4E3A\u79BB\u7EBF\u6210\u5458 [${queuedForPeers.join("\u3001")}] \u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1` : "";
     return {
       ok: true,
       messageId: payload.messageId,
       deliveredPeers: delivered,
-      queued: false,
-      info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u90BB\u5C45\u8282\u70B9\uFF09`
+      queued: queuedForPeers.length > 0,
+      info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}\uFF09`
     };
+  }
+  enqueuePeerOfflineOutbox(peerId, payload) {
+    const nowMs = Date.now();
+    const list = (this.offlineOutboxByPeer.get(peerId) ?? []).filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
+    if (list.length >= 50)
+      list.shift();
+    list.push(payload);
+    this.offlineOutboxByPeer.set(peerId, list);
+  }
+  flushPeerOfflineOutbox(peerId, link) {
+    const queued = this.offlineOutboxByPeer.get(peerId);
+    if (!queued || queued.length === 0)
+      return;
+    const nowMs = Date.now();
+    const valid = queued.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
+    this.offlineOutboxByPeer.delete(peerId);
+    let sentCount = 0;
+    const unsent = [];
+    for (const payload of valid) {
+      const ok = link.send({ type: "chat", payload: { ...payload, hop: 1 } });
+      if (ok)
+        sentCount++;
+      else
+        unsent.push(payload);
+    }
+    if (unsent.length > 0) {
+      this.offlineOutboxByPeer.set(peerId, unsent);
+    }
+    if (sentCount > 0) {
+      this.log(`Flushed ${sentCount} offline message(s) to reconnected peer ${peerId}`);
+    }
   }
   dispatchPayload(payload) {
     let sent = 0;
@@ -10418,6 +10518,8 @@ class P2PRoomNode extends EventEmitter2 {
     }
     const peer = this.knownPeers.get(peerId);
     this.knownPeers.delete(peerId);
+    this.offlinePeers.delete(peerId);
+    this.offlineOutboxByPeer.delete(peerId);
     this.policy.revokeTrust(peerId);
     if (this.advertisedLoopbackUrl && this.opts.enableLocalIndex !== false && this.roomId) {
       this.registerLocalIndex(this.advertisedLoopbackUrl);
@@ -10460,10 +10562,12 @@ class P2PRoomNode extends EventEmitter2 {
     const remaining = entry.deadlineAt - Date.now();
     if (remaining <= 0) {
       this.reconnecting.delete(entry.peer.peerId);
-      this.knownPeers.delete(entry.peer.peerId);
+      this.offlinePeers.add(entry.peer.peerId);
       if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
         this.outbox.length = 0;
       }
+      this.persistSnapshotNow();
+      this.emit("peerOffline", entry.peer);
       this.emit("peerLeft", { peer: entry.peer, graceful: false });
       return;
     }
@@ -10569,6 +10673,7 @@ class P2PRoomNode extends EventEmitter2 {
       ...p,
       connected: p.peerId === this.selfPeer?.peerId || this.links.has(p.peerId),
       reconnecting: this.reconnecting.has(p.peerId),
+      offline: this.offlinePeers.has(p.peerId),
       watched: watched.has(p.peerId),
       trusted: this.policy.isPeerTrusted(p.peerId)
     }));

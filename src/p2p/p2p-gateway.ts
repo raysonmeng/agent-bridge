@@ -158,6 +158,7 @@ export class P2PGatewayServer {
   private readonly controlSecret: string;
   private readonly sessions = new Map<string, HostedSession>();
   private readonly proxyRoutes = new Map<string, GatewayProxyRegistration>();
+  private readonly parkedMailboxes = new Set<string>();
   private controlServer: ReturnType<typeof Bun.serve> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private phase1ReadyPromise: Promise<void> = Promise.resolve();
@@ -370,14 +371,17 @@ export class P2PGatewayServer {
       return 0;
     }
 
-    // Only auto-host agy / cli / standalone codex-queue snapshots inside the gateway;
-    // managed Claude MCP bridge and managed Codex pair daemon own their own process lifecycles.
+    // Auto-host agy / cli / standalone codex-queue / codex-desktop snapshots, AND any
+    // persistent Claude snapshot (`claude:*`) whose window is currently closed so this machine's
+    // 18765 gateway acts as an always-on offline mailbox for it! (When the Claude window reopens,
+    // it calls `/gateway/mailbox/reclaim` to take back live ownership and receive all parked messages.)
     const hostable = snapshots.filter(
       (s) =>
         s.agentType === "agy" ||
         s.agentType === "cli" ||
         s.snapshotKey.startsWith("codex-queue:") ||
-        s.snapshotKey.startsWith("codex-desktop:"),
+        s.snapshotKey.startsWith("codex-desktop:") ||
+        s.snapshotKey.startsWith("claude:"),
     );
     if (hostable.length === 0) {
       onPhase1Ready?.();
@@ -398,6 +402,9 @@ export class P2PGatewayServer {
             sess.sessionToken = sess.node.getSessionToken()!;
           }
           writeSessionToken(snap.snapshotKey, sess.sessionToken, this.runtimeRoot);
+          if (snap.snapshotKey.startsWith("claude:")) {
+            this.parkedMailboxes.add(snap.snapshotKey);
+          }
           restoredSessions.push(sess);
         }
       } catch (err) {
@@ -739,6 +746,20 @@ export class P2PGatewayServer {
               : "cli",
         };
         const existingKey = `${entry.roomId}\0${entry.peerId}`;
+        // If this machine's gateway was holding a parked offline mailbox for this exact (roomId, peerId),
+        // suspend it seamlessly so the live host window reclaims the route immediately!
+        for (const [sKey, hosted] of [...this.sessions.entries()]) {
+          if (
+            this.parkedMailboxes.has(sKey) &&
+            hosted.node.currentRoomId === entry.roomId &&
+            hosted.node.currentPeerId === entry.peerId
+          ) {
+            await hosted.node.suspend().catch(() => {});
+            this.sessions.delete(sKey);
+            this.parkedMailboxes.delete(sKey);
+            this.log(`released parked mailbox ${sKey} for returning live host ${entry.peerId}`);
+          }
+        }
         const prev = this.proxyRoutes.get(existingKey);
         const allowOverwrite = Boolean(prev && prev.ownerPid === entry.ownerPid && prev.loopbackUrl === entry.loopbackUrl);
         const ok = this.router.registerTarget(
@@ -770,12 +791,86 @@ export class P2PGatewayServer {
 
     if (req.method === "POST" && url.pathname === "/gateway/proxy/unregister") {
       try {
-        const body = (await req.json()) as { roomId?: string; peerId?: string };
+        const body = (await req.json()) as { roomId?: string; peerId?: string; snapshotKey?: string };
         if (typeof body.roomId === "string" && typeof body.peerId === "string") {
           this.proxyRoutes.delete(`${body.roomId}\0${body.peerId}`);
           this.router.unregisterTarget(body.roomId, body.peerId);
         }
+        if (typeof body.snapshotKey === "string" && body.snapshotKey) {
+          const parked = this.sessions.get(body.snapshotKey);
+          if (parked && this.parkedMailboxes.has(body.snapshotKey)) {
+            await parked.node.leave().catch(() => {});
+            this.sessions.delete(body.snapshotKey);
+            this.parkedMailboxes.delete(body.snapshotKey);
+          }
+        }
         return Response.json({ ok: true });
+      } catch (err: any) {
+        return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 500 });
+      }
+    }
+
+    // Machine-level offline mailbox handoff: when an external host (e.g. Claude `bridge-server.js`)
+    // closes WITHOUT `/abg leave`, it calls `/gateway/mailbox/park` after persisting its snapshot.
+    // This machine's always-on 18765 gateway immediately assumes the `(roomId, peerId)` route and
+    // accepts & persists incoming messages directly on THIS machine — the sender does NOT need to stay online!
+    if (req.method === "POST" && url.pathname === "/gateway/mailbox/park") {
+      try {
+        await this.phase1ReadyPromise;
+        const body = (await req.json()) as { snapshotKey?: string; roomId?: string; peerId?: string; agentType?: P2PAgentType };
+        const snapshotKey = typeof body.snapshotKey === "string" ? body.snapshotKey.trim() : "";
+        if (!snapshotKey) {
+          return Response.json({ ok: false, error: "missing snapshotKey" }, { status: 400 });
+        }
+        if (typeof body.roomId === "string" && typeof body.peerId === "string") {
+          this.proxyRoutes.delete(`${body.roomId}\0${body.peerId}`);
+          this.router.unregisterTarget(body.roomId, body.peerId);
+        }
+        const existing = this.sessions.get(snapshotKey);
+        if (existing) {
+          await existing.node.suspend().catch(() => {});
+          this.sessions.delete(snapshotKey);
+        }
+        const agentType: P2PAgentType =
+          body.agentType === "claude" || body.agentType === "codex" || body.agentType === "agy" || body.agentType === "cli"
+            ? body.agentType
+            : "claude";
+        const sess = this.getOrCreateSession(snapshotKey, agentType);
+        const restored = await sess.node.restore({ deferDial: true });
+        if (!restored) {
+          this.sessions.delete(snapshotKey);
+          return Response.json({ ok: false, error: "snapshot not found for mailbox parking" }, { status: 404 });
+        }
+        this.parkedMailboxes.add(snapshotKey);
+        void sess.node.dialRestoredPeers(2_000).catch(() => {});
+        this.log(`parked machine mailbox for ${snapshotKey} (room="${restored.roomId}", peer=${restored.peerId})`);
+        return Response.json({ ok: true, roomId: restored.roomId, peerId: restored.peerId });
+      } catch (err: any) {
+        return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 500 });
+      }
+    }
+
+    // Reclaim a parked machine mailbox when the external host window reopens:
+    // flushes & suspends the gateway-hosted mailbox so its snapshot on disk contains every message
+    // received while the window was closed, then returns those items to the returning host.
+    if (req.method === "POST" && url.pathname === "/gateway/mailbox/reclaim") {
+      try {
+        await this.phase1ReadyPromise;
+        const body = (await req.json()) as { snapshotKey?: string };
+        const snapshotKey = typeof body.snapshotKey === "string" ? body.snapshotKey.trim() : "";
+        if (!snapshotKey) {
+          return Response.json({ ok: false, error: "missing snapshotKey" }, { status: 400 });
+        }
+        const sess = this.sessions.get(snapshotKey);
+        if (!sess || !this.parkedMailboxes.has(snapshotKey)) {
+          return Response.json({ ok: true, reclaimed: false, items: [] });
+        }
+        const items = sess.node.getInbox(sess.node.getInboxStats().maxSize);
+        await sess.node.suspend().catch(() => {});
+        this.sessions.delete(snapshotKey);
+        this.parkedMailboxes.delete(snapshotKey);
+        this.log(`reclaimed machine mailbox for ${snapshotKey} (${items.length} inbox item(s) preserved on disk)`);
+        return Response.json({ ok: true, reclaimed: true, items });
       } catch (err: any) {
         return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 500 });
       }

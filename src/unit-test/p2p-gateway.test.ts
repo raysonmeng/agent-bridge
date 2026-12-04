@@ -1566,4 +1566,167 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(restoredStatus.policy.mode).toBe("full-trust");
     expect(restoredStatus.policy.wakeScope).toBe("mention-only");
   });
+
+  test("3-state peer lifecycle (online -> offline after grace stops dialing) + per-peer offlineOutbox auto-flushes when target returns (even in 3-peer room)", async () => {
+    const snapDirA = mkTemp("abg-off-a-");
+    const snapDirB = mkTemp("abg-off-b-");
+    const snapDirC = mkTemp("abg-off-c-");
+
+    const a = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      snapshotKey: "cli:off-a",
+      snapshotDir: snapDirA,
+      reconnectGraceMs: 250,
+    });
+    const b = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      snapshotKey: "cli:off-b",
+      snapshotDir: snapDirB,
+      reconnectGraceMs: 250,
+    });
+    const c = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      snapshotKey: "cli:off-c",
+      snapshotDir: snapDirC,
+      reconnectGraceMs: 250,
+    });
+    nodes.push(a, b, c);
+
+    const resA = await a.join({ room: "offline-room", public: true, name: "PeerA" });
+    await b.join({ room: "offline-room", peer: resA.endpoints[0]!, name: "PeerB" });
+    await c.join({ room: "offline-room", peer: resA.endpoints[0]!, name: "PeerC" });
+    await waitFor(() => b.getStatus().peers.length === 3 && a.getStatus().peers.length === 3);
+
+    // PeerA goes unexpectedly offline (suspend without peer_leaving) — PeerC stays online!
+    await a.suspend();
+
+    // After 250ms grace expires, B marks PeerA as `offline: true` (reconnecting: false) instead of deleting it!
+    await waitFor(() => {
+      const pA = b.getStatus().peers.find((p) => p.peerId === resA.peerId);
+      return Boolean(pA && pA.offline === true && pA.reconnecting === false && pA.connected === false);
+    });
+
+    // B sends a room broadcast (C is online, A is offline) AND a DM directly to offline A
+    const send1 = b.send({ text: "broadcast-while-A-offline" });
+    expect(send1.ok).toBe(true);
+    expect(send1.deliveredPeers).toBeGreaterThanOrEqual(1); // delivered to C
+    expect(send1.queued).toBe(true); // ALSO queued for offline A!
+
+    const send2 = b.send({ text: "dm-while-A-offline", dmTo: resA.peerId });
+    expect(send2.ok).toBe(true);
+    expect(send2.queued).toBe(true);
+
+    // Later, PeerA comes back online from its persisted snapshot (same peerId!)
+    const aReturned = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      snapshotKey: "cli:off-a",
+      snapshotDir: snapDirA,
+      reconnectGraceMs: 250,
+    });
+    nodes.push(aReturned);
+    const receivedAfterReturn: string[] = [];
+    aReturned.on("message", (ev: P2PMessageEvent) => receivedAfterReturn.push(ev.item.text));
+    const restoredA = await aReturned.restore({ timeoutMs: 2_000 });
+    expect(restoredA?.peerId).toBe(resA.peerId);
+
+    // B immediately flushes BOTH offline messages to A upon reconnect, and A transitions back to online!
+    await waitFor(() =>
+      receivedAfterReturn.includes("broadcast-while-A-offline") &&
+      receivedAfterReturn.includes("dm-while-A-offline"),
+    );
+    await waitFor(() => {
+      const pA = b.getStatus().peers.find((p) => p.peerId === resA.peerId);
+      return Boolean(pA && pA.connected === true && !pA.offline);
+    });
+  });
+
+  test("machine-level offline mailbox: gateway parks closed Claude window, receives messages directly on target machine even after sender disconnects, and returning Claude reclaims them", async () => {
+    const runtimeRoot = mkTemp("abg-mbx-rt-");
+    const snapshotDir = mkTemp("abg-mbx-snap-");
+    const indexDir = mkTemp("abg-mbx-idx-");
+
+    // Machine A's always-on 18765 gateway
+    const gwA = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gwA);
+    await gwA.start();
+
+    // 1. Live Claude window joins room via external loopback proxy on Machine A's gateway
+    const claudeKey = "claude:session-mbx-1";
+    const claudeLive = new P2PRoomNode({
+      agentType: "claude",
+      useExternalGatewayProxy: true,
+      gatewayRuntimeRoot: runtimeRoot,
+      snapshotKey: claudeKey,
+      snapshotDir,
+      localIndexDir: indexDir,
+      log: () => {},
+    });
+    nodes.push(claudeLive);
+    const joinC = await claudeLive.join({ room: "mailbox-room", public: true, name: "ClaudeWindowA" });
+
+    // Remote sender B connects to Machine A's gateway endpoint for ClaudeWindowA
+    const senderB = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      log: () => {},
+    });
+    nodes.push(senderB);
+    await senderB.join({ room: "mailbox-room", peer: joinC.endpoints[0]!, name: "RemoteSenderB" });
+    await waitFor(() => claudeLive.getStatus().peers.length === 2);
+
+    // 2. Claude window closes WITHOUT `/abg leave`: suspends + parks its mailbox on Machine A's gateway!
+    await claudeLive.suspend();
+    const { parkGatewayMailbox, reclaimGatewayMailbox } = await import("../p2p/gateway-client");
+    const parked = await parkGatewayMailbox(
+      { snapshotKey: claudeKey, roomId: joinC.roomId, peerId: joinC.peerId, agentType: "claude" },
+      { runtimeRoot },
+    );
+    expect(parked).toBe(true);
+
+    // 3. RemoteSenderB reconnects to Machine A's gateway mailbox, delivers message DIRECTLY to Machine A,
+    //    and then RemoteSenderB COMPLETELY LEAVES / SHUTS DOWN!
+    await waitFor(() => senderB.getStatus().peers.some((p) => p.peerId === joinC.peerId && p.connected));
+    const sendRes = senderB.send({ text: "delivered-to-machine-A-while-claude-closed" });
+    expect(sendRes.ok).toBe(true);
+    expect(sendRes.deliveredPeers).toBe(1);
+    await new Promise((r) => setTimeout(r, 150));
+    await senderB.leave(); // Sender is GONE before Claude even reopens!
+
+    // 4. Later, Claude window reopens, reclaims its machine mailbox, and restores from snapshot!
+    const reclaimed = await reclaimGatewayMailbox(claudeKey, { runtimeRoot });
+    expect(reclaimed.reclaimed).toBe(true);
+    expect(reclaimed.itemCount).toBeGreaterThanOrEqual(1);
+
+    const claudeReopened = new P2PRoomNode({
+      agentType: "claude",
+      useExternalGatewayProxy: true,
+      gatewayRuntimeRoot: runtimeRoot,
+      snapshotKey: claudeKey,
+      snapshotDir,
+      localIndexDir: indexDir,
+      log: () => {},
+    });
+    nodes.push(claudeReopened);
+    const restoredC = await claudeReopened.restore({ timeoutMs: 2_000 });
+    expect(restoredC?.peerId).toBe(joinC.peerId);
+    const inboxTexts = claudeReopened.getInbox(10).map((i) => i.text);
+    expect(inboxTexts).toContain("delivered-to-machine-A-while-claude-closed");
+  });
 });

@@ -216,7 +216,7 @@ export async function registerGatewayProxyRoute(
 export async function unregisterGatewayProxyRoute(
   roomId: string,
   peerId: string,
-  opts: { runtimeRoot?: string } = {},
+  opts: { runtimeRoot?: string; snapshotKey?: string } = {},
 ): Promise<void> {
   try {
     const gw = await getLiveGateway(opts.runtimeRoot);
@@ -227,11 +227,67 @@ export async function unregisterGatewayProxyRoute(
         "Content-Type": "application/json",
         "X-ABG-Gateway-Secret": gw.controlSecret,
       },
-      body: JSON.stringify({ roomId, peerId }),
+      body: JSON.stringify({ roomId, peerId, ...(opts.snapshotKey ? { snapshotKey: opts.snapshotKey } : {}) }),
       signal: AbortSignal.timeout(1_500),
     });
   } catch {
     /* best effort */
+  }
+}
+
+/**
+ * Hand off a persistent external session (e.g. Claude MCP bridge) to this machine's
+ * always-on 18765 gateway when the window closes WITHOUT `/abg leave`.
+ * Incoming room messages are delivered directly to THIS machine's gateway and persisted
+ * to disk even if the sender later goes offline!
+ */
+export async function parkGatewayMailbox(
+  params: { snapshotKey: string; roomId?: string; peerId?: string; agentType?: "claude" | "codex" | "agy" | "cli" },
+  opts: { runtimeRoot?: string } = {},
+): Promise<boolean> {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw) return false;
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/mailbox/park`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-Gateway-Secret": gw.controlSecret,
+      },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(2_500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reclaim a previously parked machine mailbox when the host window reopens.
+ * Flushes all messages received while closed into the snapshot file before returning.
+ */
+export async function reclaimGatewayMailbox(
+  snapshotKey: string,
+  opts: { runtimeRoot?: string } = {},
+): Promise<{ reclaimed: boolean; itemCount: number }> {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw) return { reclaimed: false, itemCount: 0 };
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/mailbox/reclaim`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-Gateway-Secret": gw.controlSecret,
+      },
+      body: JSON.stringify({ snapshotKey }),
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) return { reclaimed: false, itemCount: 0 };
+    const body = (await res.json()) as { reclaimed?: boolean; items?: unknown[] };
+    return { reclaimed: Boolean(body.reclaimed), itemCount: Array.isArray(body.items) ? body.items.length : 0 };
+  } catch {
+    return { reclaimed: false, itemCount: 0 };
   }
 }
 

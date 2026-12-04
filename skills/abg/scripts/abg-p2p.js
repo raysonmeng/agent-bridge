@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("0c8746c", "source"),
+    commit: defineString("53386f2", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("d66dd2151c36", "source")
+    codeHash: defineString("f358d0672490", "source")
   });
 });
 
@@ -9036,7 +9036,7 @@ async function unregisterGatewayProxyRoute(roomId, peerId, opts = {}) {
         "Content-Type": "application/json",
         "X-ABG-Gateway-Secret": gw.controlSecret
       },
-      body: JSON.stringify({ roomId, peerId }),
+      body: JSON.stringify({ roomId, peerId, ...opts.snapshotKey ? { snapshotKey: opts.snapshotKey } : {} }),
       signal: AbortSignal.timeout(1500)
     });
   } catch {}
@@ -9224,6 +9224,10 @@ function parseSnapshotRaw(raw, expectedKey) {
     ...typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {},
     ...typeof raw.preferredPort === "number" && raw.preferredPort > 0 ? { preferredPort: raw.preferredPort } : {},
     knownPeers: Array.isArray(raw.knownPeers) ? raw.knownPeers : [],
+    ...Array.isArray(raw.offlinePeerIds) ? { offlinePeerIds: raw.offlinePeerIds.filter((x) => typeof x === "string" && x.length > 0) } : {},
+    ...raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer) ? {
+      offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-50)]))
+    } : {},
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
@@ -9385,6 +9389,8 @@ var init_p2p_room_node = __esm(() => {
     links = new Map;
     knownPeers = new Map;
     reconnecting = new Map;
+    offlinePeers = new Set;
+    offlineOutboxByPeer = new Map;
     dialingPeers = new Set;
     seenMessages = new Map;
     outbox = [];
@@ -9491,6 +9497,13 @@ var init_p2p_room_node = __esm(() => {
       for (const [pid, pub] of this.peerPublicKeys) {
         peerPubRecord[pid] = pub;
       }
+      const offlineOutboxRecord = {};
+      const nowMs = Date.now();
+      for (const [pid, msgs] of this.offlineOutboxByPeer) {
+        const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-50);
+        if (fresh.length > 0)
+          offlineOutboxRecord[pid] = fresh;
+      }
       const record = {
         version: 2,
         snapshotKey: this.opts.snapshotKey,
@@ -9505,6 +9518,8 @@ var init_p2p_room_node = __esm(() => {
         ...this.sessionToken ? { sessionToken: this.sessionToken } : {},
         ...this.server?.port && !this.opts.portRouter && !this.externalProxyRegistered ? { preferredPort: this.server.port } : {},
         knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer.peerId),
+        ...this.offlinePeers.size > 0 ? { offlinePeerIds: [...this.offlinePeers] } : {},
+        ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
         policy: {
           mode: snap.mode,
           wakeScope: snap.wakeScope,
@@ -9699,6 +9714,20 @@ var init_p2p_room_node = __esm(() => {
       }
       this.seenMessages.clear();
       this.outbox.length = 0;
+      this.offlinePeers.clear();
+      for (const pid of snap.offlinePeerIds ?? []) {
+        if (pid && pid !== snap.peerId)
+          this.offlinePeers.add(pid);
+      }
+      this.offlineOutboxByPeer.clear();
+      if (snap.offlineOutboxByPeer) {
+        const nowMs = Date.now();
+        for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
+          const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
+          if (fresh.length > 0)
+            this.offlineOutboxByPeer.set(pid, fresh);
+        }
+      }
       this.policy.restoreState({
         mode: snap.policy.mode,
         wakeScope: snap.policy.wakeScope,
@@ -9815,6 +9844,8 @@ var init_p2p_room_node = __esm(() => {
       };
       this.knownPeers.clear();
       this.knownPeers.set(peerId, this.selfPeer);
+      this.offlinePeers.clear();
+      this.offlineOutboxByPeer.clear();
       this.policy.clearInbox();
       this.seenMessages.clear();
       this.outbox.length = 0;
@@ -9907,7 +9938,10 @@ var init_p2p_room_node = __esm(() => {
       }
       if (this.externalProxyRegistered && previousRoom && selfId) {
         this.externalProxyRegistered = false;
-        await unregisterGatewayProxyRoute(previousRoom, selfId, { runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(() => {});
+        await unregisterGatewayProxyRoute(previousRoom, selfId, {
+          runtimeRoot: this.opts.gatewayRuntimeRoot,
+          ...opts.explicit && this.opts.snapshotKey ? { snapshotKey: this.opts.snapshotKey } : {}
+        }).catch(() => {});
       }
       const srv = this.server;
       this.server = null;
@@ -9932,6 +9966,8 @@ var init_p2p_room_node = __esm(() => {
       if (opts.explicit)
         this.sessionToken = undefined;
       this.knownPeers.clear();
+      this.offlinePeers.clear();
+      this.offlineOutboxByPeer.clear();
       this.seenMessages.clear();
       this.outbox.length = 0;
       this.policy.clearInbox();
@@ -10246,6 +10282,7 @@ var init_p2p_room_node = __esm(() => {
           roomId: this.roomId,
           peers: this.listKnownPeers()
         });
+        this.flushPeerOfflineOutbox(peer.peerId, link);
         this.scheduleGossip();
         this.flushOutbox();
         return;
@@ -10520,6 +10557,7 @@ var init_p2p_room_node = __esm(() => {
               socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
             } else {
               this.mergePeers(frame.peers);
+              this.flushPeerOfflineOutbox(remotePeer.peerId, link);
               this.scheduleGossip();
               this.flushOutbox();
             }
@@ -10558,6 +10596,7 @@ var init_p2p_room_node = __esm(() => {
       }
       const wasKnown = this.knownPeers.has(peer.peerId);
       const wasReconnecting = this.reconnecting.has(peer.peerId);
+      const wasOffline = this.offlinePeers.delete(peer.peerId);
       if (wasReconnecting) {
         const rec = this.reconnecting.get(peer.peerId);
         if (rec.timer)
@@ -10567,9 +10606,9 @@ var init_p2p_room_node = __esm(() => {
       this.links.set(peer.peerId, link);
       this.knownPeers.set(peer.peerId, peer);
       this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
-      if (!wasKnown && !wasReconnecting) {
+      if (!wasKnown && !wasReconnecting && !wasOffline) {
         this.emit("peerJoined", peer);
-      } else if (wasReconnecting) {
+      } else if (wasReconnecting || wasOffline) {
         this.emit("peerReconnected", peer);
       }
       this.persistSnapshotNow();
@@ -10588,7 +10627,7 @@ var init_p2p_room_node = __esm(() => {
           this.knownPeers.set(p.peerId, p);
           changed = true;
         }
-        if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
+        if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
           this.dialPeerMesh(p);
         }
       }
@@ -10764,6 +10803,35 @@ var init_p2p_room_node = __esm(() => {
       }
       this.rememberMessageId(payload.messageId);
       const delivered = this.dispatchPayload(payload);
+      const queuedForPeers = [];
+      if (dmTo) {
+        if (!this.links.has(dmTo) && (this.reconnecting.has(dmTo) || this.offlinePeers.has(dmTo))) {
+          this.enqueuePeerOfflineOutbox(dmTo, payload);
+          queuedForPeers.push(this.knownPeers.get(dmTo)?.displayName ?? dmTo);
+        }
+      } else {
+        for (const [pid, peerInfo] of this.knownPeers) {
+          if (pid === this.selfPeer.peerId || this.links.has(pid))
+            continue;
+          if (this.reconnecting.has(pid) || this.offlinePeers.has(pid)) {
+            this.enqueuePeerOfflineOutbox(pid, payload);
+            queuedForPeers.push(peerInfo.displayName || pid);
+          }
+        }
+      }
+      if (queuedForPeers.length > 0) {
+        this.persistSnapshotNow();
+      }
+      if (delivered === 0 && queuedForPeers.length > 0) {
+        const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? `\uFF08@${mentions.join(", ")}\uFF09` : "";
+        return {
+          ok: true,
+          messageId: payload.messageId,
+          deliveredPeers: 0,
+          queued: true,
+          info: `\u76EE\u6807\u79BB\u7EBF/\u91CD\u8FDE\u4E2D\uFF0C\u6D88\u606F${tag}\u5DF2\u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1\u7ED9 [${queuedForPeers.join("\u3001")}]`
+        };
+      }
       if (delivered === 0 && this.reconnecting.size > 0) {
         if (this.outbox.length >= MAX_OUTBOX)
           this.outbox.shift();
@@ -10786,13 +10854,45 @@ var init_p2p_room_node = __esm(() => {
         };
       }
       const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? `\uFF08@${mentions.join(", ")}\uFF09` : "";
+      const offlineNote = queuedForPeers.length > 0 ? `\uFF1B\u53E6\u4E3A\u79BB\u7EBF\u6210\u5458 [${queuedForPeers.join("\u3001")}] \u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1` : "";
       return {
         ok: true,
         messageId: payload.messageId,
         deliveredPeers: delivered,
-        queued: false,
-        info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u90BB\u5C45\u8282\u70B9\uFF09`
+        queued: queuedForPeers.length > 0,
+        info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}\uFF09`
       };
+    }
+    enqueuePeerOfflineOutbox(peerId, payload) {
+      const nowMs = Date.now();
+      const list = (this.offlineOutboxByPeer.get(peerId) ?? []).filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
+      if (list.length >= 50)
+        list.shift();
+      list.push(payload);
+      this.offlineOutboxByPeer.set(peerId, list);
+    }
+    flushPeerOfflineOutbox(peerId, link) {
+      const queued = this.offlineOutboxByPeer.get(peerId);
+      if (!queued || queued.length === 0)
+        return;
+      const nowMs = Date.now();
+      const valid = queued.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
+      this.offlineOutboxByPeer.delete(peerId);
+      let sentCount = 0;
+      const unsent = [];
+      for (const payload of valid) {
+        const ok = link.send({ type: "chat", payload: { ...payload, hop: 1 } });
+        if (ok)
+          sentCount++;
+        else
+          unsent.push(payload);
+      }
+      if (unsent.length > 0) {
+        this.offlineOutboxByPeer.set(peerId, unsent);
+      }
+      if (sentCount > 0) {
+        this.log(`Flushed ${sentCount} offline message(s) to reconnected peer ${peerId}`);
+      }
     }
     dispatchPayload(payload) {
       let sent = 0;
@@ -10838,6 +10938,8 @@ var init_p2p_room_node = __esm(() => {
       }
       const peer = this.knownPeers.get(peerId);
       this.knownPeers.delete(peerId);
+      this.offlinePeers.delete(peerId);
+      this.offlineOutboxByPeer.delete(peerId);
       this.policy.revokeTrust(peerId);
       if (this.advertisedLoopbackUrl && this.opts.enableLocalIndex !== false && this.roomId) {
         this.registerLocalIndex(this.advertisedLoopbackUrl);
@@ -10880,10 +10982,12 @@ var init_p2p_room_node = __esm(() => {
       const remaining = entry.deadlineAt - Date.now();
       if (remaining <= 0) {
         this.reconnecting.delete(entry.peer.peerId);
-        this.knownPeers.delete(entry.peer.peerId);
+        this.offlinePeers.add(entry.peer.peerId);
         if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
           this.outbox.length = 0;
         }
+        this.persistSnapshotNow();
+        this.emit("peerOffline", entry.peer);
         this.emit("peerLeft", { peer: entry.peer, graceful: false });
         return;
       }
@@ -10989,6 +11093,7 @@ var init_p2p_room_node = __esm(() => {
         ...p,
         connected: p.peerId === this.selfPeer?.peerId || this.links.has(p.peerId),
         reconnecting: this.reconnecting.has(p.peerId),
+        offline: this.offlinePeers.has(p.peerId),
         watched: watched.has(p.peerId),
         trusted: this.policy.isPeerTrusted(p.peerId)
       }));
@@ -11141,6 +11246,7 @@ class P2PGatewayServer {
   controlSecret;
   sessions = new Map;
   proxyRoutes = new Map;
+  parkedMailboxes = new Set;
   controlServer = null;
   pruneTimer = null;
   phase1ReadyPromise = Promise.resolve();
@@ -11307,7 +11413,7 @@ class P2PGatewayServer {
       onPhase1Ready?.();
       return 0;
     }
-    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:"));
+    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:") || s.snapshotKey.startsWith("claude:"));
     if (hostable.length === 0) {
       onPhase1Ready?.();
       return 0;
@@ -11324,6 +11430,9 @@ class P2PGatewayServer {
             sess.sessionToken = sess.node.getSessionToken();
           }
           writeSessionToken(snap.snapshotKey, sess.sessionToken, this.runtimeRoot);
+          if (snap.snapshotKey.startsWith("claude:")) {
+            this.parkedMailboxes.add(snap.snapshotKey);
+          }
           restoredSessions.push(sess);
         }
       } catch (err) {
@@ -11606,6 +11715,14 @@ ${replyHint}`;
           agentType: reg.agentType === "claude" || reg.agentType === "codex" || reg.agentType === "agy" || reg.agentType === "cli" ? reg.agentType : "cli"
         };
         const existingKey = `${entry.roomId}\x00${entry.peerId}`;
+        for (const [sKey, hosted] of [...this.sessions.entries()]) {
+          if (this.parkedMailboxes.has(sKey) && hosted.node.currentRoomId === entry.roomId && hosted.node.currentPeerId === entry.peerId) {
+            await hosted.node.suspend().catch(() => {});
+            this.sessions.delete(sKey);
+            this.parkedMailboxes.delete(sKey);
+            this.log(`released parked mailbox ${sKey} for returning live host ${entry.peerId}`);
+          }
+        }
         const prev = this.proxyRoutes.get(existingKey);
         const allowOverwrite = Boolean(prev && prev.ownerPid === entry.ownerPid && prev.loopbackUrl === entry.loopbackUrl);
         const ok = this.router.registerTarget({
@@ -11638,7 +11755,69 @@ ${replyHint}`;
           this.proxyRoutes.delete(`${body.roomId}\x00${body.peerId}`);
           this.router.unregisterTarget(body.roomId, body.peerId);
         }
+        if (typeof body.snapshotKey === "string" && body.snapshotKey) {
+          const parked = this.sessions.get(body.snapshotKey);
+          if (parked && this.parkedMailboxes.has(body.snapshotKey)) {
+            await parked.node.leave().catch(() => {});
+            this.sessions.delete(body.snapshotKey);
+            this.parkedMailboxes.delete(body.snapshotKey);
+          }
+        }
         return Response.json({ ok: true });
+      } catch (err) {
+        return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 500 });
+      }
+    }
+    if (req.method === "POST" && url.pathname === "/gateway/mailbox/park") {
+      try {
+        await this.phase1ReadyPromise;
+        const body = await req.json();
+        const snapshotKey = typeof body.snapshotKey === "string" ? body.snapshotKey.trim() : "";
+        if (!snapshotKey) {
+          return Response.json({ ok: false, error: "missing snapshotKey" }, { status: 400 });
+        }
+        if (typeof body.roomId === "string" && typeof body.peerId === "string") {
+          this.proxyRoutes.delete(`${body.roomId}\x00${body.peerId}`);
+          this.router.unregisterTarget(body.roomId, body.peerId);
+        }
+        const existing = this.sessions.get(snapshotKey);
+        if (existing) {
+          await existing.node.suspend().catch(() => {});
+          this.sessions.delete(snapshotKey);
+        }
+        const agentType = body.agentType === "claude" || body.agentType === "codex" || body.agentType === "agy" || body.agentType === "cli" ? body.agentType : "claude";
+        const sess = this.getOrCreateSession(snapshotKey, agentType);
+        const restored = await sess.node.restore({ deferDial: true });
+        if (!restored) {
+          this.sessions.delete(snapshotKey);
+          return Response.json({ ok: false, error: "snapshot not found for mailbox parking" }, { status: 404 });
+        }
+        this.parkedMailboxes.add(snapshotKey);
+        sess.node.dialRestoredPeers(2000).catch(() => {});
+        this.log(`parked machine mailbox for ${snapshotKey} (room="${restored.roomId}", peer=${restored.peerId})`);
+        return Response.json({ ok: true, roomId: restored.roomId, peerId: restored.peerId });
+      } catch (err) {
+        return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 500 });
+      }
+    }
+    if (req.method === "POST" && url.pathname === "/gateway/mailbox/reclaim") {
+      try {
+        await this.phase1ReadyPromise;
+        const body = await req.json();
+        const snapshotKey = typeof body.snapshotKey === "string" ? body.snapshotKey.trim() : "";
+        if (!snapshotKey) {
+          return Response.json({ ok: false, error: "missing snapshotKey" }, { status: 400 });
+        }
+        const sess = this.sessions.get(snapshotKey);
+        if (!sess || !this.parkedMailboxes.has(snapshotKey)) {
+          return Response.json({ ok: true, reclaimed: false, items: [] });
+        }
+        const items = sess.node.getInbox(sess.node.getInboxStats().maxSize);
+        await sess.node.suspend().catch(() => {});
+        this.sessions.delete(snapshotKey);
+        this.parkedMailboxes.delete(snapshotKey);
+        this.log(`reclaimed machine mailbox for ${snapshotKey} (${items.length} inbox item(s) preserved on disk)`);
+        return Response.json({ ok: true, reclaimed: true, items });
       } catch (err) {
         return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 500 });
       }
@@ -12548,6 +12727,8 @@ function formatStatusText(s) {
       tags.push("\u4F60");
     if (p.reconnecting)
       tags.push("\u91CD\u8FDE\u4E2D");
+    else if (p.offline)
+      tags.push("\u79BB\u7EBF");
     else if (!p.connected)
       tags.push("\u7ECF\u4E2D\u7EE7");
     if (p.trusted)

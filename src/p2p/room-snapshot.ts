@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { join } from "node:path";
 import { atomicWriteJson } from "../atomic-json";
 import { StateDirResolver } from "../state-dir";
-import type { P2PAgentType, PeerIdentityKeypair, PeerInfo } from "./protocol";
+import type { ChatPayload, P2PAgentType, PeerIdentityKeypair, PeerInfo } from "./protocol";
 import type { InboxItem, SessionAuthMode, WakeScope } from "./session-policy";
 
 export interface P2PRoomSnapshot {
@@ -25,6 +25,10 @@ export interface P2PRoomSnapshot {
   /** Optional legacy port hint (unused when routed through the shared single-port P2P gateway). */
   preferredPort?: number;
   knownPeers: PeerInfo[];
+  /** PeerIds currently offline (stopped dialing after grace window, still in room awaiting return). */
+  offlinePeerIds?: string[];
+  /** Per-peer offline outbox (held on sender when target machine itself is unreachable; flushed on target reconnect). */
+  offlineOutboxByPeer?: Record<string, ChatPayload[]>;
   policy: {
     mode: SessionAuthMode;
     wakeScope?: WakeScope;
@@ -131,6 +135,18 @@ function parseSnapshotRaw(
     ...(typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {}),
     ...(typeof raw.preferredPort === "number" && raw.preferredPort > 0 ? { preferredPort: raw.preferredPort } : {}),
     knownPeers: Array.isArray(raw.knownPeers) ? (raw.knownPeers as PeerInfo[]) : [],
+    ...(Array.isArray(raw.offlinePeerIds)
+      ? { offlinePeerIds: raw.offlinePeerIds.filter((x): x is string => typeof x === "string" && x.length > 0) }
+      : {}),
+    ...(raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer)
+      ? {
+          offlineOutboxByPeer: Object.fromEntries(
+            Object.entries(raw.offlineOutboxByPeer)
+              .filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0)
+              .map(([k, v]) => [k, (v as ChatPayload[]).slice(-50)]),
+          ),
+        }
+      : {}),
     policy: {
       mode,
       ...(raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all"

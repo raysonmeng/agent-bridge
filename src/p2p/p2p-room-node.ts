@@ -164,12 +164,14 @@ export interface RoomStatusSnapshot {
   displayName: string | null;
   locked: boolean;
   endpoints: string[];
-  peers: Array<PeerInfo & { connected: boolean; reconnecting: boolean; watched: boolean; trusted: boolean }>;
+  peers: Array<PeerInfo & { connected: boolean; reconnecting: boolean; offline?: boolean; watched: boolean; trusted: boolean }>;
   policy: {
     mode: ReturnType<SessionPolicy["getMode"]>;
+    wakeScope?: ReturnType<SessionPolicy["getWakeScope"]>;
     watchedPeers: string[];
     trustedPeers: string[];
     inboxCount: number;
+    inboxMaxItems?: number;
   };
 }
 
@@ -272,10 +274,14 @@ export class P2PRoomNode extends EventEmitter {
 
   /** Active authenticated links keyed by peerId. */
   private readonly links = new Map<string, PeerLink>();
-  /** Known room members (including self and peers briefly in reconnect grace). */
+  /** Known room members (including self, reconnecting, and offline peers awaiting return). */
   private readonly knownPeers = new Map<string, PeerInfo>();
-  /** Reconnecting peers (unexpected disconnects within 60s grace window). */
+  /** Reconnecting peers (unexpected disconnects within grace window). */
   private readonly reconnecting = new Map<string, ReconnectEntry>();
+  /** Peers that exceeded the reconnect grace window without explicit `peer_leaving` — stopped dialing, kept in room for auto-delivery on return. */
+  private readonly offlinePeers = new Set<string>();
+  /** Per-peer offline outbox (max 50 msgs / 24h TTL per offline/reconnecting target peer, persisted in snapshot). */
+  private readonly offlineOutboxByPeer = new Map<string, ChatPayload[]>();
   /** In-flight outbound dials keyed by target peerId to prevent duplicate dials. */
   private readonly dialingPeers = new Set<string>();
   /** LRU deduplication map: messageId -> timestamp. */
@@ -427,6 +433,12 @@ export class P2PRoomNode extends EventEmitter {
     for (const [pid, pub] of this.peerPublicKeys) {
       peerPubRecord[pid] = pub;
     }
+    const offlineOutboxRecord: Record<string, ChatPayload[]> = {};
+    const nowMs = Date.now();
+    for (const [pid, msgs] of this.offlineOutboxByPeer) {
+      const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-50);
+      if (fresh.length > 0) offlineOutboxRecord[pid] = fresh;
+    }
     const record: P2PRoomSnapshot = {
       version: 2,
       snapshotKey: this.opts.snapshotKey,
@@ -443,6 +455,8 @@ export class P2PRoomNode extends EventEmitter {
         ? { preferredPort: this.server.port }
         : {}),
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer!.peerId),
+      ...(this.offlinePeers.size > 0 ? { offlinePeerIds: [...this.offlinePeers] } : {}),
+      ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
       policy: {
         mode: snap.mode,
         wakeScope: snap.wakeScope,
@@ -675,6 +689,18 @@ export class P2PRoomNode extends EventEmitter {
     }
     this.seenMessages.clear();
     this.outbox.length = 0;
+    this.offlinePeers.clear();
+    for (const pid of snap.offlinePeerIds ?? []) {
+      if (pid && pid !== snap.peerId) this.offlinePeers.add(pid);
+    }
+    this.offlineOutboxByPeer.clear();
+    if (snap.offlineOutboxByPeer) {
+      const nowMs = Date.now();
+      for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
+        const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
+        if (fresh.length > 0) this.offlineOutboxByPeer.set(pid, fresh);
+      }
+    }
 
     // Exact authorization & inbox restoration (including trust / full-trust & inbox capacity)
     this.policy.restoreState({
@@ -810,6 +836,8 @@ export class P2PRoomNode extends EventEmitter {
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
+    this.offlinePeers.clear();
+    this.offlineOutboxByPeer.clear();
     this.policy.clearInbox();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -922,9 +950,10 @@ export class P2PRoomNode extends EventEmitter {
 
     if (this.externalProxyRegistered && previousRoom && selfId) {
       this.externalProxyRegistered = false;
-      await unregisterGatewayProxyRoute(previousRoom, selfId, { runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(
-        () => {},
-      );
+      await unregisterGatewayProxyRoute(previousRoom, selfId, {
+        runtimeRoot: this.opts.gatewayRuntimeRoot,
+        ...(opts.explicit && this.opts.snapshotKey ? { snapshotKey: this.opts.snapshotKey } : {}),
+      }).catch(() => {});
     }
 
     const srv = this.server;
@@ -953,6 +982,8 @@ export class P2PRoomNode extends EventEmitter {
     this.peerPublicKeys.clear();
     if (opts.explicit) this.sessionToken = undefined;
     this.knownPeers.clear();
+    this.offlinePeers.clear();
+    this.offlineOutboxByPeer.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
@@ -1311,6 +1342,9 @@ export class P2PRoomNode extends EventEmitter {
         roomId: this.roomId,
         peers: this.listKnownPeers(),
       });
+      // Flush per-peer offline outbox AFTER sending `welcome` so the returning client
+      // has transitioned from `await_welcome` to `authed` before processing flushed chats!
+      this.flushPeerOfflineOutbox(peer.peerId, link);
       this.scheduleGossip();
       this.flushOutbox();
       return;
@@ -1633,6 +1667,7 @@ export class P2PRoomNode extends EventEmitter {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
           } else {
             this.mergePeers(frame.peers);
+            this.flushPeerOfflineOutbox(remotePeer.peerId, link);
             this.scheduleGossip();
             this.flushOutbox();
           }
@@ -1682,6 +1717,7 @@ export class P2PRoomNode extends EventEmitter {
 
     const wasKnown = this.knownPeers.has(peer.peerId);
     const wasReconnecting = this.reconnecting.has(peer.peerId);
+    const wasOffline = this.offlinePeers.delete(peer.peerId);
     if (wasReconnecting) {
       const rec = this.reconnecting.get(peer.peerId)!;
       if (rec.timer) clearTimeout(rec.timer);
@@ -1692,9 +1728,9 @@ export class P2PRoomNode extends EventEmitter {
     this.knownPeers.set(peer.peerId, peer);
     this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
 
-    if (!wasKnown && !wasReconnecting) {
+    if (!wasKnown && !wasReconnecting && !wasOffline) {
       this.emit("peerJoined", peer);
-    } else if (wasReconnecting) {
+    } else if (wasReconnecting || wasOffline) {
       this.emit("peerReconnected", peer);
     }
     this.persistSnapshotNow();
@@ -1716,9 +1752,11 @@ export class P2PRoomNode extends EventEmitter {
       // Public keys are pinned ONLY after direct Ed25519 challenge-response proof with `peerId`
       // so a room-key holder cannot poison another member's public key via gossip and forge signed chats.
       // Contract #6: only the lexicographically smaller peerId initiates gossip mesh dial
+      // Never dial a peer already known to be in `offline` state (wait for it to come back!)
       if (
         this.selfPeer.peerId < p.peerId &&
         !this.links.has(p.peerId) &&
+        !this.offlinePeers.has(p.peerId) &&
         !this.dialingPeers.has(p.peerId) &&
         p.endpoints.length > 0
       ) {
@@ -1926,6 +1964,41 @@ export class P2PRoomNode extends EventEmitter {
     this.rememberMessageId(payload.messageId);
 
     const delivered = this.dispatchPayload(payload);
+
+    // Queue per-peer offline outbox for any room member currently reconnecting or offline!
+    // Works EVEN when other peers in the room are still online (fixes multi-peer drop gap)
+    // AND when target is DM'd while offline (direct link absent, even if blind-relayed to another online peer).
+    const queuedForPeers: string[] = [];
+    if (dmTo) {
+      if (!this.links.has(dmTo) && (this.reconnecting.has(dmTo) || this.offlinePeers.has(dmTo))) {
+        this.enqueuePeerOfflineOutbox(dmTo, payload);
+        queuedForPeers.push(this.knownPeers.get(dmTo)?.displayName ?? dmTo);
+      }
+    } else {
+      for (const [pid, peerInfo] of this.knownPeers) {
+        if (pid === this.selfPeer.peerId || this.links.has(pid)) continue;
+        if (this.reconnecting.has(pid) || this.offlinePeers.has(pid)) {
+          this.enqueuePeerOfflineOutbox(pid, payload);
+          queuedForPeers.push(peerInfo.displayName || pid);
+        }
+      }
+    }
+
+    if (queuedForPeers.length > 0) {
+      this.persistSnapshotNow();
+    }
+
+    if (delivered === 0 && queuedForPeers.length > 0) {
+      const tag = dmTo ? `（私信 ${dmTo}）` : mentions?.includes("*") ? "（@所有人）" : mentions ? `（@${mentions.join(", ")}）` : "";
+      return {
+        ok: true,
+        messageId: payload.messageId,
+        deliveredPeers: 0,
+        queued: true,
+        info: `目标离线/重连中，消息${tag}已暂存待上线补发给 [${queuedForPeers.join("、")}]`,
+      };
+    }
+
     if (delivered === 0 && this.reconnecting.size > 0) {
       if (this.outbox.length >= MAX_OUTBOX) this.outbox.shift();
       this.outbox.push(payload);
@@ -1949,13 +2022,44 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     const tag = dmTo ? `（私信 ${dmTo}）` : mentions?.includes("*") ? "（@所有人）" : mentions ? `（@${mentions.join(", ")}）` : "";
+    const offlineNote = queuedForPeers.length > 0 ? `；另为离线成员 [${queuedForPeers.join("、")}] 暂存待上线补发` : "";
     return {
       ok: true,
       messageId: payload.messageId,
       deliveredPeers: delivered,
-      queued: false,
-      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个邻居节点）`,
+      queued: queuedForPeers.length > 0,
+      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}）`,
     };
+  }
+
+  private enqueuePeerOfflineOutbox(peerId: string, payload: ChatPayload): void {
+    const nowMs = Date.now();
+    const list = (this.offlineOutboxByPeer.get(peerId) ?? []).filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
+    if (list.length >= 50) list.shift();
+    list.push(payload);
+    this.offlineOutboxByPeer.set(peerId, list);
+  }
+
+  private flushPeerOfflineOutbox(peerId: string, link: PeerLink): void {
+    const queued = this.offlineOutboxByPeer.get(peerId);
+    if (!queued || queued.length === 0) return;
+    const nowMs = Date.now();
+    const valid = queued.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
+    this.offlineOutboxByPeer.delete(peerId);
+    let sentCount = 0;
+    const unsent: ChatPayload[] = [];
+    for (const payload of valid) {
+      // Send directly on the newly authenticated peer link (hop: 1 so recipient doesn't re-relay)
+      const ok = link.send({ type: "chat", payload: { ...payload, hop: 1 } });
+      if (ok) sentCount++;
+      else unsent.push(payload);
+    }
+    if (unsent.length > 0) {
+      this.offlineOutboxByPeer.set(peerId, unsent);
+    }
+    if (sentCount > 0) {
+      this.log(`Flushed ${sentCount} offline message(s) to reconnected peer ${peerId}`);
+    }
   }
 
   private dispatchPayload(payload: ChatPayload): number {
@@ -2006,6 +2110,8 @@ export class P2PRoomNode extends EventEmitter {
     }
     const peer = this.knownPeers.get(peerId);
     this.knownPeers.delete(peerId);
+    this.offlinePeers.delete(peerId);
+    this.offlineOutboxByPeer.delete(peerId);
     this.policy.revokeTrust(peerId);
 
     // Contract #6: If another local peer left, refresh local index so new local sessions can still discover this room
@@ -2052,11 +2158,16 @@ export class P2PRoomNode extends EventEmitter {
     if (!this.active || !this.reconnecting.has(entry.peer.peerId)) return;
     const remaining = entry.deadlineAt - Date.now();
     if (remaining <= 0) {
+      // Stop actively dialing (no more hammering dead sockets!), transition peer from
+      // `reconnecting` -> `offline` so it stays in the room roster and retains any
+      // per-peer offline outbox until the peer returns (or explicitly `/abg leave`s).
       this.reconnecting.delete(entry.peer.peerId);
-      this.knownPeers.delete(entry.peer.peerId);
+      this.offlinePeers.add(entry.peer.peerId);
       if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
         this.outbox.length = 0;
       }
+      this.persistSnapshotNow();
+      this.emit("peerOffline", entry.peer);
       this.emit("peerLeft", { peer: entry.peer, graceful: false });
       return;
     }
@@ -2180,6 +2291,7 @@ export class P2PRoomNode extends EventEmitter {
       ...p,
       connected: p.peerId === this.selfPeer?.peerId || this.links.has(p.peerId),
       reconnecting: this.reconnecting.has(p.peerId),
+      offline: this.offlinePeers.has(p.peerId),
       watched: watched.has(p.peerId),
       trusted: this.policy.isPeerTrusted(p.peerId),
     }));
