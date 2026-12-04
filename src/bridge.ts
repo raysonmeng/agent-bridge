@@ -29,6 +29,7 @@ import { P2PRoomNode, type P2PMessageEvent } from "./p2p/p2p-room-node";
 import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant, p2pRuntimeRoot } from "./p2p/mode-grant";
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
+import { resolveSessionDisplayName } from "./p2p/session-naming";
 
 const originalEnv = { ...process.env };
 const localSessionId = randomUUID();
@@ -321,12 +322,31 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     applyPendingHumanModeGrant();
     const s = p2pNode.getStatus();
     if (!s.active || !s.roomId) return { ok: false, text: "当前未加入任何 P2P 房间。" };
-    const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(100, Math.floor(body.limit))) : 20;
-    const items = p2pNode.getInbox(limit);
-    if (items.length === 0) return { ok: true, text: `📬 房间「${s.roomId}」收件箱暂无消息。` };
+    if (typeof body.setMaxSize === "number" && Number.isFinite(body.setMaxSize)) {
+      const stats = p2pNode.setInboxMaxSize(body.setMaxSize);
+      return {
+        ok: true,
+        text: `✅ 房间「${s.roomId}」消息盒子上限已更新为 ${stats.maxSize} 条（当前剩余 ${stats.remaining}/${stats.maxSize} 条）`,
+      };
+    }
+    if (body.countOnly === true) {
+      const stats = p2pNode.getInboxStats();
+      return {
+        ok: true,
+        text: `📬 房间「${s.roomId}」消息盒子：剩余 ${stats.remaining}/${stats.maxSize} 条 · ${formatModeSummary(p2pNode.policy)}`,
+      };
+    }
+    const side: "top" | "bottom" = body.side === "bottom" ? "bottom" : "top";
+    const count = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.floor(body.limit) : 1;
+    const pop = body.pop !== false;
+    const pull = p2pNode.pullInbox({ side, count, pop });
+    const sideLabel = pull.side === "bottom" ? "底部最新" : "顶部最旧";
+    const opLabel = pull.popped ? "已弹出" : "预览";
+    const header = `📬 房间「${s.roomId}」消息盒子（${sideLabel} · ${opLabel} ${pull.items.length} 条 · 剩余 ${pull.remaining}/${pull.maxSize} 条）`;
+    if (pull.items.length === 0) return { ok: true, text: `${header}\n（消息盒子为空）` };
     return {
       ok: true,
-      text: `📬 房间「${s.roomId}」收件箱（最近 ${items.length} 条 · 模式=${s.policy.mode}）：\n${items.map((i) => formatInboxItemLine(i, s.peerId)).join("\n")}`,
+      text: `${header}\n${pull.items.map((i) => formatInboxItemLine(i, s.peerId)).join("\n")}`,
     };
   }
   if (action === "say") {
@@ -341,6 +361,9 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
   if (action === "mode") {
     const modeAction = typeof body.modeAction === "string" ? body.modeAction : "";
     const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
+    const peers = Array.isArray(body.peers)
+      ? body.peers.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : undefined;
     if (!modeAction) {
       return { ok: true, text: formatQuickStatusText() };
     }
@@ -350,7 +373,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent") policy.setSilent();
       else if (modeAction === "mention") policy.setMention();
-      else if (modeAction === "observe") policy.setObserve();
+      else if (modeAction === "observe") policy.setObserve(peers);
       else if (modeAction === "full-trust") policy.setFullTrust();
       else if (modeAction === "watch" && peerId) policy.watchPeer(peerId);
       else if (modeAction === "unwatch" && peerId) policy.unwatchPeer(peerId);
@@ -358,11 +381,14 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
       else if (modeAction === "untrust" && peerId) policy.revokeTrust(peerId);
       else throw new Error(`未知或缺少参数的模式指令：${modeAction}`);
     });
-    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : ""}`);
+    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : peers?.length ? ` (${peers.join(",")})` : ""}`);
     return { ok: true, text: `✅ 模式已即时更新：${formatModeSummary(p2pNode.policy)}` };
   }
   if (action === "join") {
-    const options = (body.options ?? {}) as Parameters<P2PRoomNode["join"]>[0];
+    const rawOptions = (body.options ?? {}) as Parameters<P2PRoomNode["join"]>[0];
+    const options = rawOptions.name
+      ? rawOptions
+      : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
     const res = await p2pNode.join(options);
     const how = res.created
       ? "已创建并加入房间（等待他人接入）"
@@ -609,7 +635,10 @@ claude.setP2PRoomHandler({
     const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
       sessionId: explicitClaudeSessionId || undefined,
     });
-    const mergedOptions = consumed.grant ? { ...options, initialPolicy: consumed.grant.policy } : options;
+    const baseOptions = options.name
+      ? options
+      : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
+    const mergedOptions = consumed.grant ? { ...baseOptions, initialPolicy: consumed.grant.policy } : baseOptions;
     const res = await p2pNode.join(mergedOptions);
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
@@ -641,6 +670,18 @@ claude.setP2PRoomHandler({
   inbox: (limit) => {
     applyPendingHumanModeGrant();
     return p2pNode.getInbox(limit);
+  },
+  pullInbox: (opts) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.pullInbox(opts);
+  },
+  inboxStats: () => {
+    applyPendingHumanModeGrant();
+    return p2pNode.getInboxStats();
+  },
+  setInboxMaxSize: (maxItems) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.setInboxMaxSize(maxItems);
   },
   say: (options) => {
     applyPendingHumanModeGrant();

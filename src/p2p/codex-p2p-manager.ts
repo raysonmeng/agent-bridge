@@ -1,5 +1,6 @@
 import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent } from "./p2p-room-node";
-import { formatModeSummary, initialPolicyRequiresGrant, type InitialRoomPolicy } from "./session-policy";
+import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant, type InitialRoomPolicy } from "./session-policy";
+import { resolveSessionDisplayName } from "./session-naming";
 import { listLiveLocalRooms } from "./local-index";
 import { normalizeRoomName } from "./protocol";
 import type { P2PControlAction, P2PControlResponse } from "./p2p-daemon";
@@ -62,11 +63,16 @@ export const CODEX_P2P_TOOLS = [
   {
     type: "function",
     name: "agentbridge_p2p_inbox",
-    description: "Read recent messages in this Codex thread's P2P room inbox.",
+    description:
+      "Read/pop messages from this Codex thread's bounded deque P2P inbox (default: pops 1 oldest message from top; supports side='top'|'bottom', limit, keep=true, count_only=true, set_max_size=10..1000).",
     inputSchema: {
       type: "object",
       properties: {
-        limit: { type: "number", minimum: 1, maximum: 100 },
+        side: { type: "string", enum: ["top", "bottom"] },
+        limit: { type: "number", minimum: 1, maximum: 1000 },
+        keep: { type: "boolean" },
+        count_only: { type: "boolean" },
+        set_max_size: { type: "number", minimum: 10, maximum: 1000 },
       },
       additionalProperties: false,
     },
@@ -75,11 +81,12 @@ export const CODEX_P2P_TOOLS = [
     type: "function",
     name: "agentbridge_p2p_mode_observe",
     description:
-      "Set a safe receive-only mode (`observe`, `watch`, `unwatch`, `mention`, `silent`) for this Codex thread's P2P room. Execution trust elevation (trust/full-trust) is human-only via TUI `/abg mode ...`.",
+      "Set receive-only mode: `silent` (no push, inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only specified peerIds while unlisted peers go to inbox). Legacy `watch`/`unwatch`/`mention` supported.",
     inputSchema: {
       type: "object",
       properties: {
-        mode: { type: "string", enum: ["observe", "watch", "unwatch", "mention", "silent"] },
+        mode: { type: "string", enum: ["observe", "silent", "watch", "unwatch", "mention"] },
+        peers: { type: "array", items: { type: "string", minLength: 1, maxLength: 128 } },
         peer_id: { type: "string", minLength: 1, maxLength: 128 },
       },
       additionalProperties: false,
@@ -313,9 +320,19 @@ export class CodexP2PManager {
           const consumed = action.options.initialPolicy
             ? {}
             : this.consumePendingTuiJoinPolicy(key, action.options.room);
+          const autoNamedOptions: JoinRoomOptions = action.options.name
+            ? action.options
+            : {
+                ...action.options,
+                name: resolveSessionDisplayName({
+                  agentType: "codex",
+                  cwd: process.cwd(),
+                  threadId: key !== PENDING_THREAD_KEY ? key : undefined,
+                }),
+              };
           const mergedOptions: JoinRoomOptions = consumed.policy
-            ? { ...action.options, initialPolicy: consumed.policy }
-            : action.options;
+            ? { ...autoNamedOptions, initialPolicy: consumed.policy }
+            : autoNamedOptions;
           const node = this.getOrCreateNode(key);
           this.deps.onClearPending?.();
           const res = await node.join(mergedOptions);
@@ -367,6 +384,57 @@ export class CodexP2PManager {
         case "inbox": {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
+          if (typeof action.setMaxSize === "number" && Number.isFinite(action.setMaxSize)) {
+            const stats = node.setInboxMaxSize(action.setMaxSize);
+            return {
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: [],
+                remaining: stats.remaining,
+                maxSize: stats.maxSize,
+                updatedMaxSize: true,
+              },
+            };
+          }
+          if (action.countOnly) {
+            const stats = node.getInboxStats();
+            return {
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: [],
+                remaining: stats.remaining,
+                maxSize: stats.maxSize,
+                countOnly: true,
+              },
+            };
+          }
+          if (action.side !== undefined || action.pop !== undefined) {
+            const pull = node.pullInbox({
+              side: action.side ?? "top",
+              count: action.limit ?? 1,
+              pop: action.pop !== false,
+            });
+            return {
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: pull.items,
+                side: pull.side,
+                popped: pull.popped,
+                remaining: pull.remaining,
+                maxSize: pull.maxSize,
+              },
+            };
+          }
+          const stats = node.getInboxStats();
           return {
             ok: true,
             data: {
@@ -374,6 +442,8 @@ export class CodexP2PManager {
               selfPeerId: node.currentPeerId,
               mode: formatModeSummary(node.policy),
               items: node.getInbox(action.limit ?? 20),
+              remaining: stats.remaining,
+              maxSize: stats.maxSize,
             },
           };
         }
@@ -477,19 +547,46 @@ export class CodexP2PManager {
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_inbox") {
-      const limit = typeof args.limit === "number" ? args.limit : 20;
-      const resp = await this.handleControl({ action: "inbox", limit });
+      if (typeof args.set_max_size === "number" && Number.isFinite(args.set_max_size)) {
+        const resp = await this.handleControl({ action: "inbox", setMaxSize: args.set_max_size });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      if (args.count_only === true) {
+        const resp = await this.handleControl({ action: "inbox", countOnly: true });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      const side: "top" | "bottom" = args.side === "bottom" ? "bottom" : "top";
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 1;
+      const pop = args.keep !== true;
+      const resp = await this.handleControl({ action: "inbox", side, limit, pop });
+      if (resp.ok && resp.data && typeof resp.data === "object") {
+        const d = resp.data as { items?: any[]; selfPeerId?: string | null };
+        const formatted = Array.isArray(d.items)
+          ? d.items.map((item) => formatInboxItemLine(item, d.selfPeerId))
+          : [];
+        return wrap(true, { ...d, formatted });
+      }
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_mode_observe") {
       const mode = typeof args.mode === "string" ? args.mode.toLowerCase() : "observe";
       const peerId = typeof args.peer_id === "string" ? args.peer_id.trim() : "";
+      const peers = Array.isArray(args.peers)
+        ? args.peers.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : undefined;
       if (mode === "watch" || mode === "unwatch") {
         if (!peerId) return wrap(false, `peer_id is required for mode=${mode}`);
         const resp = await this.handleControl({ action: "mode_receive", receive: { mode, peerId } });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }
-      if (mode === "silent" || mode === "mention" || mode === "observe") {
+      if (mode === "observe") {
+        const resp = await this.handleControl({
+          action: "mode_receive",
+          receive: peers?.length ? { mode: "observe", peers } : { mode: "observe" },
+        });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      if (mode === "silent" || mode === "mention") {
         const resp = await this.handleControl({ action: "mode_receive", receive: { mode } });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }

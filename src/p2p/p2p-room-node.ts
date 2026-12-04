@@ -41,6 +41,8 @@ import {
   SessionPolicy,
   formatModeSummary,
   type InboxItem,
+  type InboxPullOptions,
+  type InboxPullResult,
   type InitialRoomPolicy,
   type PolicyEvaluation,
   type SessionAuthMode,
@@ -445,8 +447,9 @@ export class P2PRoomNode extends EventEmitter {
         mode: snap.mode,
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
+        inboxMaxItems: snap.inboxMaxItems,
       },
-      inbox: this.policy.getInbox(100),
+      inbox: this.policy.getInbox(snap.inboxMaxItems),
       savedAt: Date.now(),
       lastControlActivityAt: this.lastControlActivityAt,
     };
@@ -672,12 +675,13 @@ export class P2PRoomNode extends EventEmitter {
     this.seenMessages.clear();
     this.outbox.length = 0;
 
-    // Exact authorization & inbox restoration (including trust / full-trust as requested by user)
+    // Exact authorization & inbox restoration (including trust / full-trust & inbox capacity)
     this.policy.restoreState({
       mode: snap.policy.mode,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
       inbox: snap.inbox,
+      inboxMaxItems: snap.policy.inboxMaxItems,
     });
 
     let discoveredLocal = false;
@@ -2191,6 +2195,32 @@ export class P2PRoomNode extends EventEmitter {
 
   getInbox(limit = 20): InboxItem[] {
     return this.policy.getInbox(limit);
+  }
+
+  pullInbox(opts: InboxPullOptions = {}): InboxPullResult {
+    const res = this.policy.pullInbox(opts);
+    if (res.popped && res.items.length > 0 && this.active) {
+      this.persistSnapshotNow();
+    }
+    return res;
+  }
+
+  getInboxStats(): { remaining: number; maxSize: number } {
+    return {
+      remaining: this.policy.getInboxCount(),
+      maxSize: this.policy.getInboxMaxItems(),
+    };
+  }
+
+  setInboxMaxSize(maxItems: number): { remaining: number; maxSize: number } {
+    const applied = this.policy.setInboxMaxItems(maxItems);
+    if (this.active) {
+      this.persistSnapshotNow({ throwOnError: true });
+    }
+    return {
+      remaining: this.policy.getInboxCount(),
+      maxSize: applied,
+    };
   }
 
   private listKnownPeers(): PeerInfo[] {

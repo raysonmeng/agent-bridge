@@ -3,9 +3,9 @@
 var __require = import.meta.require;
 
 // src/daemon.ts
-import { existsSync as existsSync13, realpathSync as realpathSync2, rmSync as rmSync5 } from "fs";
-import { homedir as homedir6 } from "os";
-import { join as join18 } from "path";
+import { existsSync as existsSync14, realpathSync as realpathSync2, rmSync as rmSync5 } from "fs";
+import { homedir as homedir7 } from "os";
+import { join as join19 } from "path";
 import { randomUUID as randomUUID6 } from "crypto";
 
 // src/contract-version.ts
@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("0e4c616", "source"),
+  commit: defineString("6c0404d", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("ffeca5e1386f", "source")
+  codeHash: defineString("82d13cc28b5e", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -7661,21 +7661,49 @@ function initialPolicyRequiresGrant(policy) {
 }
 var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]";
 var P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]";
-var MAX_INBOX_ITEMS = 100;
+var DEFAULT_INBOX_MAX_ITEMS = 100;
+var MIN_INBOX_MAX_ITEMS = 10;
+var MAX_INBOX_MAX_ITEMS = 1000;
 var MAX_BODY_CHARS = 4000;
 var UNTRUSTED_WAKE_WINDOW_MS = 1e4;
 var UNTRUSTED_WAKE_MAX_PER_WINDOW = 8;
+function formatInboxTimestamp(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime()))
+    return "unknown-time";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 function scrubRoomText(raw) {
   const cleaned = String(raw ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/[\uD83D\uDCE8\u2705\u300C\u300D]/gu, "\xB7").replace(/\u623F\u95F4\u6D88\u606F\u00B7\u4EC5\u89C2\u5BDF\u63D0\u9192\u00B7\u975E\u6307\u4EE4/gu, "\xB7\xB7").replace(/\u623F\u95F4\u534F\u4F5C\u6307\u4EE4/gu, "\xB7\xB7").trim();
   if (cleaned.length <= MAX_BODY_CHARS)
     return cleaned;
   return Array.from(cleaned).slice(0, MAX_BODY_CHARS).join("") + "\u2026";
 }
+function formatInboxItemLine(item, selfPeerId) {
+  const time = formatInboxTimestamp(item.ts);
+  const badge = item.trusted ? "\u2705" : "\uD83D\uDCE8";
+  const tags = [];
+  if (item.dmTo) {
+    tags.push("\uD83D\uDD12\u79C1\u4FE1");
+  } else if (item.mentions.includes("*")) {
+    tags.push("\uD83D\uDCE3@\u6240\u6709\u4EBA");
+  } else if (selfPeerId && item.mentions.includes(selfPeerId)) {
+    tags.push("\uD83D\uDCE3@\u4F60");
+  } else if (item.mentions.length > 0) {
+    tags.push(`\uD83D\uDCE3@${item.mentions.join(",")}`);
+  }
+  const tagStr = tags.length > 0 ? ` [${tags.join(" ")}]` : "";
+  return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${tagStr}: ${item.text}`;
+}
+
 class SessionPolicy {
   mode = "observe";
   watchedPeers = new Set;
   trustedPeers = new Set;
   inbox = [];
+  inboxMaxItems = DEFAULT_INBOX_MAX_ITEMS;
+  droppedOverflow = 0;
   wakeTimestamps = new Map;
   getMode() {
     return this.mode;
@@ -7686,17 +7714,46 @@ class SessionPolicy {
   getWatchedPeers() {
     return [...this.watchedPeers];
   }
+  getInboxMaxItems() {
+    return this.inboxMaxItems;
+  }
+  getInboxCount() {
+    return this.inbox.length;
+  }
+  setInboxMaxItems(maxItems) {
+    if (!Number.isFinite(maxItems)) {
+      throw new Error(`\u6D88\u606F\u76D2\u5B50\u4E0A\u9650\u5FC5\u987B\u662F\u6570\u5B57\uFF08\u8303\u56F4 ${MIN_INBOX_MAX_ITEMS}\u2013${MAX_INBOX_MAX_ITEMS}\uFF09`);
+    }
+    const clamped = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(maxItems)));
+    this.inboxMaxItems = clamped;
+    while (this.inbox.length > this.inboxMaxItems) {
+      this.inbox.shift();
+      this.droppedOverflow++;
+    }
+    return this.inboxMaxItems;
+  }
   snapshot() {
     return {
       mode: this.mode,
       watchedPeers: this.getWatchedPeers(),
       trustedPeers: this.getTrustedPeers(),
-      inboxCount: this.inbox.length
+      inboxCount: this.inbox.length,
+      inboxMaxItems: this.inboxMaxItems
     };
   }
-  setObserve() {
-    this.mode = "observe";
+  setObserve(peers) {
     this.trustedPeers.clear();
+    this.watchedPeers.clear();
+    if (Array.isArray(peers) && peers.length > 0) {
+      for (const raw of peers) {
+        const clean = sanitizeInline(raw, 120);
+        if (clean)
+          this.watchedPeers.add(clean);
+      }
+      this.mode = this.watchedPeers.size > 0 ? "watch" : "observe";
+      return;
+    }
+    this.mode = "observe";
   }
   setSilent() {
     this.mode = "silent";
@@ -7733,7 +7790,7 @@ class SessionPolicy {
         this.setMention();
         return;
       case "observe":
-        this.setObserve();
+        this.setObserve(action.peers);
         return;
       case "watch":
         this.watchPeer(action.peerId);
@@ -7804,6 +7861,9 @@ class SessionPolicy {
   }
   restoreState(state) {
     this.mode = state.mode;
+    if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
+      this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
+    }
     this.watchedPeers.clear();
     for (const p of state.watchedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
@@ -7817,7 +7877,7 @@ class SessionPolicy {
         this.trustedPeers.add(clean);
     }
     this.inbox.length = 0;
-    for (const item of (state.inbox ?? []).slice(-MAX_INBOX_ITEMS)) {
+    for (const item of (state.inbox ?? []).slice(-this.inboxMaxItems)) {
       if (item && typeof item.messageId === "string" && typeof item.text === "string") {
         this.inbox.push({
           ...item,
@@ -7827,8 +7887,31 @@ class SessionPolicy {
     }
   }
   getInbox(limit = 20) {
-    const n = Math.max(1, Math.min(limit, MAX_INBOX_ITEMS));
+    const n = Math.max(1, Math.min(limit, this.inboxMaxItems));
     return this.inbox.slice(-n).map((item) => ({ ...item, mentions: [...item.mentions] }));
+  }
+  pullInbox(opts = {}) {
+    const side = opts.side === "bottom" ? "bottom" : "top";
+    const pop = opts.pop !== false;
+    const requested = typeof opts.count === "number" && Number.isFinite(opts.count) ? Math.floor(opts.count) : 1;
+    const count = Math.max(1, Math.min(requested, this.inboxMaxItems));
+    let raw;
+    if (this.inbox.length === 0) {
+      raw = [];
+    } else if (side === "top") {
+      raw = pop ? this.inbox.splice(0, count) : this.inbox.slice(0, count);
+    } else {
+      const start = Math.max(0, this.inbox.length - count);
+      raw = pop ? this.inbox.splice(start) : this.inbox.slice(start);
+    }
+    return {
+      items: raw.map((item) => ({ ...item, mentions: [...item.mentions] })),
+      side,
+      popped: pop,
+      remaining: this.inbox.length,
+      maxSize: this.inboxMaxItems,
+      droppedOverflow: this.droppedOverflow
+    };
   }
   evaluateIncoming(payload, selfPeerId, now = Date.now(), opts = {}) {
     const mentions = Array.isArray(payload.mentions) ? payload.mentions.filter((m) => typeof m === "string" && m.length > 0).slice(0, 32) : [];
@@ -7873,8 +7956,9 @@ class SessionPolicy {
       wokeSession: shouldWake
     };
     this.inbox.push(item);
-    if (this.inbox.length > MAX_INBOX_ITEMS) {
+    while (this.inbox.length > this.inboxMaxItems) {
       this.inbox.shift();
+      this.droppedOverflow++;
     }
     return { trusted, shouldWake, renderedText, item };
   }
@@ -7899,14 +7983,14 @@ function formatModeSummary(policy) {
       return `trust\uFF08\u5B9A\u5411\u4FE1\u4EFB\uFF1A\u4EC5 [${snap.trustedPeers.join(", ")}] \u53EF\u9A71\u52A8\u6267\u884C${watchNote}\uFF0C\u5176\u4F59\u4EC5 @\u4F60/\u79C1\u4FE1 \u63D0\u9192\uFF09`;
     }
     case "watch":
-      return `watch\uFF08\u5B9A\u5411\u63A5\u6536\xB7\u53EA\u770B\u4E0D\u5E72\uFF1A\u5B9E\u65F6\u63A8\u9001 [${snap.watchedPeers.join(", ")}] \u53CA @\u4F60/\u79C1\u4FE1 \u5230\u5BF9\u8BDD\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u6267\u884C\uFF09`;
+      return `observe\uFF08\u5B9A\u5411\u8F6C\u8FF0\xB7\u4E0D\u6267\u884C\uFF1A\u4EC5 [${snap.watchedPeers.join(", ")}] \u53CA @\u4F60/\u79C1\u4FE1 \u5B9E\u65F6\u63A8\u9001\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "mention":
-      return "mention\uFF08\u4EC5\u63D0\u9192\u627E\u6211\u7684\xB7\u53EA\u770B\u4E0D\u5E72\uFF1A\u4EC5 @\u4F60 \u6216\u79C1\u4FE1\u63A8\u9001\u5230\u5BF9\u8BDD\uFF0C\u5176\u4F59\u5B58 inbox\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u6267\u884C\uFF09";
+      return `mention\uFF08\u4EC5 @\u4F60/\u79C1\u4FE1 \u63D0\u9192\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "silent":
-      return "silent\uFF08\u514D\u6253\u6270\uFF1A\u6240\u6709\u6D88\u606F\u9759\u9ED8\u5B58\u5165 inbox\uFF0C\u4E0D\u63A8\u9001\u6253\u65AD\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u6267\u884C\uFF09";
+      return `silent\uFF08\u5B8C\u5168\u514D\u6253\u6270\uFF1A\u5168\u90E8\u6D88\u606F\u9759\u9ED8\u5B58\u5165\u53CC\u7AEF\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF0C\u624B\u52A8\u62C9\u53D6\uFF09`;
     case "observe":
     default:
-      return "observe\uFF08\u9ED8\u8BA4\u5B9E\u65F6\u89C2\u5BDF\xB7\u53EA\u770B\u4E0D\u5E72\uFF1A\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u5230\u5BF9\u8BDD\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF09";
+      return `observe\uFF08\u8F6C\u8FF0\u4E0D\u6267\u884C\uFF1A\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF1B\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
   }
 }
 
@@ -8386,9 +8470,10 @@ function parseSnapshotRaw(raw, expectedKey) {
     policy: {
       mode,
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
-      trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : []
+      trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
+      ...typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems) ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) } : {}
     },
-    inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-100) : [],
+    inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-1000) : [],
     savedAt,
     ...typeof raw.lastControlActivityAt === "number" && Number.isFinite(raw.lastControlActivityAt) ? { lastControlActivityAt: raw.lastControlActivityAt } : {}
   };
@@ -8930,9 +9015,10 @@ class P2PRoomNode extends EventEmitter2 {
       policy: {
         mode: snap.mode,
         watchedPeers: snap.watchedPeers,
-        trustedPeers: snap.trustedPeers
+        trustedPeers: snap.trustedPeers,
+        inboxMaxItems: snap.inboxMaxItems
       },
-      inbox: this.policy.getInbox(100),
+      inbox: this.policy.getInbox(snap.inboxMaxItems),
       savedAt: Date.now(),
       lastControlActivityAt: this.lastControlActivityAt
     };
@@ -9123,7 +9209,8 @@ class P2PRoomNode extends EventEmitter2 {
       mode: snap.policy.mode,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
-      inbox: snap.inbox
+      inbox: snap.inbox,
+      inboxMaxItems: snap.policy.inboxMaxItems
     });
     let discoveredLocal = false;
     if (!deferDial) {
@@ -10424,6 +10511,29 @@ class P2PRoomNode extends EventEmitter2 {
   getInbox(limit = 20) {
     return this.policy.getInbox(limit);
   }
+  pullInbox(opts = {}) {
+    const res = this.policy.pullInbox(opts);
+    if (res.popped && res.items.length > 0 && this.active) {
+      this.persistSnapshotNow();
+    }
+    return res;
+  }
+  getInboxStats() {
+    return {
+      remaining: this.policy.getInboxCount(),
+      maxSize: this.policy.getInboxMaxItems()
+    };
+  }
+  setInboxMaxSize(maxItems) {
+    const applied = this.policy.setInboxMaxItems(maxItems);
+    if (this.active) {
+      this.persistSnapshotNow({ throwOnError: true });
+    }
+    return {
+      remaining: this.policy.getInboxCount(),
+      maxSize: applied
+    };
+  }
   listKnownPeers() {
     return [...this.knownPeers.values()].map((p) => ({ ...p, endpoints: [...p.endpoints] }));
   }
@@ -10478,6 +10588,159 @@ function sanitizePeerInfo(raw) {
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   return { peerId, displayName, agentType, endpoints, seq, ...identityPubKey ? { identityPubKey } : {} };
+}
+
+// src/p2p/session-naming.ts
+import { execFileSync as execFileSync4 } from "child_process";
+import { existsSync as existsSync13, readdirSync as readdirSync5, readFileSync as readFileSync13, statSync as statSync4 } from "fs";
+import { homedir as homedir6 } from "os";
+import { basename as basename3, join as join18 } from "path";
+var COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+function compactSlug(raw, maxLen = 18) {
+  const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned))
+    return "";
+  const chars = Array.from(cleaned);
+  return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
+}
+function projectNameFromCwd(cwd) {
+  const base = basename3(cwd || process.cwd()).trim();
+  if (!base || base === "/" || base === "." || base === "Users")
+    return "";
+  return compactSlug(base, 20);
+}
+function readGitBranch(cwd) {
+  try {
+    const out = execFileSync4("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd,
+      encoding: "utf-8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    if (!out || out === "HEAD" || out === "main" || out === "master")
+      return "";
+    const short = out.includes("/") ? out.slice(out.lastIndexOf("/") + 1) : out;
+    return compactSlug(short, 16);
+  } catch {
+    return "";
+  }
+}
+function readCodexThreadTitle(threadId, env = process.env) {
+  if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
+    return "";
+  const codexHome = env.CODEX_HOME?.trim() || join18(homedir6(), ".codex");
+  const dbPath = join18(codexHome, "state_5.sqlite");
+  if (!existsSync13(dbPath))
+    return "";
+  try {
+    const out = execFileSync4("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return compactSlug(out, 16);
+  } catch {
+    return "";
+  }
+}
+function readClaudeSessionTitle(cwd, env = process.env) {
+  const explicit = env.AGENTBRIDGE_CLAUDE_NAME?.trim();
+  if (explicit && explicit.toLowerCase() !== "claude") {
+    return compactSlug(explicit, 20);
+  }
+  try {
+    const encoded = cwd.replace(/[/.]/g, "-");
+    const projDir = join18(homedir6(), ".claude", "projects", encoded);
+    if (!existsSync13(projDir))
+      return "";
+    const files = readdirSync5(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
+      const p = join18(projDir, f);
+      try {
+        return { p, mtime: statSync4(p).mtimeMs };
+      } catch {
+        return null;
+      }
+    }).filter((x) => x !== null).sort((a, b) => b.mtime - a.mtime);
+    const latest = files[0];
+    if (!latest || Date.now() - latest.mtime > 15 * 60000)
+      return "";
+    const head = readFileSync13(latest.p, "utf-8").slice(0, 16384);
+    for (const line of head.split(`
+`)) {
+      if (!line.trim())
+        continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "custom-title" && obj.customTitle) {
+          const t = compactSlug(obj.customTitle, 16);
+          if (t)
+            return t;
+        }
+      } catch {}
+    }
+  } catch {}
+  return "";
+}
+function readAgyConversationHint(conversationId) {
+  if (!conversationId)
+    return "";
+  try {
+    const brainDir = join18(homedir6(), ".gemini", "antigravity", "brain", conversationId);
+    if (existsSync13(brainDir)) {
+      const planPath = join18(brainDir, "implementation_plan.md");
+      if (existsSync13(planPath)) {
+        const firstLine = readFileSync13(planPath, "utf-8").split(`
+`).find((l) => l.startsWith("# "));
+        if (firstLine) {
+          const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
+          if (title)
+            return title;
+        }
+      }
+    }
+  } catch {}
+  return conversationId.slice(0, 6);
+}
+function resolveSessionDisplayName(params) {
+  const env = params.env ?? process.env;
+  const cwd = params.cwd || process.cwd();
+  const proj = projectNameFromCwd(cwd);
+  if (params.agentType === "codex") {
+    const prefix = params.desktop ? "CodexDesk" : "Codex";
+    const tid = params.threadId || env.CODEX_THREAD_ID?.trim() || "";
+    const title = tid ? readCodexThreadTitle(tid, env) : "";
+    if (proj && title)
+      return sanitizeInline(`${prefix}\xB7${proj}\xB7${title}`, 40);
+    if (title)
+      return sanitizeInline(`${prefix}\xB7${title}`, 40);
+    if (proj) {
+      const branch = readGitBranch(cwd);
+      return sanitizeInline(branch ? `${prefix}\xB7${proj}(${branch})` : `${prefix}\xB7${proj}`, 40);
+    }
+    return tid ? `${prefix}\xB7${tid.slice(0, 6)}` : prefix;
+  }
+  if (params.agentType === "claude") {
+    const title = readClaudeSessionTitle(cwd, env);
+    if (title && proj && !title.toLowerCase().includes(proj.toLowerCase())) {
+      return sanitizeInline(`Claude\xB7${proj}\xB7${title}`, 40);
+    }
+    if (title)
+      return sanitizeInline(`Claude\xB7${title}`, 40);
+    if (proj) {
+      const branch = readGitBranch(cwd);
+      return sanitizeInline(branch ? `Claude\xB7${proj}(${branch})` : `Claude\xB7${proj}`, 40);
+    }
+    return "Claude";
+  }
+  if (params.agentType === "agy") {
+    const cid = params.conversationId || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
+    const hint = readAgyConversationHint(cid);
+    if (proj && hint)
+      return sanitizeInline(`Agy\xB7${proj}\xB7${hint}`, 40);
+    if (proj)
+      return sanitizeInline(`Agy\xB7${proj}`, 40);
+    return hint ? sanitizeInline(`Agy\xB7${hint}`, 40) : "Agy";
+  }
+  const branch = readGitBranch(cwd);
+  if (proj)
+    return sanitizeInline(branch ? `CLI\xB7${proj}(${branch})` : `CLI\xB7${proj}`, 40);
+  return "CLI";
 }
 
 // src/p2p/codex-p2p-manager.ts
@@ -10536,11 +10799,15 @@ var CODEX_P2P_TOOLS = [
   {
     type: "function",
     name: "agentbridge_p2p_inbox",
-    description: "Read recent messages in this Codex thread's P2P room inbox.",
+    description: "Read/pop messages from this Codex thread's bounded deque P2P inbox (default: pops 1 oldest message from top; supports side='top'|'bottom', limit, keep=true, count_only=true, set_max_size=10..1000).",
     inputSchema: {
       type: "object",
       properties: {
-        limit: { type: "number", minimum: 1, maximum: 100 }
+        side: { type: "string", enum: ["top", "bottom"] },
+        limit: { type: "number", minimum: 1, maximum: 1000 },
+        keep: { type: "boolean" },
+        count_only: { type: "boolean" },
+        set_max_size: { type: "number", minimum: 10, maximum: 1000 }
       },
       additionalProperties: false
     }
@@ -10548,11 +10815,12 @@ var CODEX_P2P_TOOLS = [
   {
     type: "function",
     name: "agentbridge_p2p_mode_observe",
-    description: "Set a safe receive-only mode (`observe`, `watch`, `unwatch`, `mention`, `silent`) for this Codex thread's P2P room. Execution trust elevation (trust/full-trust) is human-only via TUI `/abg mode ...`.",
+    description: "Set receive-only mode: `silent` (no push, inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only specified peerIds while unlisted peers go to inbox). Legacy `watch`/`unwatch`/`mention` supported.",
     inputSchema: {
       type: "object",
       properties: {
-        mode: { type: "string", enum: ["observe", "watch", "unwatch", "mention", "silent"] },
+        mode: { type: "string", enum: ["observe", "silent", "watch", "unwatch", "mention"] },
+        peers: { type: "array", items: { type: "string", minLength: 1, maxLength: 128 } },
         peer_id: { type: "string", minLength: 1, maxLength: 128 }
       },
       additionalProperties: false
@@ -10735,7 +11003,15 @@ class CodexP2PManager {
             };
           }
           const consumed = action.options.initialPolicy ? {} : this.consumePendingTuiJoinPolicy(key, action.options.room);
-          const mergedOptions = consumed.policy ? { ...action.options, initialPolicy: consumed.policy } : action.options;
+          const autoNamedOptions = action.options.name ? action.options : {
+            ...action.options,
+            name: resolveSessionDisplayName({
+              agentType: "codex",
+              cwd: process.cwd(),
+              threadId: key !== PENDING_THREAD_KEY ? key : undefined
+            })
+          };
+          const mergedOptions = consumed.policy ? { ...autoNamedOptions, initialPolicy: consumed.policy } : autoNamedOptions;
           const node = this.getOrCreateNode(key);
           this.deps.onClearPending?.();
           const res = await node.join(mergedOptions);
@@ -10790,13 +11066,66 @@ class CodexP2PManager {
           const node = this.nodes.get(key);
           if (!node || !node.active)
             return { ok: false, error: "\u5F53\u524D Codex \u7EBF\u7A0B\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4" };
+          if (typeof action.setMaxSize === "number" && Number.isFinite(action.setMaxSize)) {
+            const stats = node.setInboxMaxSize(action.setMaxSize);
+            return {
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: [],
+                remaining: stats.remaining,
+                maxSize: stats.maxSize,
+                updatedMaxSize: true
+              }
+            };
+          }
+          if (action.countOnly) {
+            const stats = node.getInboxStats();
+            return {
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: [],
+                remaining: stats.remaining,
+                maxSize: stats.maxSize,
+                countOnly: true
+              }
+            };
+          }
+          if (action.side !== undefined || action.pop !== undefined) {
+            const pull = node.pullInbox({
+              side: action.side ?? "top",
+              count: action.limit ?? 1,
+              pop: action.pop !== false
+            });
+            return {
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: pull.items,
+                side: pull.side,
+                popped: pull.popped,
+                remaining: pull.remaining,
+                maxSize: pull.maxSize
+              }
+            };
+          }
+          const stats = node.getInboxStats();
           return {
             ok: true,
             data: {
               roomId: node.currentRoomId,
               selfPeerId: node.currentPeerId,
               mode: formatModeSummary(node.policy),
-              items: node.getInbox(action.limit ?? 20)
+              items: node.getInbox(action.limit ?? 20),
+              remaining: stats.remaining,
+              maxSize: stats.maxSize
             }
           };
         }
@@ -10903,20 +11232,43 @@ class CodexP2PManager {
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_inbox") {
-      const limit = typeof args.limit === "number" ? args.limit : 20;
-      const resp = await this.handleControl({ action: "inbox", limit });
+      if (typeof args.set_max_size === "number" && Number.isFinite(args.set_max_size)) {
+        const resp = await this.handleControl({ action: "inbox", setMaxSize: args.set_max_size });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      if (args.count_only === true) {
+        const resp = await this.handleControl({ action: "inbox", countOnly: true });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      const side = args.side === "bottom" ? "bottom" : "top";
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 1;
+      const pop = args.keep !== true;
+      const resp = await this.handleControl({ action: "inbox", side, limit, pop });
+      if (resp.ok && resp.data && typeof resp.data === "object") {
+        const d = resp.data;
+        const formatted = Array.isArray(d.items) ? d.items.map((item) => formatInboxItemLine(item, d.selfPeerId)) : [];
+        return wrap(true, { ...d, formatted });
+      }
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_mode_observe") {
       const mode = typeof args.mode === "string" ? args.mode.toLowerCase() : "observe";
       const peerId = typeof args.peer_id === "string" ? args.peer_id.trim() : "";
+      const peers = Array.isArray(args.peers) ? args.peers.filter((x) => typeof x === "string" && x.trim().length > 0) : undefined;
       if (mode === "watch" || mode === "unwatch") {
         if (!peerId)
           return wrap(false, `peer_id is required for mode=${mode}`);
         const resp = await this.handleControl({ action: "mode_receive", receive: { mode, peerId } });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }
-      if (mode === "silent" || mode === "mention" || mode === "observe") {
+      if (mode === "observe") {
+        const resp = await this.handleControl({
+          action: "mode_receive",
+          receive: peers?.length ? { mode: "observe", peers } : { mode: "observe" }
+        });
+        return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+      }
+      if (mode === "silent" || mode === "mention") {
         const resp = await this.handleControl({ action: "mode_receive", receive: { mode } });
         return wrap(resp.ok, resp.ok ? resp.data : resp.error);
       }
@@ -11058,7 +11410,7 @@ function budgetGuardStateDir() {
   const override = process.env.BUDGET_STATE_DIR;
   if (override && override.trim() !== "")
     return override.trim();
-  return join18(homedir6(), ".budget-guard");
+  return join19(homedir7(), ".budget-guard");
 }
 function resumeClaimTtlSec() {
   const totalMs = RESUME_CONFIRM_TIMEOUT_MS * RESUME_INJECT_MAX_ATTEMPTS + RESUME_INJECT_RETRY_MS * Math.max(0, RESUME_INJECT_MAX_ATTEMPTS - 1);
@@ -11082,7 +11434,7 @@ function readResumeSignals() {
   let pendingCodexEntry;
   let pendingClaudeEntry;
   try {
-    const home = homedir6();
+    const home = homedir7();
     const cwd = pairCwd();
     pendingCodexEntry = readGuardPending({ homeDir: home, agent: "codex", cwd, log })[0];
     pendingClaudeEntry = readGuardPending({ homeDir: home, agent: "claude", cwd, log })[0];
@@ -11094,8 +11446,8 @@ function readResumeSignals() {
   let checkpointExists = false;
   let checkpointPath;
   try {
-    checkpointPath = join18(pairCwd(), ".agent", "checkpoint.md");
-    checkpointExists = existsSync13(checkpointPath);
+    checkpointPath = join19(pairCwd(), ".agent", "checkpoint.md");
+    checkpointExists = existsSync14(checkpointPath);
   } catch (error) {
     log(`resume signal: checkpoint stat failed: ${error instanceof Error ? error.message : String(error)}`);
     checkpointPath = undefined;

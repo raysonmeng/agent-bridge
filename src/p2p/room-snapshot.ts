@@ -29,6 +29,7 @@ export interface P2PRoomSnapshot {
     mode: SessionAuthMode;
     watchedPeers: string[];
     trustedPeers: string[];
+    inboxMaxItems?: number;
   };
   inbox: InboxItem[];
   savedAt: number;
@@ -137,8 +138,11 @@ function parseSnapshotRaw(
       trustedPeers: Array.isArray(raw.policy?.trustedPeers)
         ? raw.policy.trustedPeers.filter((x): x is string => typeof x === "string")
         : [],
+      ...(typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems)
+        ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) }
+        : {}),
     },
-    inbox: Array.isArray(raw.inbox) ? (raw.inbox as InboxItem[]).slice(-100) : [],
+    inbox: Array.isArray(raw.inbox) ? (raw.inbox as InboxItem[]).slice(-1000) : [],
     savedAt,
     ...(typeof raw.lastControlActivityAt === "number" && Number.isFinite(raw.lastControlActivityAt)
       ? { lastControlActivityAt: raw.lastControlActivityAt }

@@ -21,13 +21,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const HELP_CHEATSHEET = [
-  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <模式>]  # 建房/进房",
+  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>]  # 建房/进房（未传 --name 自动按会话取名）",
   "/abg rooms                                                       # 查看本机活跃房间列表",
   "/abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "/abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
   "/abg who | status                                                # 查看当前房间在线成员与模式",
-  "/abg inbox [条数]                                                # 查看房间收件箱消息",
-  "/abg mode [observe | watch <id> | unwatch <id> | mention | silent]  # 接收模式（只看不干）",
+  "/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
+  "/abg mode [silent | observe [peerId,...]]                        # 2 档只读模式：完全不打扰 / 转述不执行（可指定成员）",
   "/abg mode [trust <id> | untrust <id> | full-trust]               # 执行授权（即时生效）",
   "/abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");
@@ -84,11 +84,46 @@ function parseModeArgs(rest) {
   if (!trimmed) return { action: "" };
   const parts = trimmed.split(/\s+/);
   const sub = parts[0].toLowerCase();
-  if (sub === "silent" || sub === "mention" || sub === "observe" || sub === "full-trust") {
+  if (sub === "observe") {
+    const peers = parts.slice(1).join(",").split(",").map((s) => s.trim()).filter(Boolean);
+    return peers.length > 0 ? { action: "observe", peers } : { action: "observe" };
+  }
+  if (sub === "silent" || sub === "mention" || sub === "full-trust") {
     return { action: sub };
   }
   if ((sub === "watch" || sub === "unwatch" || sub === "trust" || sub === "untrust") && parts[1]) {
     return { action: sub, peerId: parts[1] };
+  }
+  return null;
+}
+
+function parseInboxArgs(rest) {
+  const tokens = tokenize(rest);
+  const keep = tokens.includes("--keep") || tokens.includes("--peek");
+  const filtered = tokens.filter((t) => t !== "--keep" && t !== "--peek");
+  const first = (filtered[0] ?? "").toLowerCase();
+  if (!first) return { action: "inbox", side: "top", limit: 1, pop: !keep };
+  if (first === "count" || first === "status" || first === "len") return { action: "inbox", countOnly: true };
+  if (first === "max" || first === "cap" || first === "limit") {
+    const n = Number.parseInt(filtered[1] ?? "", 10);
+    if (!Number.isFinite(n) || n < 10 || n > 1000) return null;
+    return { action: "inbox", setMaxSize: n };
+  }
+  if (first === "top" || first === "head") {
+    const n = filtered[1] ? Number.parseInt(filtered[1], 10) : 1;
+    return { action: "inbox", side: "top", limit: Number.isFinite(n) && n > 0 ? n : 1, pop: !keep };
+  }
+  if (first === "bottom" || first === "tail") {
+    const n = filtered[1] ? Number.parseInt(filtered[1], 10) : 1;
+    return { action: "inbox", side: "bottom", limit: Number.isFinite(n) && n > 0 ? n : 1, pop: !keep };
+  }
+  if (first === "peek") {
+    const n = filtered[1] ? Number.parseInt(filtered[1], 10) : 10;
+    return { action: "inbox", side: "bottom", limit: Number.isFinite(n) && n > 0 ? n : 10, pop: false };
+  }
+  if (/^\d+$/.test(first)) {
+    const n = Number.parseInt(first, 10) || 1;
+    return { action: "inbox", side: "top", limit: n, pop: !keep };
   }
   return null;
 }
@@ -362,9 +397,11 @@ if (bridgeRec) {
       const r = await callBridgeControl(bridgeRec, { action: "invite" });
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "inbox") {
-      const n = cmd.rest ? Number.parseInt(cmd.rest, 10) : 20;
-      const r = await callBridgeControl(bridgeRec, { action: "inbox", limit: Number.isFinite(n) && n > 0 ? n : 20 });
-      if (r?.text) stopWithOutput(r.text);
+      const parsedInbox = parseInboxArgs(cmd.rest);
+      if (parsedInbox) {
+        const r = await callBridgeControl(bridgeRec, parsedInbox);
+        if (r?.text) stopWithOutput(r.text);
+      }
     } else if (cmd.sub === "say") {
       const parsedSay = parseSayArgs(cmd.rest);
       if (parsedSay) {
@@ -381,6 +418,7 @@ if (bridgeRec) {
           action: "mode",
           modeAction: parsedMode.action,
           ...(parsedMode.peerId ? { peerId: parsedMode.peerId } : {}),
+          ...(parsedMode.peers ? { peers: parsedMode.peers } : {}),
         });
         if (r?.text) stopWithOutput(r.text);
       }

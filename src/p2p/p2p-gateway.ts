@@ -1099,6 +1099,60 @@ export class P2PGatewayServer {
         }
         case "inbox": {
           if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
+          if (typeof body.setMaxSize === "number" && Number.isFinite(body.setMaxSize)) {
+            const stats = node.setInboxMaxSize(body.setMaxSize);
+            return Response.json({
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: [],
+                remaining: stats.remaining,
+                maxSize: stats.maxSize,
+                updatedMaxSize: true,
+              },
+            });
+          }
+          if (body.countOnly) {
+            const stats = node.getInboxStats();
+            return Response.json({
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: [],
+                remaining: stats.remaining,
+                maxSize: stats.maxSize,
+                countOnly: true,
+              },
+            });
+          }
+          // Preserve legacy `inbox(limit)` non-destructive read when caller passes `limit` without `side`/`pop`,
+          // while deque pulls (`side: "top"|"bottom"` or `pop: true`) pop from the chosen end and return remaining/maxSize!
+          if (body.side !== undefined || body.pop !== undefined) {
+            const pull = node.pullInbox({
+              side: body.side ?? "top",
+              count: body.limit ?? 1,
+              pop: body.pop !== false,
+            });
+            return Response.json({
+              ok: true,
+              data: {
+                roomId: node.currentRoomId,
+                selfPeerId: node.currentPeerId,
+                mode: formatModeSummary(node.policy),
+                items: pull.items,
+                side: pull.side,
+                popped: pull.popped,
+                remaining: pull.remaining,
+                maxSize: pull.maxSize,
+                droppedOverflow: pull.droppedOverflow,
+              },
+            });
+          }
+          const stats = node.getInboxStats();
           return Response.json({
             ok: true,
             data: {
@@ -1106,6 +1160,8 @@ export class P2PGatewayServer {
               selfPeerId: node.currentPeerId,
               mode: formatModeSummary(node.policy),
               items: node.getInbox(body.limit ?? 20),
+              remaining: stats.remaining,
+              maxSize: stats.maxSize,
             },
           });
         }

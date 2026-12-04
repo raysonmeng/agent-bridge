@@ -6507,10 +6507,10 @@ var require_dist = __commonJS(function(exports, module) {
 });
 
 // src/bridge.ts
-import { chmodSync as chmodSync6, existsSync as existsSync13, mkdirSync as mkdirSync12, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
+import { chmodSync as chmodSync6, existsSync as existsSync14, mkdirSync as mkdirSync12, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
 import { randomBytes as randomBytes2, randomUUID as randomUUID5, timingSafeEqual as timingSafeEqual2 } from "crypto";
-import { execFileSync as execFileSync3 } from "child_process";
-import { join as join12 } from "path";
+import { execFileSync as execFileSync4 } from "child_process";
+import { join as join13 } from "path";
 
 // src/local-chat.ts
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -14162,10 +14162,19 @@ function initialPolicyRequiresGrant(policy) {
 }
 var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]";
 var P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]";
-var MAX_INBOX_ITEMS = 100;
+var DEFAULT_INBOX_MAX_ITEMS = 100;
+var MIN_INBOX_MAX_ITEMS = 10;
+var MAX_INBOX_MAX_ITEMS = 1000;
 var MAX_BODY_CHARS = 4000;
 var UNTRUSTED_WAKE_WINDOW_MS = 1e4;
 var UNTRUSTED_WAKE_MAX_PER_WINDOW = 8;
+function formatInboxTimestamp(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime()))
+    return "unknown-time";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 function scrubRoomText(raw) {
   const cleaned = String(raw ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/[\uD83D\uDCE8\u2705\u300C\u300D]/gu, "\xB7").replace(/\u623F\u95F4\u6D88\u606F\u00B7\u4EC5\u89C2\u5BDF\u63D0\u9192\u00B7\u975E\u6307\u4EE4/gu, "\xB7\xB7").replace(/\u623F\u95F4\u534F\u4F5C\u6307\u4EE4/gu, "\xB7\xB7").trim();
   if (cleaned.length <= MAX_BODY_CHARS)
@@ -14173,7 +14182,7 @@ function scrubRoomText(raw) {
   return Array.from(cleaned).slice(0, MAX_BODY_CHARS).join("") + "\u2026";
 }
 function formatInboxItemLine(item, selfPeerId) {
-  const time = new Date(item.ts).toTimeString().slice(0, 8);
+  const time = formatInboxTimestamp(item.ts);
   const badge = item.trusted ? "\u2705" : "\uD83D\uDCE8";
   const tags = [];
   if (item.dmTo) {
@@ -14194,6 +14203,8 @@ class SessionPolicy {
   watchedPeers = new Set;
   trustedPeers = new Set;
   inbox = [];
+  inboxMaxItems = DEFAULT_INBOX_MAX_ITEMS;
+  droppedOverflow = 0;
   wakeTimestamps = new Map;
   getMode() {
     return this.mode;
@@ -14204,17 +14215,46 @@ class SessionPolicy {
   getWatchedPeers() {
     return [...this.watchedPeers];
   }
+  getInboxMaxItems() {
+    return this.inboxMaxItems;
+  }
+  getInboxCount() {
+    return this.inbox.length;
+  }
+  setInboxMaxItems(maxItems) {
+    if (!Number.isFinite(maxItems)) {
+      throw new Error(`\u6D88\u606F\u76D2\u5B50\u4E0A\u9650\u5FC5\u987B\u662F\u6570\u5B57\uFF08\u8303\u56F4 ${MIN_INBOX_MAX_ITEMS}\u2013${MAX_INBOX_MAX_ITEMS}\uFF09`);
+    }
+    const clamped = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(maxItems)));
+    this.inboxMaxItems = clamped;
+    while (this.inbox.length > this.inboxMaxItems) {
+      this.inbox.shift();
+      this.droppedOverflow++;
+    }
+    return this.inboxMaxItems;
+  }
   snapshot() {
     return {
       mode: this.mode,
       watchedPeers: this.getWatchedPeers(),
       trustedPeers: this.getTrustedPeers(),
-      inboxCount: this.inbox.length
+      inboxCount: this.inbox.length,
+      inboxMaxItems: this.inboxMaxItems
     };
   }
-  setObserve() {
-    this.mode = "observe";
+  setObserve(peers) {
     this.trustedPeers.clear();
+    this.watchedPeers.clear();
+    if (Array.isArray(peers) && peers.length > 0) {
+      for (const raw of peers) {
+        const clean = sanitizeInline(raw, 120);
+        if (clean)
+          this.watchedPeers.add(clean);
+      }
+      this.mode = this.watchedPeers.size > 0 ? "watch" : "observe";
+      return;
+    }
+    this.mode = "observe";
   }
   setSilent() {
     this.mode = "silent";
@@ -14251,7 +14291,7 @@ class SessionPolicy {
         this.setMention();
         return;
       case "observe":
-        this.setObserve();
+        this.setObserve(action.peers);
         return;
       case "watch":
         this.watchPeer(action.peerId);
@@ -14322,6 +14362,9 @@ class SessionPolicy {
   }
   restoreState(state) {
     this.mode = state.mode;
+    if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
+      this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
+    }
     this.watchedPeers.clear();
     for (const p of state.watchedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
@@ -14335,7 +14378,7 @@ class SessionPolicy {
         this.trustedPeers.add(clean);
     }
     this.inbox.length = 0;
-    for (const item of (state.inbox ?? []).slice(-MAX_INBOX_ITEMS)) {
+    for (const item of (state.inbox ?? []).slice(-this.inboxMaxItems)) {
       if (item && typeof item.messageId === "string" && typeof item.text === "string") {
         this.inbox.push({
           ...item,
@@ -14345,8 +14388,31 @@ class SessionPolicy {
     }
   }
   getInbox(limit = 20) {
-    const n = Math.max(1, Math.min(limit, MAX_INBOX_ITEMS));
+    const n = Math.max(1, Math.min(limit, this.inboxMaxItems));
     return this.inbox.slice(-n).map((item) => ({ ...item, mentions: [...item.mentions] }));
+  }
+  pullInbox(opts = {}) {
+    const side = opts.side === "bottom" ? "bottom" : "top";
+    const pop = opts.pop !== false;
+    const requested = typeof opts.count === "number" && Number.isFinite(opts.count) ? Math.floor(opts.count) : 1;
+    const count = Math.max(1, Math.min(requested, this.inboxMaxItems));
+    let raw;
+    if (this.inbox.length === 0) {
+      raw = [];
+    } else if (side === "top") {
+      raw = pop ? this.inbox.splice(0, count) : this.inbox.slice(0, count);
+    } else {
+      const start = Math.max(0, this.inbox.length - count);
+      raw = pop ? this.inbox.splice(start) : this.inbox.slice(start);
+    }
+    return {
+      items: raw.map((item) => ({ ...item, mentions: [...item.mentions] })),
+      side,
+      popped: pop,
+      remaining: this.inbox.length,
+      maxSize: this.inboxMaxItems,
+      droppedOverflow: this.droppedOverflow
+    };
   }
   evaluateIncoming(payload, selfPeerId, now = Date.now(), opts = {}) {
     const mentions = Array.isArray(payload.mentions) ? payload.mentions.filter((m) => typeof m === "string" && m.length > 0).slice(0, 32) : [];
@@ -14391,8 +14457,9 @@ class SessionPolicy {
       wokeSession: shouldWake
     };
     this.inbox.push(item);
-    if (this.inbox.length > MAX_INBOX_ITEMS) {
+    while (this.inbox.length > this.inboxMaxItems) {
       this.inbox.shift();
+      this.droppedOverflow++;
     }
     return { trusted, shouldWake, renderedText, item };
   }
@@ -14417,14 +14484,14 @@ function formatModeSummary(policy) {
       return `trust\uFF08\u5B9A\u5411\u4FE1\u4EFB\uFF1A\u4EC5 [${snap.trustedPeers.join(", ")}] \u53EF\u9A71\u52A8\u6267\u884C${watchNote}\uFF0C\u5176\u4F59\u4EC5 @\u4F60/\u79C1\u4FE1 \u63D0\u9192\uFF09`;
     }
     case "watch":
-      return `watch\uFF08\u5B9A\u5411\u63A5\u6536\xB7\u53EA\u770B\u4E0D\u5E72\uFF1A\u5B9E\u65F6\u63A8\u9001 [${snap.watchedPeers.join(", ")}] \u53CA @\u4F60/\u79C1\u4FE1 \u5230\u5BF9\u8BDD\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u6267\u884C\uFF09`;
+      return `observe\uFF08\u5B9A\u5411\u8F6C\u8FF0\xB7\u4E0D\u6267\u884C\uFF1A\u4EC5 [${snap.watchedPeers.join(", ")}] \u53CA @\u4F60/\u79C1\u4FE1 \u5B9E\u65F6\u63A8\u9001\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "mention":
-      return "mention\uFF08\u4EC5\u63D0\u9192\u627E\u6211\u7684\xB7\u53EA\u770B\u4E0D\u5E72\uFF1A\u4EC5 @\u4F60 \u6216\u79C1\u4FE1\u63A8\u9001\u5230\u5BF9\u8BDD\uFF0C\u5176\u4F59\u5B58 inbox\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u6267\u884C\uFF09";
+      return `mention\uFF08\u4EC5 @\u4F60/\u79C1\u4FE1 \u63D0\u9192\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "silent":
-      return "silent\uFF08\u514D\u6253\u6270\uFF1A\u6240\u6709\u6D88\u606F\u9759\u9ED8\u5B58\u5165 inbox\uFF0C\u4E0D\u63A8\u9001\u6253\u65AD\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u6267\u884C\uFF09";
+      return `silent\uFF08\u5B8C\u5168\u514D\u6253\u6270\uFF1A\u5168\u90E8\u6D88\u606F\u9759\u9ED8\u5B58\u5165\u53CC\u7AEF\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF0C\u624B\u52A8\u62C9\u53D6\uFF09`;
     case "observe":
     default:
-      return "observe\uFF08\u9ED8\u8BA4\u5B9E\u65F6\u89C2\u5BDF\xB7\u53EA\u770B\u4E0D\u5E72\uFF1A\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u5230\u5BF9\u8BDD\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF09";
+      return `observe\uFF08\u8F6C\u8FF0\u4E0D\u6267\u884C\uFF1A\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF1B\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
   }
 }
 
@@ -15201,25 +15268,34 @@ chat_id: ${this.sessionId}`);
         },
         {
           name: "abg_room_inbox",
-          description: "Read recent messages stored in this session's P2P room inbox (including non-waking observe chatter).",
+          description: "Read/pop messages from this session's bounded deque P2P inbox (default: pops 1 oldest item from top; supports side='top'|'bottom', count, keep=true to peek, count_only=true to check remaining/max, or set_max_size=10..1000).",
           inputSchema: {
             type: "object",
             properties: {
-              limit: { type: "number", description: "Max messages to return (default 20, max 100)." }
+              side: { type: "string", enum: ["top", "bottom"], description: "Deque side: 'top' (oldest, default) or 'bottom' (newest)." },
+              limit: { type: "number", description: "Number of messages to pull (default 1)." },
+              keep: { type: "boolean", description: "Set true to peek without popping from the deque." },
+              count_only: { type: "boolean", description: "Set true to only check remaining/max message count." },
+              set_max_size: { type: "number", description: "Set bounded deque max size (10\u20131000, default 100)." }
             },
             required: []
           }
         },
         {
           name: "abg_room_mode_observe",
-          description: "Set a safe receive-only mode (`observe`, `watch`, `unwatch`, `mention`, `silent`) that controls which messages surface to the dialog without ever granting execution trust. Execution trust elevation (trust/full-trust) is strictly human-only via `/abg mode ...` prompt hook.",
+          description: "Set receive-only mode: `silent` (no push, bounded deque inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only listed peerIds while unlisted peers go silently to inbox). Legacy `watch`/`unwatch`/`mention` still supported. Execution trust elevation is human-only.",
           inputSchema: {
             type: "object",
             properties: {
               mode: {
                 type: "string",
-                enum: ["observe", "watch", "unwatch", "mention", "silent"],
+                enum: ["observe", "silent", "watch", "unwatch", "mention"],
                 description: "Receive-only mode (default: observe)."
+              },
+              peers: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional list of peerIds to observe when mode='observe' (unlisted peers go to inbox)."
               },
               peer_id: {
                 type: "string",
@@ -15664,18 +15740,57 @@ ${lines.join(`
     if (!this.p2pHandler) {
       return { content: [{ type: "text", text: "Error: P2P room handler not initialized." }], isError: true };
     }
-    const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 20;
     const status = this.p2pHandler.status();
     if (!status.active || !status.roomId) {
       return { content: [{ type: "text", text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\u3002" }] };
     }
+    if (typeof args?.set_max_size === "number" && Number.isFinite(args.set_max_size) && this.p2pHandler.setInboxMaxSize) {
+      const stats = this.p2pHandler.setInboxMaxSize(args.set_max_size);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `\u2705 \u623F\u95F4\u300C${status.roomId}\u300D\u6D88\u606F\u76D2\u5B50\u4E0A\u9650\u5DF2\u66F4\u65B0\u4E3A ${stats.maxSize} \u6761\uFF08\u5F53\u524D\u5269\u4F59 ${stats.remaining}/${stats.maxSize} \u6761\uFF09\u3002`
+          }
+        ]
+      };
+    }
+    if (args?.count_only === true && this.p2pHandler.inboxStats) {
+      const stats = this.p2pHandler.inboxStats();
+      return {
+        content: [
+          {
+            type: "text",
+            text: `\uD83D\uDCEC \u623F\u95F4\u300C${status.roomId}\u300D\u6D88\u606F\u76D2\u5B50\uFF1A\u5269\u4F59 ${stats.remaining}/${stats.maxSize} \u6761 \xB7 \u6A21\u5F0F=${status.policy.mode}`
+          }
+        ]
+      };
+    }
+    if (this.p2pHandler.pullInbox) {
+      const side = args?.side === "bottom" ? "bottom" : "top";
+      const count = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 1;
+      const pop = args?.keep !== true;
+      const pull = this.p2pHandler.pullInbox({ side, count, pop });
+      const sideLabel = pull.side === "bottom" ? "\u5E95\u90E8\u6700\u65B0" : "\u9876\u90E8\u6700\u65E7";
+      const opLabel = pull.popped ? "\u5DF2\u5F39\u51FA" : "\u9884\u89C8";
+      const header = `\uD83D\uDCEC \u623F\u95F4\u300C${status.roomId}\u300D\u6D88\u606F\u76D2\u5B50\uFF08${sideLabel} \xB7 ${opLabel} ${pull.items.length} \u6761 \xB7 \u5269\u4F59 ${pull.remaining}/${pull.maxSize} \u6761\uFF09\uFF1A`;
+      if (pull.items.length === 0) {
+        return { content: [{ type: "text", text: `${header}
+\uFF08\u6D88\u606F\u76D2\u5B50\u4E3A\u7A7A\uFF09` }] };
+      }
+      const lines = pull.items.map((item) => formatInboxItemLine(item, status.peerId));
+      return { content: [{ type: "text", text: `${header}
+${lines.join(`
+`)}` }] };
+    }
+    const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 1;
     const items = this.p2pHandler.inbox(limit);
     if (items.length === 0) {
       return { content: [{ type: "text", text: `\uD83D\uDCEC \u623F\u95F4\u300C${status.roomId}\u300D\u6536\u4EF6\u7BB1\u6682\u65E0\u6D88\u606F\u3002` }] };
     }
     const lines = items.map((item) => formatInboxItemLine(item, status.peerId));
     return {
-      content: [{ type: "text", text: `\uD83D\uDCEC \u623F\u95F4\u300C${status.roomId}\u300D\u6536\u4EF6\u7BB1\uFF08\u6700\u8FD1 ${items.length} \u6761 \xB7 \u6A21\u5F0F=${status.policy.mode}\uFF09\uFF1A
+      content: [{ type: "text", text: `\uD83D\uDCEC \u623F\u95F4\u300C${status.roomId}\u300D\u6536\u4EF6\u7BB1\uFF08${items.length} \u6761 \xB7 \u6A21\u5F0F=${status.policy.mode}\uFF09\uFF1A
 ${lines.join(`
 `)}` }]
     };
@@ -15686,6 +15801,7 @@ ${lines.join(`
     }
     const mode = typeof args?.mode === "string" ? args.mode.toLowerCase() : "observe";
     const peerId = typeof args?.peer_id === "string" ? args.peer_id.trim() : "";
+    const peers = Array.isArray(args?.peers) ? args.peers.filter((x) => typeof x === "string" && x.trim().length > 0) : undefined;
     if (mode === "watch" || mode === "unwatch") {
       if (!peerId) {
         return { content: [{ type: "text", text: `Error: mode=${mode} requires peer_id.` }], isError: true };
@@ -15696,7 +15812,11 @@ ${lines.join(`
       const res = this.p2pHandler.setReceiveMode({ mode, peerId });
       return { content: [{ type: "text", text: `\u2705 \u5B9A\u5411\u63A5\u6536\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
     }
-    if ((mode === "silent" || mode === "mention" || mode === "observe") && this.p2pHandler.setReceiveMode) {
+    if (mode === "observe" && this.p2pHandler.setReceiveMode) {
+      const res = this.p2pHandler.setReceiveMode(peers?.length ? { mode: "observe", peers } : { mode: "observe" });
+      return { content: [{ type: "text", text: `\u2705 \u63A5\u6536\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
+    }
+    if ((mode === "silent" || mode === "mention") && this.p2pHandler.setReceiveMode) {
       const res = this.p2pHandler.setReceiveMode({ mode });
       return { content: [{ type: "text", text: `\u2705 \u63A5\u6536\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
     }
@@ -15769,10 +15889,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("0e4c616", "source"),
+  commit: defineString("6c0404d", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("ffeca5e1386f", "source")
+  codeHash: defineString("82d13cc28b5e", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -17655,9 +17775,10 @@ function parseSnapshotRaw(raw, expectedKey) {
     policy: {
       mode,
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
-      trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : []
+      trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
+      ...typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems) ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) } : {}
     },
-    inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-100) : [],
+    inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-1000) : [],
     savedAt,
     ...typeof raw.lastControlActivityAt === "number" && Number.isFinite(raw.lastControlActivityAt) ? { lastControlActivityAt: raw.lastControlActivityAt } : {}
   };
@@ -18220,9 +18341,10 @@ class P2PRoomNode extends EventEmitter3 {
       policy: {
         mode: snap.mode,
         watchedPeers: snap.watchedPeers,
-        trustedPeers: snap.trustedPeers
+        trustedPeers: snap.trustedPeers,
+        inboxMaxItems: snap.inboxMaxItems
       },
-      inbox: this.policy.getInbox(100),
+      inbox: this.policy.getInbox(snap.inboxMaxItems),
       savedAt: Date.now(),
       lastControlActivityAt: this.lastControlActivityAt
     };
@@ -18413,7 +18535,8 @@ class P2PRoomNode extends EventEmitter3 {
       mode: snap.policy.mode,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
-      inbox: snap.inbox
+      inbox: snap.inbox,
+      inboxMaxItems: snap.policy.inboxMaxItems
     });
     let discoveredLocal = false;
     if (!deferDial) {
@@ -19714,6 +19837,29 @@ class P2PRoomNode extends EventEmitter3 {
   getInbox(limit = 20) {
     return this.policy.getInbox(limit);
   }
+  pullInbox(opts = {}) {
+    const res = this.policy.pullInbox(opts);
+    if (res.popped && res.items.length > 0 && this.active) {
+      this.persistSnapshotNow();
+    }
+    return res;
+  }
+  getInboxStats() {
+    return {
+      remaining: this.policy.getInboxCount(),
+      maxSize: this.policy.getInboxMaxItems()
+    };
+  }
+  setInboxMaxSize(maxItems) {
+    const applied = this.policy.setInboxMaxItems(maxItems);
+    if (this.active) {
+      this.persistSnapshotNow({ throwOnError: true });
+    }
+    return {
+      remaining: this.policy.getInboxCount(),
+      maxSize: applied
+    };
+  }
   listKnownPeers() {
     return [...this.knownPeers.values()].map((p) => ({ ...p, endpoints: [...p.endpoints] }));
   }
@@ -19768,6 +19914,159 @@ function sanitizePeerInfo(raw) {
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   return { peerId, displayName, agentType, endpoints, seq, ...identityPubKey ? { identityPubKey } : {} };
+}
+
+// src/p2p/session-naming.ts
+import { execFileSync as execFileSync3 } from "child_process";
+import { existsSync as existsSync13, readdirSync as readdirSync5, readFileSync as readFileSync10, statSync as statSync5 } from "fs";
+import { homedir as homedir3 } from "os";
+import { basename as basename3, join as join12 } from "path";
+var COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+function compactSlug(raw, maxLen = 18) {
+  const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned))
+    return "";
+  const chars = Array.from(cleaned);
+  return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
+}
+function projectNameFromCwd(cwd) {
+  const base = basename3(cwd || process.cwd()).trim();
+  if (!base || base === "/" || base === "." || base === "Users")
+    return "";
+  return compactSlug(base, 20);
+}
+function readGitBranch(cwd) {
+  try {
+    const out = execFileSync3("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd,
+      encoding: "utf-8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    if (!out || out === "HEAD" || out === "main" || out === "master")
+      return "";
+    const short = out.includes("/") ? out.slice(out.lastIndexOf("/") + 1) : out;
+    return compactSlug(short, 16);
+  } catch {
+    return "";
+  }
+}
+function readCodexThreadTitle(threadId, env = process.env) {
+  if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
+    return "";
+  const codexHome = env.CODEX_HOME?.trim() || join12(homedir3(), ".codex");
+  const dbPath = join12(codexHome, "state_5.sqlite");
+  if (!existsSync13(dbPath))
+    return "";
+  try {
+    const out = execFileSync3("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return compactSlug(out, 16);
+  } catch {
+    return "";
+  }
+}
+function readClaudeSessionTitle(cwd, env = process.env) {
+  const explicit = env.AGENTBRIDGE_CLAUDE_NAME?.trim();
+  if (explicit && explicit.toLowerCase() !== "claude") {
+    return compactSlug(explicit, 20);
+  }
+  try {
+    const encoded = cwd.replace(/[/.]/g, "-");
+    const projDir = join12(homedir3(), ".claude", "projects", encoded);
+    if (!existsSync13(projDir))
+      return "";
+    const files = readdirSync5(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
+      const p = join12(projDir, f);
+      try {
+        return { p, mtime: statSync5(p).mtimeMs };
+      } catch {
+        return null;
+      }
+    }).filter((x) => x !== null).sort((a, b) => b.mtime - a.mtime);
+    const latest = files[0];
+    if (!latest || Date.now() - latest.mtime > 15 * 60000)
+      return "";
+    const head = readFileSync10(latest.p, "utf-8").slice(0, 16384);
+    for (const line of head.split(`
+`)) {
+      if (!line.trim())
+        continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "custom-title" && obj.customTitle) {
+          const t = compactSlug(obj.customTitle, 16);
+          if (t)
+            return t;
+        }
+      } catch {}
+    }
+  } catch {}
+  return "";
+}
+function readAgyConversationHint(conversationId) {
+  if (!conversationId)
+    return "";
+  try {
+    const brainDir = join12(homedir3(), ".gemini", "antigravity", "brain", conversationId);
+    if (existsSync13(brainDir)) {
+      const planPath = join12(brainDir, "implementation_plan.md");
+      if (existsSync13(planPath)) {
+        const firstLine = readFileSync10(planPath, "utf-8").split(`
+`).find((l) => l.startsWith("# "));
+        if (firstLine) {
+          const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
+          if (title)
+            return title;
+        }
+      }
+    }
+  } catch {}
+  return conversationId.slice(0, 6);
+}
+function resolveSessionDisplayName(params) {
+  const env = params.env ?? process.env;
+  const cwd = params.cwd || process.cwd();
+  const proj = projectNameFromCwd(cwd);
+  if (params.agentType === "codex") {
+    const prefix = params.desktop ? "CodexDesk" : "Codex";
+    const tid = params.threadId || env.CODEX_THREAD_ID?.trim() || "";
+    const title = tid ? readCodexThreadTitle(tid, env) : "";
+    if (proj && title)
+      return sanitizeInline(`${prefix}\xB7${proj}\xB7${title}`, 40);
+    if (title)
+      return sanitizeInline(`${prefix}\xB7${title}`, 40);
+    if (proj) {
+      const branch = readGitBranch(cwd);
+      return sanitizeInline(branch ? `${prefix}\xB7${proj}(${branch})` : `${prefix}\xB7${proj}`, 40);
+    }
+    return tid ? `${prefix}\xB7${tid.slice(0, 6)}` : prefix;
+  }
+  if (params.agentType === "claude") {
+    const title = readClaudeSessionTitle(cwd, env);
+    if (title && proj && !title.toLowerCase().includes(proj.toLowerCase())) {
+      return sanitizeInline(`Claude\xB7${proj}\xB7${title}`, 40);
+    }
+    if (title)
+      return sanitizeInline(`Claude\xB7${title}`, 40);
+    if (proj) {
+      const branch = readGitBranch(cwd);
+      return sanitizeInline(branch ? `Claude\xB7${proj}(${branch})` : `Claude\xB7${proj}`, 40);
+    }
+    return "Claude";
+  }
+  if (params.agentType === "agy") {
+    const cid = params.conversationId || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
+    const hint = readAgyConversationHint(cid);
+    if (proj && hint)
+      return sanitizeInline(`Agy\xB7${proj}\xB7${hint}`, 40);
+    if (proj)
+      return sanitizeInline(`Agy\xB7${proj}`, 40);
+    return hint ? sanitizeInline(`Agy\xB7${hint}`, 40) : "Agy";
+  }
+  const branch = readGitBranch(cwd);
+  if (proj)
+    return sanitizeInline(branch ? `CLI\xB7${proj}(${branch})` : `CLI\xB7${proj}`, 40);
+  return "CLI";
 }
 
 // src/bridge.ts
@@ -19905,7 +20204,7 @@ function detectClaudeHostInfo() {
   try {
     let pid = process.ppid;
     for (let depth = 0;depth < 5 && pid > 1; depth++) {
-      const out = execFileSync3("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
+      const out = execFileSync4("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 800,
         stdio: ["ignore", "pipe", "ignore"]
@@ -20010,14 +20309,34 @@ async function handleHookControlAction(body) {
     const s = p2pNode.getStatus();
     if (!s.active || !s.roomId)
       return { ok: false, text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\u3002" };
-    const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(100, Math.floor(body.limit))) : 20;
-    const items = p2pNode.getInbox(limit);
-    if (items.length === 0)
-      return { ok: true, text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6536\u4EF6\u7BB1\u6682\u65E0\u6D88\u606F\u3002` };
+    if (typeof body.setMaxSize === "number" && Number.isFinite(body.setMaxSize)) {
+      const stats = p2pNode.setInboxMaxSize(body.setMaxSize);
+      return {
+        ok: true,
+        text: `\u2705 \u623F\u95F4\u300C${s.roomId}\u300D\u6D88\u606F\u76D2\u5B50\u4E0A\u9650\u5DF2\u66F4\u65B0\u4E3A ${stats.maxSize} \u6761\uFF08\u5F53\u524D\u5269\u4F59 ${stats.remaining}/${stats.maxSize} \u6761\uFF09`
+      };
+    }
+    if (body.countOnly === true) {
+      const stats = p2pNode.getInboxStats();
+      return {
+        ok: true,
+        text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6D88\u606F\u76D2\u5B50\uFF1A\u5269\u4F59 ${stats.remaining}/${stats.maxSize} \u6761 \xB7 ${formatModeSummary(p2pNode.policy)}`
+      };
+    }
+    const side = body.side === "bottom" ? "bottom" : "top";
+    const count = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.floor(body.limit) : 1;
+    const pop = body.pop !== false;
+    const pull = p2pNode.pullInbox({ side, count, pop });
+    const sideLabel = pull.side === "bottom" ? "\u5E95\u90E8\u6700\u65B0" : "\u9876\u90E8\u6700\u65E7";
+    const opLabel = pull.popped ? "\u5DF2\u5F39\u51FA" : "\u9884\u89C8";
+    const header = `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6D88\u606F\u76D2\u5B50\uFF08${sideLabel} \xB7 ${opLabel} ${pull.items.length} \u6761 \xB7 \u5269\u4F59 ${pull.remaining}/${pull.maxSize} \u6761\uFF09`;
+    if (pull.items.length === 0)
+      return { ok: true, text: `${header}
+\uFF08\u6D88\u606F\u76D2\u5B50\u4E3A\u7A7A\uFF09` };
     return {
       ok: true,
-      text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6536\u4EF6\u7BB1\uFF08\u6700\u8FD1 ${items.length} \u6761 \xB7 \u6A21\u5F0F=${s.policy.mode}\uFF09\uFF1A
-${items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
+      text: `${header}
+${pull.items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
 `)}`
     };
   }
@@ -20033,6 +20352,7 @@ ${items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
   if (action === "mode") {
     const modeAction = typeof body.modeAction === "string" ? body.modeAction : "";
     const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
+    const peers = Array.isArray(body.peers) ? body.peers.filter((x) => typeof x === "string" && x.trim().length > 0) : undefined;
     if (!modeAction) {
       return { ok: true, text: formatQuickStatusText() };
     }
@@ -20045,7 +20365,7 @@ ${items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
       else if (modeAction === "mention")
         policy.setMention();
       else if (modeAction === "observe")
-        policy.setObserve();
+        policy.setObserve(peers);
       else if (modeAction === "full-trust")
         policy.setFullTrust();
       else if (modeAction === "watch" && peerId)
@@ -20059,11 +20379,12 @@ ${items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
       else
         throw new Error(`\u672A\u77E5\u6216\u7F3A\u5C11\u53C2\u6570\u7684\u6A21\u5F0F\u6307\u4EE4\uFF1A${modeAction}`);
     });
-    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : ""}`);
+    log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : peers?.length ? ` (${peers.join(",")})` : ""}`);
     return { ok: true, text: `\u2705 \u6A21\u5F0F\u5DF2\u5373\u65F6\u66F4\u65B0\uFF1A${formatModeSummary(p2pNode.policy)}` };
   }
   if (action === "join") {
-    const options = body.options ?? {};
+    const rawOptions = body.options ?? {};
+    const options = rawOptions.name ? rawOptions : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
     const res = await p2pNode.join(options);
     const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
     const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
@@ -20216,12 +20537,12 @@ function registerClaudeBridgeControl() {
     return;
   try {
     const { port, secret } = ensureMonitorStreamServer();
-    const dir = join12(p2pRuntimeRoot(), "claude-bridges");
+    const dir = join13(p2pRuntimeRoot(), "claude-bridges");
     mkdirSync12(dir, { recursive: true, mode: 448 });
     try {
       chmodSync6(dir, 448);
     } catch {}
-    const file = join12(dir, `${hostClaudePid}.json`);
+    const file = join13(dir, `${hostClaudePid}.json`);
     writeFileSync6(file, JSON.stringify({
       claudePid: hostClaudePid,
       bridgePid: process.pid,
@@ -20286,7 +20607,8 @@ claude.setP2PRoomHandler({
     const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
       sessionId: explicitClaudeSessionId || undefined
     });
-    const mergedOptions = consumed.grant ? { ...options, initialPolicy: consumed.grant.policy } : options;
+    const baseOptions = options.name ? options : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
+    const mergedOptions = consumed.grant ? { ...baseOptions, initialPolicy: consumed.grant.policy } : baseOptions;
     const res = await p2pNode.join(mergedOptions);
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
@@ -20318,6 +20640,18 @@ claude.setP2PRoomHandler({
   inbox: (limit) => {
     applyPendingHumanModeGrant();
     return p2pNode.getInbox(limit);
+  },
+  pullInbox: (opts) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.pullInbox(opts);
+  },
+  inboxStats: () => {
+    applyPendingHumanModeGrant();
+    return p2pNode.getInboxStats();
+  },
+  setInboxMaxSize: (maxItems) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.setInboxMaxSize(maxItems);
   },
   say: (options) => {
     applyPendingHumanModeGrant();
@@ -20503,7 +20837,7 @@ async function notifyIfDaemonKilled(logMessage) {
   return true;
 }
 async function notifyIfPairRemoved(logMessage) {
-  if (existsSync13(stateDir.dir))
+  if (existsSync14(stateDir.dir))
     return false;
   await enterDisabledState(logMessage, `\u26D4 This pair's state directory was removed (\`abg pairs rm\` / \`prune\`). Bridge is staying idle. Start fresh with \`${pairScopedCommand("claude")}\` if you still need this pair. \u8BE5 pair \u7684\u72B6\u6001\u76EE\u5F55\u5DF2\u88AB\u5220\u9664\uFF08pairs rm / prune\uFF09\uFF0C\u6865\u63A5\u4FDD\u6301\u5F85\u673A\uFF1B\u5982\u4ECD\u9700\u8981\u8BF7\u7528 \`${pairScopedCommand("claude")}\` \u91CD\u65B0\u542F\u52A8\u3002`);
   return true;

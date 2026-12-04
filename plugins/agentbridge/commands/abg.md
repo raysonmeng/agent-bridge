@@ -7,13 +7,13 @@ Handle the user's `/abg` P2P room command in the current session.
 
 If the user runs bare `/abg` with no arguments (or `/abg help`), print this concise cheat-sheet immediately without calling any write tool:
 ```text
-/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <模式>]  # 建房或进房（可一步带授权）
+/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>]  # 建房/进房（未传 --name 自动按当前会话取名）
 /abg rooms                                                                        # 查看本机活跃房间列表
 /abg invite                                                                       # 打印带局域网地址+密钥的邀请卡
 /abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]                  # 发言 / @某人 / @所有人 / 私信
 /abg who                                                                          # 查看当前房间在线成员与模式
-/abg inbox [条数]                                                                 # 查看房间收件箱消息
-/abg mode [observe | watch <id> | unwatch <id> | mention | silent]                # 接收模式（只看不干，默认 observe）
+/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>                 # 双端消息盒子（不传参默认拉顶部最旧 1 条并带发送时间；默认上限 100）
+/abg mode [silent | observe [peerId,...]]                                         # 2 档只读模式：完全不打扰 / 转述不执行（可指定成员，其余进 inbox）
 /abg mode [trust <id> | untrust <id> | full-trust]                                # 执行授权（仅人类确认可提权）
 /abg leave                                                                        # 退出当前房间并关闭监听端口
 ```

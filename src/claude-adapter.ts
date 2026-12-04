@@ -35,7 +35,13 @@ import type {
   SendMessageOptions,
   SendMessageResult,
 } from "./p2p/p2p-room-node";
-import { formatInboxItemLine, type InboxItem, type SafeReceiveModeAction } from "./p2p/session-policy";
+import {
+  formatInboxItemLine,
+  type InboxItem,
+  type InboxPullOptions,
+  type InboxPullResult,
+  type SafeReceiveModeAction,
+} from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
 
 export interface P2PRoomToolHandler {
@@ -44,6 +50,9 @@ export interface P2PRoomToolHandler {
   invite(): InviteInfo | null;
   status(): RoomStatusSnapshot;
   inbox(limit?: number): InboxItem[];
+  pullInbox?(opts?: InboxPullOptions): InboxPullResult;
+  inboxStats?(): { remaining: number; maxSize: number };
+  setInboxMaxSize?(maxItems: number): { remaining: number; maxSize: number };
   say(options: SendMessageOptions): SendMessageResult;
   setObserve(): { mode: string; summary: string };
   setReceiveMode?(action: SafeReceiveModeAction): { mode: string; summary: string };
@@ -614,11 +623,15 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_inbox",
           description:
-            "Read recent messages stored in this session's P2P room inbox (including non-waking observe chatter).",
+            "Read/pop messages from this session's bounded deque P2P inbox (default: pops 1 oldest item from top; supports side='top'|'bottom', count, keep=true to peek, count_only=true to check remaining/max, or set_max_size=10..1000).",
           inputSchema: {
             type: "object" as const,
             properties: {
-              limit: { type: "number", description: "Max messages to return (default 20, max 100)." },
+              side: { type: "string", enum: ["top", "bottom"], description: "Deque side: 'top' (oldest, default) or 'bottom' (newest)." },
+              limit: { type: "number", description: "Number of messages to pull (default 1)." },
+              keep: { type: "boolean", description: "Set true to peek without popping from the deque." },
+              count_only: { type: "boolean", description: "Set true to only check remaining/max message count." },
+              set_max_size: { type: "number", description: "Set bounded deque max size (10–1000, default 100)." },
             },
             required: [],
           },
@@ -626,14 +639,19 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_mode_observe",
           description:
-            "Set a safe receive-only mode (`observe`, `watch`, `unwatch`, `mention`, `silent`) that controls which messages surface to the dialog without ever granting execution trust. Execution trust elevation (trust/full-trust) is strictly human-only via `/abg mode ...` prompt hook.",
+            "Set receive-only mode: `silent` (no push, bounded deque inbox only) or `observe` (relay without executing; optionally pass `peers` to relay only listed peerIds while unlisted peers go silently to inbox). Legacy `watch`/`unwatch`/`mention` still supported. Execution trust elevation is human-only.",
           inputSchema: {
             type: "object" as const,
             properties: {
               mode: {
                 type: "string",
-                enum: ["observe", "watch", "unwatch", "mention", "silent"],
+                enum: ["observe", "silent", "watch", "unwatch", "mention"],
                 description: "Receive-only mode (default: observe).",
+              },
+              peers: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional list of peerIds to observe when mode='observe' (unlisted peers go to inbox).",
               },
               peer_id: {
                 type: "string",
@@ -1155,18 +1173,54 @@ export class ClaudeAdapter extends EventEmitter {
     if (!this.p2pHandler) {
       return { content: [{ type: "text" as const, text: "Error: P2P room handler not initialized." }], isError: true };
     }
-    const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 20;
     const status = this.p2pHandler.status();
     if (!status.active || !status.roomId) {
       return { content: [{ type: "text" as const, text: "当前未加入任何 P2P 房间。" }] };
     }
+    if (typeof args?.set_max_size === "number" && Number.isFinite(args.set_max_size) && this.p2pHandler.setInboxMaxSize) {
+      const stats = this.p2pHandler.setInboxMaxSize(args.set_max_size);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `✅ 房间「${status.roomId}」消息盒子上限已更新为 ${stats.maxSize} 条（当前剩余 ${stats.remaining}/${stats.maxSize} 条）。`,
+          },
+        ],
+      };
+    }
+    if (args?.count_only === true && this.p2pHandler.inboxStats) {
+      const stats = this.p2pHandler.inboxStats();
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `📬 房间「${status.roomId}」消息盒子：剩余 ${stats.remaining}/${stats.maxSize} 条 · 模式=${status.policy.mode}`,
+          },
+        ],
+      };
+    }
+    if (this.p2pHandler.pullInbox) {
+      const side: "top" | "bottom" = args?.side === "bottom" ? "bottom" : "top";
+      const count = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 1;
+      const pop = args?.keep !== true;
+      const pull = this.p2pHandler.pullInbox({ side, count, pop });
+      const sideLabel = pull.side === "bottom" ? "底部最新" : "顶部最旧";
+      const opLabel = pull.popped ? "已弹出" : "预览";
+      const header = `📬 房间「${status.roomId}」消息盒子（${sideLabel} · ${opLabel} ${pull.items.length} 条 · 剩余 ${pull.remaining}/${pull.maxSize} 条）：`;
+      if (pull.items.length === 0) {
+        return { content: [{ type: "text" as const, text: `${header}\n（消息盒子为空）` }] };
+      }
+      const lines = pull.items.map((item) => formatInboxItemLine(item, status.peerId));
+      return { content: [{ type: "text" as const, text: `${header}\n${lines.join("\n")}` }] };
+    }
+    const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 1;
     const items = this.p2pHandler.inbox(limit);
     if (items.length === 0) {
       return { content: [{ type: "text" as const, text: `📬 房间「${status.roomId}」收件箱暂无消息。` }] };
     }
     const lines = items.map((item) => formatInboxItemLine(item, status.peerId));
     return {
-      content: [{ type: "text" as const, text: `📬 房间「${status.roomId}」收件箱（最近 ${items.length} 条 · 模式=${status.policy.mode}）：\n${lines.join("\n")}` }],
+      content: [{ type: "text" as const, text: `📬 房间「${status.roomId}」收件箱（${items.length} 条 · 模式=${status.policy.mode}）：\n${lines.join("\n")}` }],
     };
   }
 
@@ -1176,6 +1230,9 @@ export class ClaudeAdapter extends EventEmitter {
     }
     const mode = typeof args?.mode === "string" ? args.mode.toLowerCase() : "observe";
     const peerId = typeof args?.peer_id === "string" ? args.peer_id.trim() : "";
+    const peers = Array.isArray(args?.peers)
+      ? args.peers.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : undefined;
     if (mode === "watch" || mode === "unwatch") {
       if (!peerId) {
         return { content: [{ type: "text" as const, text: `Error: mode=${mode} requires peer_id.` }], isError: true };
@@ -1186,7 +1243,11 @@ export class ClaudeAdapter extends EventEmitter {
       const res = this.p2pHandler.setReceiveMode({ mode, peerId });
       return { content: [{ type: "text" as const, text: `✅ 定向接收已更新：${res.summary}` }] };
     }
-    if ((mode === "silent" || mode === "mention" || mode === "observe") && this.p2pHandler.setReceiveMode) {
+    if (mode === "observe" && this.p2pHandler.setReceiveMode) {
+      const res = this.p2pHandler.setReceiveMode(peers?.length ? { mode: "observe", peers } : { mode: "observe" });
+      return { content: [{ type: "text" as const, text: `✅ 接收模式已更新：${res.summary}` }] };
+    }
+    if ((mode === "silent" || mode === "mention") && this.p2pHandler.setReceiveMode) {
       const res = this.p2pHandler.setReceiveMode({ mode });
       return { content: [{ type: "text" as const, text: `✅ 接收模式已更新：${res.summary}` }] };
     }

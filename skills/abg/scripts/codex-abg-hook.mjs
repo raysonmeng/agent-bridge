@@ -28,13 +28,13 @@ const RUN_WITH_BUN = join(__dirname, "run-with-bun.mjs");
 const ABG_P2P_JS = join(__dirname, "abg-p2p.js");
 
 const HELP_CHEATSHEET = [
-  "$abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...> | --watch <id,...> | --mode <模式>]  # 建房/进房",
+  "$abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>]  # 建房/进房（未传 --name 自动按会话取名）",
   "$abg rooms                                                       # 查看本机活跃房间列表",
   "$abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "$abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
   "$abg who | status                                                # 查看当前房间在线成员与模式",
-  "$abg inbox [条数]                                                # 查看房间收件箱消息",
-  "$abg mode [observe | watch <id> | unwatch <id> | mention | silent]  # 接收模式（只看不干）",
+  "$abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
+  "$abg mode [silent | observe [peerId,...]]                        # 2 档只读模式：完全不打扰 / 转述不执行（可指定成员）",
   "$abg mode [trust <id> | untrust <id> | full-trust]               # 执行授权（即时生效）",
   "$abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");

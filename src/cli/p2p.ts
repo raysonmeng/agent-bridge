@@ -14,6 +14,7 @@ import {
   type CodexQueueRegistration,
 } from "../p2p/p2p-gateway";
 import { detectEligibleCodexQueueThread } from "../p2p/codex-queue-transport";
+import { resolveSessionDisplayName } from "../p2p/session-naming";
 import {
   getGatewayServiceInfo,
   installGatewayService,
@@ -476,6 +477,19 @@ async function executeJoinSubcommand(params: {
     return;
   }
 
+  const resolvedForName = !parsed.name ? resolveSessionContext(params.sessionFlag) : null;
+  const autoName =
+    parsed.name ||
+    (resolvedForName
+      ? resolveSessionDisplayName({
+          agentType: resolvedForName.agentType,
+          cwd: process.cwd(),
+          threadId: resolvedForName.codexQueueContext?.threadId ?? process.env.CODEX_THREAD_ID,
+          conversationId: resolvedForName.agyContext?.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID,
+          desktop: resolvedForName.codexQueueContext?.desktop,
+        })
+      : undefined);
+
   const resp = await dispatchControl(
     params.pairFlag,
     params.sessionFlag,
@@ -486,7 +500,7 @@ async function executeJoinSubcommand(params: {
         key,
         public: parsed.isPublic,
         peer: parsed.peer,
-        name: parsed.name,
+        name: autoName,
         ...(parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}),
       },
     },
@@ -706,8 +720,44 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "inbox") {
-    const limit = Number.parseInt(rest[1] ?? "20", 10) || 20;
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "inbox", limit });
+    const args = rest.slice(1);
+    const keep = args.includes("--keep") || args.includes("--peek");
+    const filtered = args.filter((a) => a !== "--keep" && a !== "--peek");
+    const first = (filtered[0] ?? "").toLowerCase();
+
+    let action: P2PControlAction;
+    if (first === "count" || first === "status" || first === "len") {
+      action = { action: "inbox", countOnly: true };
+    } else if (first === "max" || first === "cap" || first === "limit") {
+      const n = Number.parseInt(filtered[1] ?? "", 10);
+      if (!Number.isFinite(n) || n < 10 || n > 1000) {
+        console.error("用法：abg p2p inbox max <上限>（范围 10–1000，默认 100）");
+        process.exitCode = 1;
+        return;
+      }
+      action = { action: "inbox", setMaxSize: n };
+    } else if (!first) {
+      // User requirement: bare `inbox` pulls the single top (oldest) message!
+      action = { action: "inbox", side: "top", limit: 1, pop: !keep };
+    } else if (first === "top" || first === "head") {
+      const n = filtered[1] ? Number.parseInt(filtered[1], 10) : 1;
+      action = { action: "inbox", side: "top", limit: Number.isFinite(n) && n > 0 ? n : 1, pop: !keep };
+    } else if (first === "bottom" || first === "tail") {
+      const n = filtered[1] ? Number.parseInt(filtered[1], 10) : 1;
+      action = { action: "inbox", side: "bottom", limit: Number.isFinite(n) && n > 0 ? n : 1, pop: !keep };
+    } else if (first === "peek") {
+      const n = filtered[1] ? Number.parseInt(filtered[1], 10) : 10;
+      action = { action: "inbox", side: "bottom", limit: Number.isFinite(n) && n > 0 ? n : 10, pop: false };
+    } else if (/^\d+$/.test(first)) {
+      const n = Number.parseInt(first, 10) || 1;
+      action = { action: "inbox", side: "top", limit: n, pop: !keep };
+    } else {
+      console.error("用法：abg p2p inbox [top|bottom [条数]] [--keep] | peek [条数] | count | max <上限>");
+      process.exitCode = 1;
+      return;
+    }
+
+    const resp = await dispatchControl(pairFlag, sessionFlag, action);
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -718,10 +768,37 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const data = resp.data as { roomId: string; selfPeerId?: string | null; mode: string; items: InboxItem[] };
-    console.log(`📬 房间「${data.roomId}」收件箱（最近 ${data.items.length} 条 · ${data.mode}）`);
+    const data = resp.data as {
+      roomId: string;
+      selfPeerId?: string | null;
+      mode: string;
+      items: InboxItem[];
+      side?: "top" | "bottom";
+      popped?: boolean;
+      remaining?: number;
+      maxSize?: number;
+      countOnly?: boolean;
+      updatedMaxSize?: boolean;
+    };
+    const remStr =
+      typeof data.remaining === "number" && typeof data.maxSize === "number"
+        ? `剩余 ${data.remaining}/${data.maxSize} 条`
+        : "";
+    if (data.updatedMaxSize) {
+      console.log(`✅ 房间「${data.roomId}」消息盒子上限已更新为 ${data.maxSize} 条（当前${remStr}）`);
+      return;
+    }
+    if (data.countOnly) {
+      console.log(`📬 房间「${data.roomId}」消息盒子：${remStr} · ${data.mode}`);
+      return;
+    }
+    const sideLabel = data.side === "bottom" ? "底部最新" : "顶部最旧";
+    const opLabel = data.popped ? "已弹出" : "预览";
+    console.log(
+      `📬 房间「${data.roomId}」消息盒子（${sideLabel} · ${opLabel} ${data.items.length} 条 · ${remStr}）`,
+    );
     if (data.items.length === 0) {
-      console.log("（暂无消息）");
+      console.log("（消息盒子为空）");
       return;
     }
     for (const item of data.items) {
@@ -924,7 +1001,25 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       console.log(`当前授权模式：${(resp.data as { summary?: string })?.summary ?? ""}`);
       return;
     }
-    if (target === "observe" || target === "silent" || target === "mention") {
+    if (target === "observe") {
+      const peersArg = rest.slice(2).join(",").split(",").map((s) => s.trim()).filter(Boolean);
+      const resp = await dispatchControl(pairFlag, sessionFlag, {
+        action: "mode_receive",
+        receive: peersArg.length > 0 ? { mode: "observe", peers: peersArg } : { mode: "observe" },
+      });
+      if (jsonOutput) {
+        console.log(JSON.stringify(resp));
+        return;
+      }
+      if (!resp.ok) {
+        console.error(`❌ ${resp.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`✅ 接收模式已更新：${(resp.data as { summary?: string })?.summary ?? target}`);
+      return;
+    }
+    if (target === "silent" || target === "mention") {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: target },

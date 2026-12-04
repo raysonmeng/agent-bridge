@@ -1384,4 +1384,100 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(hooks.hooks.UserPromptSubmit.length).toBe(1);
     expect(hooks.hooks.UserPromptSubmit[0].hooks[0].command).toContain("codex-abg-hook.mjs");
   });
+
+  test("bounded deque inbox supports default top-1 pull, bottom-N pull, peek, remaining count, max-size overflow eviction, full timestamp, and observe [peers]", async () => {
+    const runtimeRoot = mkTemp("abg-deque-rt-");
+    const snapshotDir = mkTemp("abg-deque-snap-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const jA = await gwControl(gw, "cli:dq-a", { action: "join", options: { room: "dq-room", public: true, name: "Receiver", initialPolicy: { mode: "silent" } } }, { agentType: "cli" });
+    const jB = await gwControl(gw, "cli:dq-b", { action: "join", options: { room: "dq-room", name: "SenderB" } }, { agentType: "cli" });
+    expect(jA.ok && jB.ok).toBe(true);
+    await waitFor(async () => ((await gwControl(gw, "cli:dq-a", { action: "who" }, { agentType: "cli" })).data as any).peers.length === 2);
+
+    // 1. Set max inbox capacity to 10 and push 12 messages -> oldest 2 evicted, newest 10 kept (m3..m12)
+    const setMax = await gwControl(gw, "cli:dq-a", { action: "inbox", setMaxSize: 10 }, { agentType: "cli" });
+    expect(setMax.ok).toBe(true);
+    expect((setMax.data as any).maxSize).toBe(10);
+
+    for (let i = 1; i <= 12; i++) {
+      await gwControl(gw, "cli:dq-b", { action: "say", text: `msg-${i}` }, { agentType: "cli" });
+    }
+    await waitFor(async () => {
+      const cnt = (await gwControl(gw, "cli:dq-a", { action: "inbox", countOnly: true }, { agentType: "cli" })).data as any;
+      return cnt?.remaining === 10 && cnt?.maxSize === 10;
+    });
+
+    // 2. Default bare pull (side="top", limit=1, pop=true) returns oldest surviving item (msg-3) and decrements remaining -> 9
+    const top1 = (await gwControl(gw, "cli:dq-a", { action: "inbox", side: "top", limit: 1, pop: true }, { agentType: "cli" })).data as any;
+    expect(top1.items.length).toBe(1);
+    expect(top1.items[0].text).toBe("msg-3");
+    expect(top1.remaining).toBe(9);
+    expect(top1.maxSize).toBe(10);
+
+    // 3. Bottom-2 pull returns newest 2 items (msg-11, msg-12) and decrements remaining -> 7
+    const bot2 = (await gwControl(gw, "cli:dq-a", { action: "inbox", side: "bottom", limit: 2, pop: true }, { agentType: "cli" })).data as any;
+    expect(bot2.items.map((x: any) => x.text)).toEqual(["msg-11", "msg-12"]);
+    expect(bot2.remaining).toBe(7);
+
+    // 4. Peek (pop=false) does NOT mutate remaining count
+    const peek2 = (await gwControl(gw, "cli:dq-a", { action: "inbox", side: "top", limit: 2, pop: false }, { agentType: "cli" })).data as any;
+    expect(peek2.items.map((x: any) => x.text)).toEqual(["msg-4", "msg-5"]);
+    expect(peek2.remaining).toBe(7);
+
+    // 5. Formatted line includes full YYYY-MM-DD HH:MM:SS send timestamp
+    const { formatInboxItemLine } = await import("../p2p/session-policy");
+    const rendered = formatInboxItemLine(top1.items[0], (jA.data as any).peerId);
+    expect(rendered).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]/);
+
+    // 6. Selective `observe` with peer list (`mode_receive: { mode: "observe", peers: [peerB] }`)
+    const peerB = (jB.data as any).peerId as string;
+    const obsRes = await gwControl(
+      gw,
+      "cli:dq-a",
+      { action: "mode_receive", receive: { mode: "observe", peers: [peerB] } },
+      { agentType: "cli" },
+    );
+    expect(obsRes.ok).toBe(true);
+    expect((obsRes.data as any).watchedPeers).toEqual([peerB]);
+  });
+
+  test("resolveSessionDisplayName derives human-readable session-relevant names across agent types", async () => {
+    const { resolveSessionDisplayName } = await import("../p2p/session-naming");
+    const claudeName = resolveSessionDisplayName({
+      agentType: "claude",
+      cwd: "/tmp/my-cool-app",
+      env: {},
+    });
+    expect(claudeName).toContain("Claude");
+    expect(claudeName).toContain("my-cool-app");
+
+    const deskName = resolveSessionDisplayName({
+      agentType: "codex",
+      cwd: "/tmp/demo-proj",
+      desktop: true,
+      env: {},
+    });
+    expect(deskName).toContain("CodexDesk");
+    expect(deskName).toContain("demo-proj");
+
+    const agyName = resolveSessionDisplayName({
+      agentType: "agy",
+      cwd: "/tmp/demo-proj",
+      conversationId: "abcdef12-3456-7890-abcd-ef1234567890",
+      env: {},
+    });
+    expect(agyName).toContain("Agy");
+    expect(agyName).toContain("demo-proj");
+  });
 });

@@ -26,7 +26,18 @@ export type P2PControlAction =
   | { action: "invite"; commandPrefix?: string }
   | { action: "status" }
   | { action: "who" }
-  | { action: "inbox"; limit?: number }
+  | {
+      action: "inbox";
+      limit?: number;
+      /** Deque side: `"top"` (oldest, default when using deque) or `"bottom"` (newest). */
+      side?: "top" | "bottom";
+      /** Pop pulled messages from deque (default false when legacy `limit` alone is used, true when `side` or explicit `pop` is given). */
+      pop?: boolean;
+      /** If true, only return remaining count + maxSize without reading messages. */
+      countOnly?: boolean;
+      /** If provided, update the deque capacity (10–1000, evicting oldest if shrunk). */
+      setMaxSize?: number;
+    }
   | { action: "wait"; timeoutSec?: number; sinceMessageId?: string }
   | { action: "say"; text: string; mentions?: string[]; all?: boolean; dmTo?: string }
   | { action: "mode_read" }
