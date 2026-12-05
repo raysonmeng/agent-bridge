@@ -83,12 +83,16 @@ export type P2PFrame =
       identityPubKey?: string;
       /** Optional Ed25519 signature over the server handshake transcript (base64). */
       serverIdentitySig?: string;
+      /** Optional same-machine proof (HMAC with owner-only 0600 local machine secret). */
+      serverLocalProof?: string;
     }
   | {
       type: "auth";
       clientProof: string;
       /** Optional Ed25519 signature over the client handshake transcript (base64). */
       clientIdentitySig?: string;
+      /** Optional same-machine proof (HMAC with owner-only 0600 local machine secret). */
+      clientLocalProof?: string;
     }
   | {
       type: "welcome";
@@ -238,6 +242,23 @@ export function verifyHandshakeProof(expectedHex: string, presentedHex: string):
   } catch {
     return false;
   }
+}
+
+/**
+ * Compute a directional same-machine proof (`localProof`) using this OS user's 0600
+ * ephemeral `/tmp` machine secret. Remote machines cannot forge this proof even if
+ * they know the room key or connect via a loopback reverse proxy!
+ */
+export function computeLocalMachineProof(params: {
+  localSecret: string;
+  role: "server" | "client";
+  roomId: string;
+  clientNonce: string;
+  serverNonce: string;
+  peerId: string;
+}): string {
+  const msg = `abg-p2p-local-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`;
+  return createHmac("sha256", params.localSecret).update(msg).digest("hex");
 }
 
 /** Generate a fresh Ed25519 identity keypair for anti-spoofing peerId authentication. */

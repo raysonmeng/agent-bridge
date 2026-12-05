@@ -309,6 +309,8 @@ function formatStatusText(s: RoomStatusSnapshot): string {
   for (const p of s.peers) {
     const tags: string[] = [p.agentType];
     if (p.peerId === s.peerId) tags.push("你");
+    else if (p.local === true) tags.push("本机");
+    else if (p.local === false) tags.push("远程");
     if (p.reconnecting) tags.push("重连中");
     else if (p.offline) tags.push("离线");
     else if (!p.connected) tags.push("经中继");
@@ -1002,6 +1004,29 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       console.log(`当前授权模式：${(resp.data as { summary?: string })?.summary ?? ""}`);
       return;
     }
+    if (target === "local-trust" || target === "local") {
+      let wakeScope: "all" | "mention-only" | undefined;
+      for (const tok of rest.slice(2)) {
+        const low = tok.toLowerCase();
+        if (low === "--mention-only" || low === "--mention") wakeScope = "mention-only";
+        else if (low === "--all") wakeScope = "all";
+      }
+      const resp = await dispatchControl(pairFlag, sessionFlag, {
+        action: "mode_receive",
+        receive: { mode: "local-trust", ...(wakeScope ? { wakeScope } : {}) },
+      });
+      if (jsonOutput) {
+        console.log(JSON.stringify(resp));
+        return;
+      }
+      if (!resp.ok) {
+        console.error(`❌ ${resp.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`✅ 授权模式已更新：${(resp.data as { summary?: string })?.summary ?? target}`);
+      return;
+    }
     if (target === "observe") {
       let wakeScope: "all" | "mention-only" | undefined;
       const peerTokens: string[] = [];
@@ -1139,7 +1164,9 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
   }
 
   let action: P2PControlAction;
-  if (sub === "observe") {
+  if (sub === "local-trust" || sub === "local") {
+    action = { action: "mode_receive", receive: { mode: "local-trust", ...(grantWakeScope ? { wakeScope: grantWakeScope } : {}) } };
+  } else if (sub === "observe") {
     const peersArg = grantArgs.join(",").split(",").map((s) => s.trim()).filter(Boolean);
     action = {
       action: "mode_receive",

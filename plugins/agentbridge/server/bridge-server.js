@@ -6508,7 +6508,7 @@ var require_dist = __commonJS(function(exports, module) {
 
 // src/bridge.ts
 import { chmodSync as chmodSync6, existsSync as existsSync14, mkdirSync as mkdirSync12, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
-import { randomBytes as randomBytes2, randomUUID as randomUUID5, timingSafeEqual as timingSafeEqual2 } from "crypto";
+import { randomBytes as randomBytes3, randomUUID as randomUUID5, timingSafeEqual as timingSafeEqual2 } from "crypto";
 import { execFileSync as execFileSync4 } from "child_process";
 import { join as join13 } from "path";
 
@@ -13988,6 +13988,10 @@ function verifyHandshakeProof(expectedHex, presentedHex) {
     return false;
   }
 }
+function computeLocalMachineProof(params) {
+  const msg = `abg-p2p-local-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`;
+  return createHmac("sha256", params.localSecret).update(msg).digest("hex");
+}
 function generateIdentityKeypair() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   return {
@@ -14199,8 +14203,8 @@ function formatInboxItemLine(item, selfPeerId) {
 }
 
 class SessionPolicy {
-  mode = "observe";
-  wakeScope = "all";
+  mode = "local-trust";
+  wakeScope = "mention-only";
   watchedPeers = new Set;
   trustedPeers = new Set;
   inbox = [];
@@ -14250,12 +14254,18 @@ class SessionPolicy {
       inboxMaxItems: this.inboxMaxItems
     };
   }
+  setLocalTrust(wakeScope) {
+    this.trustedPeers.clear();
+    this.watchedPeers.clear();
+    this.mode = "local-trust";
+    this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+  }
   setObserve(peers, wakeScope) {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
     if (wakeScope) {
       this.setWakeScope(wakeScope);
-    } else if (this.mode === "silent" || this.mode === "mention") {
+    } else if (this.mode === "silent" || this.mode === "mention" || this.mode === "local-trust") {
       this.wakeScope = "all";
     }
     if (Array.isArray(peers) && peers.length > 0) {
@@ -14286,10 +14296,10 @@ class SessionPolicy {
     this.watchedPeers.add(clean);
     if (wakeScope) {
       this.setWakeScope(wakeScope);
-    } else if (this.mode === "silent" || this.mode === "mention") {
+    } else if (this.mode === "silent" || this.mode === "mention" || this.mode === "local-trust") {
       this.wakeScope = "all";
     }
-    if (this.mode === "silent" || this.mode === "mention" || this.mode === "observe") {
+    if (this.mode === "silent" || this.mode === "mention" || this.mode === "observe" || this.mode === "local-trust") {
       this.mode = "watch";
     }
   }
@@ -14311,6 +14321,9 @@ class SessionPolicy {
       case "observe":
         this.setObserve(action.peers, action.wakeScope);
         return;
+      case "local-trust":
+        this.setLocalTrust(action.wakeScope);
+        return;
       case "watch":
         this.watchPeer(action.peerId, action.wakeScope);
         return;
@@ -14326,7 +14339,7 @@ class SessionPolicy {
     this.trustedPeers.add(clean);
     if (wakeScope) {
       this.setWakeScope(wakeScope);
-    } else if (this.mode === "silent" || this.mode === "mention") {
+    } else if (this.mode === "silent" || this.mode === "mention" || this.mode === "local-trust") {
       this.wakeScope = "all";
     }
     if (this.mode !== "full-trust") {
@@ -14345,13 +14358,15 @@ class SessionPolicy {
     this.mode = "full-trust";
     if (wakeScope) {
       this.setWakeScope(wakeScope);
-    } else if (prevMode === "silent" || prevMode === "mention") {
+    } else if (prevMode === "silent" || prevMode === "mention" || prevMode === "local-trust") {
       this.wakeScope = "all";
     }
   }
-  isPeerTrusted(peerId) {
+  isPeerTrusted(peerId, opts = {}) {
     if (this.mode === "full-trust")
       return true;
+    if (this.mode === "local-trust")
+      return Boolean(opts.isVerifiedLocal);
     if (this.mode === "trust")
       return this.trustedPeers.has(peerId);
     return false;
@@ -14363,27 +14378,30 @@ class SessionPolicy {
   applyInitialPolicy(initial) {
     this.trustedPeers.clear();
     this.watchedPeers.clear();
-    this.mode = "observe";
-    this.wakeScope = initial.wakeScope === "mention-only" ? "mention-only" : "all";
+    this.mode = "local-trust";
+    const resolvedScope = initial.wakeScope ?? (initial.mode === "local-trust" || !initial.mode ? "mention-only" : "all");
+    this.wakeScope = resolvedScope;
     if (initial.mode === "silent") {
       this.setSilent();
     } else if (initial.mode === "mention") {
       this.setMention();
     } else if (initial.mode === "observe") {
-      this.setObserve(undefined, this.wakeScope);
+      this.setObserve(undefined, resolvedScope);
+    } else if (initial.mode === "local-trust") {
+      this.setLocalTrust(resolvedScope);
     }
     for (const p of initial.watchedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
       if (clean)
-        this.watchPeer(clean);
+        this.watchPeer(clean, initial.wakeScope);
     }
     for (const p of initial.trustedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
       if (clean)
-        this.grantTrust(clean);
+        this.grantTrust(clean, initial.wakeScope);
     }
     if (initial.mode === "full-trust") {
-      this.setFullTrust(this.wakeScope);
+      this.setFullTrust(resolvedScope);
     } else if (initial.mode === "trust" && this.trustedPeers.size === 0) {
       throw new Error("\u6307\u5B9A --mode trust \u65F6\u5FC5\u987B\u540C\u65F6\u63D0\u4F9B --trust <peerId,...>");
     } else if (initial.mode === "watch" && this.watchedPeers.size === 0) {
@@ -14447,7 +14465,7 @@ class SessionPolicy {
   }
   evaluateIncoming(payload, selfPeerId, now = Date.now(), opts = {}) {
     const mentions = Array.isArray(payload.mentions) ? payload.mentions.filter((m) => typeof m === "string" && m.length > 0).slice(0, 32) : [];
-    const trusted = opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId);
+    const trusted = opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId, { isVerifiedLocal: opts.isVerifiedLocal });
     const isDmToMe = payload.dmTo === selfPeerId;
     const isDirectMention = mentions.includes(selfPeerId);
     const isAtAll = mentions.includes("*");
@@ -14459,6 +14477,10 @@ class SessionPolicy {
       shouldWake = false;
     } else if (trusted) {
       shouldWake = mentionOnly ? isAddressedToMe : true;
+    } else if (this.mode === "local-trust") {
+      if (!mentionOnly || isAddressedToMe) {
+        shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
+      }
     } else if (this.mode === "observe") {
       if (!mentionOnly || isAddressedToMe) {
         shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
@@ -14514,6 +14536,8 @@ function formatModeSummary(policy) {
   const snap = policy.snapshot();
   const scopeTag = snap.wakeScope === "mention-only" ? "\u4EC5@\u4F60/\u79C1\u4FE1\u89E6\u53D1" : "\u5168\u76D8\u63A5\u6536";
   switch (snap.mode) {
+    case "local-trust":
+      return `local-trust\uFF08\u9ED8\u8BA4\u4FE1\u4EFB\u672C\u673A\xB7${scopeTag}\uFF1A\u4EC5\u672C\u673A\u5DF2\u9A8C\u8EAB\u4F1A\u8BDD${snap.wakeScope === "mention-only" ? " @\u4F60/@\u6240\u6709\u4EBA/\u79C1\u4FE1 " : "\u53D1\u8A00"}\u76F4\u63A5\u6267\u884C\uFF0C\u8FDC\u7A0B\u673A\u5668\u53EA\u8BFB\u63D0\u9192\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
     case "full-trust":
       return `full-trust\uFF08\u5B8C\u5168\u4FE1\u4EFB\xB7${scopeTag}\uFF1A${snap.wakeScope === "mention-only" ? "\u4EC5 @\u4F60/@\u6240\u6709\u4EBA/\u79C1\u4FE1 \u89E6\u53D1\u534F\u4F5C\u6267\u884C\uFF0C\u666E\u901A\u5E7F\u64AD\u9759\u9ED8\u5B58 inbox" : "\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u5E76\u6309\u534F\u4F5C\u6307\u4EE4\u6267\u884C"}\uFF09`;
     case "trust": {
@@ -14534,14 +14558,14 @@ function formatModeSummary(policy) {
 
 // src/p2p/local-index.ts
 import { createHash as createHash2 } from "crypto";
-import { chmodSync as chmodSync2, closeSync, existsSync as existsSync4, mkdirSync as mkdirSync3, openSync, readdirSync, readFileSync as readFileSync2, unlinkSync as unlinkSync2, writeSync } from "fs";
+import { chmodSync as chmodSync2, closeSync as closeSync2, existsSync as existsSync4, mkdirSync as mkdirSync3, openSync as openSync2, readdirSync, readFileSync as readFileSync2, unlinkSync as unlinkSync2, writeSync } from "fs";
 import { join as join3 } from "path";
 
 // src/p2p/mode-grant.ts
-import { chmodSync, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync as existsSync3, mkdirSync as mkdirSync2, openSync, readFileSync, rmSync, writeFileSync, closeSync } from "fs";
 import { tmpdir } from "os";
 import { join as join2 } from "path";
-import { createHash } from "crypto";
+import { createHash, randomBytes as randomBytes2 } from "crypto";
 var MODE_GRANT_TTL_MS = 30000;
 var JOIN_GRANT_TTL_MS = 120000;
 var MAX_POLICY_PEERS = 32;
@@ -14554,6 +14578,42 @@ function p2pRuntimeRoot() {
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
   return `/tmp/abg-p2p-${uid}`;
+}
+function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()) {
+  const dir = runtimeRoot;
+  mkdirSync2(dir, { recursive: true, mode: 448 });
+  try {
+    chmodSync(dir, 448);
+  } catch {}
+  const file = join2(dir, "local-machine-secret");
+  for (let attempt = 0;attempt < 3; attempt++) {
+    if (existsSync3(file)) {
+      try {
+        const val = readFileSync(file, "utf-8").trim();
+        if (val.length >= 32)
+          return val;
+      } catch {}
+    }
+    const secret = randomBytes2(32).toString("hex");
+    try {
+      const fd = openSync(file, "wx", 384);
+      try {
+        writeFileSync(fd, secret, { encoding: "utf-8" });
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        chmodSync(file, 384);
+      } catch {}
+      return secret;
+    } catch (err) {
+      if (err?.code === "EEXIST")
+        continue;
+      writeFileSync(file, secret, { encoding: "utf-8", mode: 384 });
+      return secret;
+    }
+  }
+  return readFileSync(file, "utf-8").trim();
 }
 function p2pModeGrantDir() {
   return join2(p2pRuntimeRoot(), "mode-grants");
@@ -14828,11 +14888,11 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
   let lockFd = null;
   try {
     try {
-      lockFd = openSync(lockFile, "wx", 384);
+      lockFd = openSync2(lockFile, "wx", 384);
     } catch {
       try {
         unlinkSync2(lockFile);
-        lockFd = openSync(lockFile, "wx", 384);
+        lockFd = openSync2(lockFile, "wx", 384);
       } catch {}
     }
     const payload = JSON.stringify({
@@ -14843,11 +14903,11 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
       locked: entry.locked,
       updatedAt: entry.updatedAt
     });
-    const fd = openSync(file, "w", 384);
+    const fd = openSync2(file, "w", 384);
     try {
       writeSync(fd, payload, null, "utf-8");
     } finally {
-      closeSync(fd);
+      closeSync2(fd);
     }
     try {
       chmodSync2(file, 384);
@@ -14855,7 +14915,7 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
   } finally {
     if (lockFd !== null) {
       try {
-        closeSync(lockFd);
+        closeSync2(lockFd);
       } catch {}
       try {
         unlinkSync2(lockFile);
@@ -15326,8 +15386,8 @@ chat_id: ${this.sessionId}`);
             properties: {
               mode: {
                 type: "string",
-                enum: ["observe", "silent", "watch", "unwatch", "mention"],
-                description: "Receive-only mode (default: observe)."
+                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention"],
+                description: "Mode (default: local-trust)."
               },
               peers: {
                 type: "array",
@@ -15764,6 +15824,10 @@ ${lines.join(`
         const tags = [p.agentType];
         if (p.peerId === s.peerId)
           tags.push("\u4F60");
+        else if (p.local === true)
+          tags.push("\u672C\u673A");
+        else if (p.local === false)
+          tags.push("\u8FDC\u7A0B");
         if (p.reconnecting)
           tags.push("\u91CD\u8FDE\u4E2D");
         else if (p.offline)
@@ -15857,6 +15921,13 @@ ${lines.join(`
       const res = this.p2pHandler.setReceiveMode(mode === "watch" ? { mode, peerId, ...wakeScope ? { wakeScope } : {} } : { mode, peerId });
       return { content: [{ type: "text", text: `\u2705 \u5B9A\u5411\u63A5\u6536\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
     }
+    if (mode === "local-trust" && this.p2pHandler.setReceiveMode) {
+      const res = this.p2pHandler.setReceiveMode({
+        mode: "local-trust",
+        ...wakeScope ? { wakeScope } : {}
+      });
+      return { content: [{ type: "text", text: `\u2705 \u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
+    }
     if (mode === "observe" && this.p2pHandler.setReceiveMode) {
       const res = this.p2pHandler.setReceiveMode({
         mode: "observe",
@@ -15938,10 +16009,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("197ea4b", "source"),
+  commit: defineString("26c17bf", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("698721af6fe4", "source")
+  codeHash: defineString("eb6042b4f5d0", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -16357,7 +16428,7 @@ class DaemonClient extends EventEmitter2 {
 
 // src/daemon-lifecycle.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync5, readFileSync as readFileSync4, statSync as statSync2, unlinkSync as unlinkSync4, writeFileSync as writeFileSync3, openSync as openSync3, closeSync as closeSync3, constants } from "fs";
+import { existsSync as existsSync5, readFileSync as readFileSync4, statSync as statSync2, unlinkSync as unlinkSync4, writeFileSync as writeFileSync3, openSync as openSync4, closeSync as closeSync4, constants } from "fs";
 import { fileURLToPath } from "url";
 
 // src/atomic-json.ts
@@ -16929,15 +17000,15 @@ class DaemonLifecycle {
     this.stateDir.ensure();
     let fd = null;
     try {
-      fd = openSync3(this.stateDir.lockFile, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY);
+      fd = openSync4(this.stateDir.lockFile, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY);
       writeFileSync3(fd, `${process.pid}
 `);
-      closeSync3(fd);
+      closeSync4(fd);
       return true;
     } catch (err) {
       if (fd !== null && err.code !== "EEXIST") {
         try {
-          closeSync3(fd);
+          closeSync4(fd);
         } catch {}
         this.releaseLock();
       }
@@ -17794,7 +17865,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     return null;
   }
   const savedAt = typeof raw.savedAt === "number" && Number.isFinite(raw.savedAt) ? raw.savedAt : 0;
-  const mode = raw.policy?.mode === "silent" || raw.policy?.mode === "mention" || raw.policy?.mode === "watch" || raw.policy?.mode === "observe" || raw.policy?.mode === "trust" || raw.policy?.mode === "full-trust" ? raw.policy.mode : "observe";
+  const mode = raw.policy?.mode === "silent" || raw.policy?.mode === "mention" || raw.policy?.mode === "watch" || raw.policy?.mode === "observe" || raw.policy?.mode === "local-trust" || raw.policy?.mode === "trust" || raw.policy?.mode === "full-trust" ? raw.policy.mode : "local-trust";
   const identity = raw.identity && typeof raw.identity.publicKey === "string" && raw.identity.publicKey.length > 0 && typeof raw.identity.privateKey === "string" && raw.identity.privateKey.length > 0 ? { publicKey: raw.identity.publicKey, privateKey: raw.identity.privateKey } : undefined;
   let peerPublicKeys;
   if (raw.peerPublicKeys && typeof raw.peerPublicKeys === "object" && !Array.isArray(raw.peerPublicKeys)) {
@@ -17925,11 +17996,11 @@ function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
 
 // src/p2p/gateway-client.ts
 import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync12, mkdirSync as mkdirSync11, openSync as openSync5 } from "fs";
+import { existsSync as existsSync12, mkdirSync as mkdirSync11, openSync as openSync6 } from "fs";
 import { join as join11, resolve as resolvePath2 } from "path";
 
 // src/p2p/port-router.ts
-import { chmodSync as chmodSync5, existsSync as existsSync10, mkdirSync as mkdirSync9, openSync as openSync4, closeSync as closeSync4, readFileSync as readFileSync9, rmSync as rmSync4, writeSync as writeSync2 } from "fs";
+import { chmodSync as chmodSync5, existsSync as existsSync10, mkdirSync as mkdirSync9, openSync as openSync5, closeSync as closeSync5, readFileSync as readFileSync9, rmSync as rmSync4, writeSync as writeSync2 } from "fs";
 import { join as join9 } from "path";
 
 // src/ws-origin-guard.ts
@@ -17996,7 +18067,7 @@ function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
   const lockFile = join9(runtimeRoot, "gateway.spawn.lock");
   const acquire = () => {
     try {
-      const fd = openSync4(lockFile, "wx", 384);
+      const fd = openSync5(lockFile, "wx", 384);
       writeSync2(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
       return fd;
     } catch {
@@ -18026,7 +18097,7 @@ function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
       return;
     released = true;
     try {
-      closeSync4(fd);
+      closeSync5(fd);
     } catch {}
     try {
       rmSync4(lockFile, { force: true });
@@ -18196,7 +18267,7 @@ async function ensureGatewayRunning(opts = {}) {
       let logFd = "ignore";
       try {
         mkdirSync11(runtimeRoot, { recursive: true, mode: 448 });
-        logFd = openSync5(join11(runtimeRoot, "gateway.log"), "a", 384);
+        logFd = openSync6(join11(runtimeRoot, "gateway.log"), "a", 384);
       } catch {
         logFd = "ignore";
       }
@@ -18354,6 +18425,8 @@ class P2PRoomNode extends EventEmitter3 {
   selfPeer = null;
   identity = null;
   peerPublicKeys = new Map;
+  verifiedLocalPeers = new Set;
+  localMachineSecret;
   handshakedDisplayNames = new Map;
   sessionToken;
   lastControlActivityAt = Date.now();
@@ -18383,6 +18456,7 @@ class P2PRoomNode extends EventEmitter3 {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+    this.localMachineSecret = opts.localMachineSecret !== undefined ? opts.localMachineSecret : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
   }
   get active() {
     return this.roomId !== null && (this.server !== null || this.routerRegistered) && this.selfPeer !== null;
@@ -18847,7 +18921,7 @@ class P2PRoomNode extends EventEmitter3 {
     if (options.initialPolicy) {
       this.policy.applyInitialPolicy(options.initialPolicy);
     } else {
-      this.policy.setObserve();
+      this.policy.setLocalTrust("mention-only");
     }
     const { endpoints, loopbackUrl } = await this.bindTransport({
       roomId,
@@ -18990,6 +19064,7 @@ class P2PRoomNode extends EventEmitter3 {
     this.selfPeer = null;
     this.identity = null;
     this.peerPublicKeys.clear();
+    this.verifiedLocalPeers.clear();
     if (opts.explicit)
       this.sessionToken = undefined;
     this.knownPeers.clear();
@@ -18998,7 +19073,7 @@ class P2PRoomNode extends EventEmitter3 {
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
-    this.policy.setObserve();
+    this.policy.setLocalTrust("mention-only");
     if (previousRoom) {
       if (opts.explicit)
         this.emit("roomLeft", { roomId: previousRoom });
@@ -19217,6 +19292,14 @@ class P2PRoomNode extends EventEmitter3 {
         serverNonce,
         peerId: this.selfPeer.peerId
       }) : undefined;
+      const serverLocalProof = this.localMachineSecret ? computeLocalMachineProof({
+        localSecret: this.localMachineSecret,
+        role: "server",
+        roomId: this.roomId,
+        clientNonce: frame.clientNonce,
+        serverNonce,
+        peerId: this.selfPeer.peerId
+      }) : undefined;
       this.sendInboundSession(sess, {
         type: "challenge",
         proto: P2P_PROTO_VERSION,
@@ -19225,7 +19308,8 @@ class P2PRoomNode extends EventEmitter3 {
         serverNonce,
         serverProof,
         peer: this.selfPeer,
-        ...this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {}
+        ...this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {},
+        ...serverLocalProof ? { serverLocalProof } : {}
       });
       return;
     }
@@ -19282,6 +19366,23 @@ class P2PRoomNode extends EventEmitter3 {
           return;
         }
         this.peerPublicKeys.set(sess.data.peer.peerId, presentedPub);
+      }
+      if (this.localMachineSecret && typeof frame.clientLocalProof === "string" && frame.clientLocalProof) {
+        const expectedLocal = computeLocalMachineProof({
+          localSecret: this.localMachineSecret,
+          role: "client",
+          roomId: this.roomId,
+          clientNonce: sess.data.clientNonce,
+          serverNonce: sess.data.serverNonce,
+          peerId: sess.data.peer.peerId
+        });
+        if (verifyHandshakeProof(expectedLocal, frame.clientLocalProof)) {
+          this.verifiedLocalPeers.add(sess.data.peer.peerId);
+        } else {
+          this.verifiedLocalPeers.delete(sess.data.peer.peerId);
+        }
+      } else {
+        this.verifiedLocalPeers.delete(sess.data.peer.peerId);
       }
       if (sess.handshakeTimer) {
         clearTimeout(sess.handshakeTimer);
@@ -19525,6 +19626,23 @@ class P2PRoomNode extends EventEmitter3 {
             }
             this.peerPublicKeys.set(serverPeer.peerId, presentedServerPub);
           }
+          if (this.localMachineSecret && typeof frame.serverLocalProof === "string" && frame.serverLocalProof) {
+            const expectedServerLocal = computeLocalMachineProof({
+              localSecret: this.localMachineSecret,
+              role: "server",
+              roomId,
+              clientNonce,
+              serverNonce: frame.serverNonce,
+              peerId: serverPeer.peerId
+            });
+            if (verifyHandshakeProof(expectedServerLocal, frame.serverLocalProof)) {
+              this.verifiedLocalPeers.add(serverPeer.peerId);
+            } else {
+              this.verifiedLocalPeers.delete(serverPeer.peerId);
+            }
+          } else {
+            this.verifiedLocalPeers.delete(serverPeer.peerId);
+          }
           remotePeer = serverPeer;
           const clientProof = computeHandshakeProof({
             key: roomKey,
@@ -19542,10 +19660,19 @@ class P2PRoomNode extends EventEmitter3 {
             serverNonce: frame.serverNonce,
             peerId: selfPeer.peerId
           }) : undefined;
+          const clientLocalProof = this.localMachineSecret ? computeLocalMachineProof({
+            localSecret: this.localMachineSecret,
+            role: "client",
+            roomId,
+            clientNonce,
+            serverNonce: frame.serverNonce,
+            peerId: selfPeer.peerId
+          }) : undefined;
           socket.send(JSON.stringify({
             type: "auth",
             clientProof,
-            ...clientIdentitySig ? { clientIdentitySig } : {}
+            ...clientIdentitySig ? { clientIdentitySig } : {},
+            ...clientLocalProof ? { clientLocalProof } : {}
           }));
           return;
         }
@@ -19758,8 +19885,10 @@ class P2PRoomNode extends EventEmitter3 {
       originCryptographicallyVerified = true;
     }
     const allowExecutionTrust = originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
+    const isVerifiedLocal = allowExecutionTrust && this.verifiedLocalPeers.has(payload.originPeerId);
     const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
-      allowExecutionTrust
+      allowExecutionTrust,
+      isVerifiedLocal
     });
     this.persistSnapshotNow();
     this.emit("message", evaluation);
@@ -19789,6 +19918,14 @@ class P2PRoomNode extends EventEmitter3 {
         deliveredPeers: 0,
         queued: false,
         info: `\u6D88\u606F\u8FC7\u957F\uFF08${text.length} \u5B57\u7B26\uFF0C\u4E0A\u9650 ${MAX_MESSAGE_CHARS}\uFF09`
+      };
+    }
+    if (this.localMachineSecret && text.includes(this.localMachineSecret)) {
+      return {
+        ok: false,
+        deliveredPeers: 0,
+        queued: false,
+        info: "\u26D4 \u5B89\u5168\u62E6\u622A\uFF1A\u6D88\u606F\u5305\u542B\u672C\u673A\u8EAB\u4EFD\u5BC6\u94A5\uFF0C\u5DF2\u62D2\u7EDD\u53D1\u9001\u4EE5\u9632\u5916\u6CC4"
       };
     }
     const rawDmTo = options.dmTo?.trim() || undefined;
@@ -20135,14 +20272,19 @@ class P2PRoomNode extends EventEmitter3 {
   }
   getStatus() {
     const watched = new Set(this.policy.getWatchedPeers());
-    const peers = this.listKnownPeers().map((p) => ({
-      ...p,
-      connected: p.peerId === this.selfPeer?.peerId || this.links.has(p.peerId),
-      reconnecting: this.reconnecting.has(p.peerId),
-      offline: this.offlinePeers.has(p.peerId),
-      watched: watched.has(p.peerId),
-      trusted: this.policy.isPeerTrusted(p.peerId)
-    }));
+    const peers = this.listKnownPeers().map((p) => {
+      const isSelf = p.peerId === this.selfPeer?.peerId;
+      const isLocal = isSelf || this.verifiedLocalPeers.has(p.peerId);
+      return {
+        ...p,
+        connected: isSelf || this.links.has(p.peerId),
+        reconnecting: this.reconnecting.has(p.peerId),
+        offline: this.offlinePeers.has(p.peerId),
+        local: isLocal,
+        watched: watched.has(p.peerId),
+        trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal })
+      };
+    });
     return {
       active: this.active,
       roomId: this.roomId,
@@ -20588,6 +20730,8 @@ function applyPendingHumanModeGrant() {
         policy.setMention();
       } else if (grant.action === "observe") {
         policy.setObserve(grant.peers, grant.wakeScope);
+      } else if (grant.action === "local-trust") {
+        policy.setLocalTrust(grant.wakeScope);
       } else if (grant.action === "watch" && grant.peerId) {
         policy.watchPeer(grant.peerId, grant.wakeScope);
       } else if (grant.action === "unwatch" && grant.peerId) {
@@ -20605,7 +20749,7 @@ function applyPendingHumanModeGrant() {
     log(`[P2P] Failed to apply human mode grant: ${err?.message ?? err}`);
   }
 }
-var monitorStreamSecret = randomBytes2(16).toString("hex");
+var monitorStreamSecret = randomBytes3(16).toString("hex");
 var monitorListeners = new Set;
 var monitorCloseFns = new Set;
 var monitorStreamServer = null;
@@ -20624,6 +20768,10 @@ function formatQuickStatusText() {
       const tags = [p.agentType];
       if (p.peerId === s.peerId)
         tags.push("\u4F60");
+      else if (p.local === true)
+        tags.push("\u672C\u673A");
+      else if (p.local === false)
+        tags.push("\u8FDC\u7A0B");
       if (p.reconnecting)
         tags.push("\u91CD\u8FDE\u4E2D");
       else if (p.offline)
@@ -20749,6 +20897,8 @@ ${pull.items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
         policy.setSilent();
       else if (modeAction === "mention")
         policy.setMention();
+      else if (modeAction === "local-trust")
+        policy.setLocalTrust(wakeScope);
       else if (modeAction === "observe") {
         const resolved = peers?.map((p) => p2pNode.resolvePeerRef(p));
         policy.setObserve(resolved, wakeScope);

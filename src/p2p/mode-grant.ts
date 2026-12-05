@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { normalizeRoomName, sanitizeInline } from "./protocol";
 import {
   initialPolicyRequiresGrant,
@@ -12,7 +12,7 @@ import {
 
 export interface ModeCommandGrant {
   id: string;
-  action: "silent" | "mention" | "watch" | "unwatch" | "observe" | "trust" | "untrust" | "full-trust";
+  action: "silent" | "mention" | "watch" | "unwatch" | "observe" | "local-trust" | "trust" | "untrust" | "full-trust";
   peerId?: string;
   peers?: string[];
   wakeScope?: WakeScope;
@@ -50,6 +50,54 @@ export function p2pRuntimeRoot(): string {
 }
 
 /**
+ * Return (creating atomically with O_EXCL | 0600 if absent) this OS user's ephemeral
+ * per-machine secret under `/tmp/abg-p2p-<uid>/local-machine-secret`.
+ * Stored strictly in `/tmp` (never `$HOME`) so it is never synced across machines via
+ * iCloud/Dropbox/NFS and rotates cleanly on reboot.
+ */
+export function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()): string {
+  const dir = runtimeRoot;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* ignore */
+  }
+  const file = join(dir, "local-machine-secret");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (existsSync(file)) {
+      try {
+        const val = readFileSync(file, "utf-8").trim();
+        if (val.length >= 32) return val;
+      } catch {
+        /* retry */
+      }
+    }
+    const secret = randomBytes(32).toString("hex");
+    try {
+      const fd = openSync(file, "wx", 0o600);
+      try {
+        writeFileSync(fd, secret, { encoding: "utf-8" });
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        chmodSync(file, 0o600);
+      } catch {
+        /* ignore */
+      }
+      return secret;
+    } catch (err: any) {
+      if (err?.code === "EEXIST") continue;
+      // Fallback for unusual filesystems: direct write
+      writeFileSync(file, secret, { encoding: "utf-8", mode: 0o600 });
+      return secret;
+    }
+  }
+  return readFileSync(file, "utf-8").trim();
+}
+
+/**
  * Parse a human-typed `/abg mode ...` or `/agentbridge:abg mode ...` command.
  * Returns null if the prompt is not a mode command.
  */
@@ -81,6 +129,9 @@ export function parseHumanModeCommand(prompt: string): Omit<ModeCommandGrant, "i
   if (sub === "observe") {
     const peers = parts.slice(1).join(",").split(",").map((s) => s.trim()).filter(Boolean);
     return { action: "observe", ...(peers.length > 0 ? { peers } : {}), ...(wakeScope ? { wakeScope } : {}) };
+  }
+  if (sub === "local-trust" || sub === "local") {
+    return { action: "local-trust", ...(wakeScope ? { wakeScope } : {}) };
   }
   if (sub === "full-trust") return { action: "full-trust", ...(wakeScope ? { wakeScope } : {}) };
   if (sub === "watch" && parts[1]) return { action: "watch", peerId: parts[1], ...(wakeScope ? { wakeScope } : {}) };
@@ -166,6 +217,7 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     else if (a === "--name") name = requireValue("--name", args[++i]);
     else if (a.startsWith("--name=")) name = requireValue("--name", a.slice("--name=".length));
     else if (a === "--full-trust") setExclusiveMode("full-trust");
+    else if (a === "--local-trust" || a === "--local") setExclusiveMode("local-trust");
     else if (a === "--observe") setExclusiveMode("observe");
     else if (a === "--mention") setExclusiveMode("mention");
     else if (a === "--mention-only") setExclusiveWakeScope("mention-only");
@@ -173,17 +225,17 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     else if (a === "--silent") setExclusiveMode("silent");
     else if (a === "--mode") {
       const m = requireValue("--mode", args[++i]).toLowerCase();
-      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "trust" || m === "full-trust") {
+      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "local-trust" || m === "trust" || m === "full-trust") {
         setExclusiveMode(m);
       } else {
-        throw new Error(`未知模式 --mode ${m}（支持 observe | watch | mention | silent | trust | full-trust）`);
+        throw new Error(`未知模式 --mode ${m}（支持 local-trust | observe | silent | trust | full-trust）`);
       }
     } else if (a.startsWith("--mode=")) {
       const m = requireValue("--mode", a.slice("--mode=".length)).toLowerCase();
-      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "trust" || m === "full-trust") {
+      if (m === "silent" || m === "mention" || m === "watch" || m === "observe" || m === "local-trust" || m === "trust" || m === "full-trust") {
         setExclusiveMode(m);
       } else {
-        throw new Error(`未知模式 --mode=${m}（支持 observe | watch | mention | silent | trust | full-trust）`);
+        throw new Error(`未知模式 --mode=${m}（支持 local-trust | observe | silent | trust | full-trust）`);
       }
     } else if (a === "--trust") {
       splitPeerIdList(requireValue("--trust", args[++i]), trustedSet, "--trust");
@@ -206,11 +258,11 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
   if (explicitMode === "full-trust" && trustedSet.size > 0) {
     throw new Error("参数冲突：--full-trust 已信任全房成员，不能同时指定 --trust");
   }
-  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watchedSet.size > 0) {
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "local-trust") && watchedSet.size > 0) {
     throw new Error(`参数冲突：--${explicitMode} 不能同时指定 --watch（请直接使用 --watch <peerId> 或 --mode watch）`);
   }
-  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch") && trustedSet.size > 0) {
-    throw new Error(`参数冲突：只读模式 ${explicitMode} 不能同时指定 --trust`);
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "watch" || explicitMode === "local-trust") && trustedSet.size > 0) {
+    throw new Error(`参数冲突：模式 ${explicitMode} 不能同时指定 --trust`);
   }
   if (explicitMode === "trust" && trustedSet.size === 0) {
     throw new Error("指定 --mode trust 时必须同时提供 --trust <peerId,...>");
@@ -226,7 +278,7 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
   let initialPolicy: InitialRoomPolicy | undefined;
   if (explicitMode || explicitWakeScope || watchedSet.size > 0 || trustedSet.size > 0) {
     const resolvedMode: SessionAuthMode =
-      explicitMode ?? (trustedSet.size > 0 ? "trust" : watchedSet.size > 0 ? "watch" : "observe");
+      explicitMode ?? (trustedSet.size > 0 ? "trust" : watchedSet.size > 0 ? "watch" : "local-trust");
     initialPolicy = {
       mode: resolvedMode,
       ...(explicitWakeScope ? { wakeScope: explicitWakeScope } : {}),

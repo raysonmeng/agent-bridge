@@ -93,10 +93,11 @@ function parseSnapshotRaw(
     raw.policy?.mode === "mention" ||
     raw.policy?.mode === "watch" ||
     raw.policy?.mode === "observe" ||
+    raw.policy?.mode === "local-trust" ||
     raw.policy?.mode === "trust" ||
     raw.policy?.mode === "full-trust"
       ? raw.policy.mode
-      : "observe";
+      : "local-trust";
 
   const identity =
     raw.identity &&

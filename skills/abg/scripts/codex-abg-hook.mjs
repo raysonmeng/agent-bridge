@@ -94,6 +94,9 @@ function parseCodexAbgPrompt(prompt) {
       ? ["--all"]
       : [];
   const zhBase = zhScope.length > 0 ? fullRest.replace(/\s*(?:仅@|被@|艾特|mention(?:-only)?|全盘|全部|广播|all)\s*$/i, "").trim() : fullRest;
+  if (/^(?:开启|切[换到]?|设为?)?(?:信任本机|本机信任)(?:模式|模型)?$/.test(zhBase)) {
+    return { sub: "mode", tokens: ["local-trust", ...zhScope] };
+  }
   if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(zhBase)) {
     return { sub: "mode", tokens: ["full-trust", ...zhScope] };
   }

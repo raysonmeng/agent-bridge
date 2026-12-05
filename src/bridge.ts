@@ -282,6 +282,8 @@ function applyPendingHumanModeGrant(): void {
         policy.setMention();
       } else if (grant.action === "observe") {
         policy.setObserve(grant.peers, grant.wakeScope);
+      } else if (grant.action === "local-trust") {
+        policy.setLocalTrust(grant.wakeScope);
       } else if (grant.action === "watch" && grant.peerId) {
         policy.watchPeer(grant.peerId, grant.wakeScope);
       } else if (grant.action === "unwatch" && grant.peerId) {
@@ -319,6 +321,8 @@ function formatQuickStatusText(): string {
     ...s.peers.map((p) => {
       const tags: string[] = [p.agentType];
       if (p.peerId === s.peerId) tags.push("你");
+      else if (p.local === true) tags.push("本机");
+      else if (p.local === false) tags.push("远程");
       if (p.reconnecting) tags.push("重连中");
       else if (p.offline) tags.push("离线");
       else if (!p.connected) tags.push("经中继");
@@ -435,6 +439,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent") policy.setSilent();
       else if (modeAction === "mention") policy.setMention();
+      else if (modeAction === "local-trust") policy.setLocalTrust(wakeScope);
       else if (modeAction === "observe") {
         const resolved = peers?.map((p) => p2pNode.resolvePeerRef(p));
         policy.setObserve(resolved, wakeScope);

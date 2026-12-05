@@ -645,8 +645,8 @@ export class ClaudeAdapter extends EventEmitter {
             properties: {
               mode: {
                 type: "string",
-                enum: ["observe", "silent", "watch", "unwatch", "mention"],
-                description: "Receive-only mode (default: observe).",
+                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention"],
+                description: "Mode (default: local-trust).",
               },
               peers: {
                 type: "array",
@@ -1164,6 +1164,8 @@ export class ClaudeAdapter extends EventEmitter {
       ...s.peers.map((p) => {
         const tags: string[] = [p.agentType];
         if (p.peerId === s.peerId) tags.push("你");
+        else if (p.local === true) tags.push("本机");
+        else if (p.local === false) tags.push("远程");
         if (p.reconnecting) tags.push("重连中");
         else if (p.offline) tags.push("离线");
         else if (!p.connected) tags.push("经中继");
@@ -1251,6 +1253,13 @@ export class ClaudeAdapter extends EventEmitter {
         mode === "watch" ? { mode, peerId, ...(wakeScope ? { wakeScope } : {}) } : { mode, peerId },
       );
       return { content: [{ type: "text" as const, text: `✅ 定向接收已更新：${res.summary}` }] };
+    }
+    if (mode === "local-trust" && this.p2pHandler.setReceiveMode) {
+      const res = this.p2pHandler.setReceiveMode({
+        mode: "local-trust",
+        ...(wakeScope ? { wakeScope } : {}),
+      });
+      return { content: [{ type: "text" as const, text: `✅ 模式已更新：${res.summary}` }] };
     }
     if (mode === "observe" && this.p2pHandler.setReceiveMode) {
       const res = this.p2pHandler.setReceiveMode({

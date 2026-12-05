@@ -21,14 +21,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const HELP_CHEATSHEET = [
-  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房",
+  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--local-trust | --silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房（默认 local-trust --mention-only）",
   "/abg rooms                                                       # 查看本机活跃房间列表",
   "/abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "/abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
-  "/abg who | status                                                # 查看当前房间在线成员与模式",
+  "/abg who | status                                                # 查看当前房间在线成员与模式（标注[本机]/[远程]）",
   "/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
-  "/abg mode [silent | observe [peerId,...]] [--all | --mention-only] # 只读模式 + 触发范围（全盘/仅被@）",
-  "/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 执行授权 + 触发范围（即时生效）",
+  "/abg mode [local-trust | silent | observe [peerId,...]] [--all | --mention-only] # 默认信任本机（仅@）/ 只读模式",
+  "/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 跨机/全房执行授权（即时生效）",
   "/abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");
 
@@ -105,6 +105,9 @@ function parseModeArgs(rest) {
   }
   if (sub === "silent" || sub === "mention") {
     return { action: sub };
+  }
+  if (sub === "local-trust" || sub === "local") {
+    return { action: "local-trust", ...(wakeScope ? { wakeScope } : {}) };
   }
   if (sub === "full-trust") {
     return { action: "full-trust", ...(wakeScope ? { wakeScope } : {}) };
@@ -199,6 +202,8 @@ function parseJoinFull(rest) {
       /* ok */
     } else if (a === "--full-trust") {
       if (!setExclusive("full-trust")) return null;
+    } else if (a === "--local-trust" || a === "--local") {
+      if (!setExclusive("local-trust")) return null;
     } else if (a === "--observe") {
       if (!setExclusive("observe")) return null;
     } else if (a === "--mention") {
@@ -211,7 +216,7 @@ function parseJoinFull(rest) {
       if (!setExclusive("silent")) return null;
     } else if (a === "--mode" || a.startsWith("--mode=")) {
       const val = (a === "--mode" ? tokens[++i] : a.slice("--mode=".length))?.toLowerCase();
-      if (!val || !["silent", "mention", "watch", "observe", "trust", "full-trust"].includes(val)) return null;
+      if (!val || !["silent", "mention", "watch", "observe", "local-trust", "trust", "full-trust"].includes(val)) return null;
       if (!setExclusive(val)) return null;
     } else if (a === "--trust" || a.startsWith("--trust=")) {
       const val = a === "--trust" ? tokens[++i] : a.slice("--trust=".length);
@@ -310,6 +315,9 @@ function parseAbgPrompt(prompt) {
       ? " --all"
       : "";
   const zhBase = zhScope ? fullRest.replace(/\s*(?:仅@|被@|艾特|mention(?:-only)?|全盘|全部|广播|all)\s*$/i, "").trim() : fullRest;
+  if (/^(?:开启|切[换到]?|设为?)?(?:信任本机|本机信任)(?:模式|模型)?$/.test(zhBase)) {
+    return { sub: "mode", rest: `local-trust${zhScope}` };
+  }
   if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(zhBase)) {
     return { sub: "mode", rest: `full-trust${zhScope}` };
   }

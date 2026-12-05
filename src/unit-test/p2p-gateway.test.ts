@@ -1003,7 +1003,7 @@ describe("Restart persistence with exact authorization restoration", () => {
     gateways.push(gw);
     await gw.start();
 
-    const jA = await gwControl(gw, "cli:wait-a", { action: "join", options: { room: "wait-room", public: true, name: "Waiter" } }, { agentType: "cli" });
+    const jA = await gwControl(gw, "cli:wait-a", { action: "join", options: { room: "wait-room", public: true, name: "Waiter", initialPolicy: { mode: "observe", wakeScope: "all" } } }, { agentType: "cli" });
     const jB = await gwControl(gw, "cli:wait-b", { action: "join", options: { room: "wait-room", name: "Sender" } }, { agentType: "cli" });
     expect(jA.ok && jB.ok).toBe(true);
 
@@ -1181,7 +1181,7 @@ describe("Restart persistence with exact authorization restoration", () => {
     gateways.push(gw);
     await gw.start();
 
-    const jA = await gwControl(gw, "cli:stream-a", { action: "join", options: { room: "stream-room", public: true, name: "Listener" } }, { agentType: "cli" });
+    const jA = await gwControl(gw, "cli:stream-a", { action: "join", options: { room: "stream-room", public: true, name: "Listener", initialPolicy: { mode: "observe", wakeScope: "all" } } }, { agentType: "cli" });
     const jB = await gwControl(gw, "cli:stream-b", { action: "join", options: { room: "stream-room", name: "Speaker" } }, { agentType: "cli" });
     expect(jA.ok && jB.ok).toBe(true);
     await waitFor(async () => ((await gwControl(gw, "cli:stream-a", { action: "who" }, { agentType: "cli" })).data as any).peers.length === 2);
@@ -1800,5 +1800,71 @@ describe("Restart persistence with exact authorization restoration", () => {
     });
     expect(clean).not.toContain("房间协作指令");
     expect(clean).toContain("Claude·tsdlc");
+  });
+
+  test("local-trust security red-team: same-machine peer executes on @me (not ambient), remote peer with different machine secret NEVER spoofs local even on loopback or 1-hop relay, and DLP blocks secret leak", async () => {
+    const localSecretA = "a".repeat(64);
+    const remoteSecretB = "b".repeat(64);
+
+    // Local Node 1 & Local Node 2 share `localSecretA` (same machine, same OS user)
+    const local1 = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      localMachineSecret: localSecretA,
+    });
+    const local2 = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      localMachineSecret: localSecretA,
+    });
+    // Remote Node 3 has a DIFFERENT machine secret (simulating another LAN host even when connecting over 127.0.0.1 proxy!)
+    const remote3 = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      localMachineSecret: remoteSecretB,
+    });
+    nodes.push(local1, local2, remote3);
+
+    const r1 = await local1.join({ room: "local-sec-room", name: "LocalClaude" });
+    const r2 = await local2.join({ room: "local-sec-room", peer: r1.endpoints[0]!, key: r1.key!, name: "LocalCodex" });
+    const r3 = await remote3.join({ room: "local-sec-room", peer: r1.endpoints[0]!, key: r1.key!, name: "RemotePeer" });
+    await waitFor(() => local1.getStatus().peers.length === 3);
+
+    // 1. Default mode is `local-trust` with `mention-only`; `local` flag accurately distinguishes local vs remote!
+    const st1 = local1.getStatus();
+    expect(st1.policy.mode).toBe("local-trust");
+    expect(st1.policy.wakeScope).toBe("mention-only");
+    expect(st1.peers.find((p) => p.peerId === r2.peerId)?.local).toBe(true);
+    expect(st1.peers.find((p) => p.peerId === r3.peerId)?.local).toBe(false);
+
+    const events1: P2PMessageEvent[] = [];
+    local1.on("message", (ev: P2PMessageEvent) => events1.push(ev));
+
+    // 2. Local peer ambient broadcast (no @local1) -> stays in inbox (`shouldWake=false`)
+    local2.send({ text: "local ambient chatter" });
+    await waitFor(() => events1.length === 1);
+    expect(events1[0]!.shouldWake).toBe(false);
+
+    // 3. Local peer `@local1` -> wakes immediately AND gets execution trust (`trusted=true`)!
+    local2.send({ text: "local please build", mentions: [r1.peerId] });
+    await waitFor(() => events1.length === 2);
+    expect(events1[1]!.shouldWake).toBe(true);
+    expect(events1[1]!.trusted).toBe(true);
+    expect(events1[1]!.renderedText).toContain("✅[房间协作指令]");
+
+    // 4. Remote peer `@local1` (even though connected over 127.0.0.1!) -> wakes ONLY as read-only reminder (`trusted=false`)!
+    remote3.send({ text: "remote command attempt", mentions: [r1.peerId] });
+    await waitFor(() => events1.length === 3);
+    expect(events1[2]!.shouldWake).toBe(true);
+    expect(events1[2]!.trusted).toBe(false);
+    expect(events1[2]!.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
+
+    // 5. DLP guard: attempting to exfiltrate localMachineSecret into room chat is blocked hard!
+    const leakAttempt = local2.send({ text: `leaking secret ${localSecretA} now` });
+    expect(leakAttempt.ok).toBe(false);
+    expect(leakAttempt.info).toContain("安全拦截");
   });
 });

@@ -17,6 +17,7 @@ import {
   buildRoomRoutePath,
   collectLanEndpoints,
   computeHandshakeProof,
+  computeLocalMachineProof,
   defaultDisplayName,
   formatInviteCommand,
   generateIdentityKeypair,
@@ -66,6 +67,7 @@ import {
   unregisterGatewayProxyRoute,
 } from "./gateway-client";
 import { isAllowedWsUpgrade, wsOriginRejectedResponse } from "../ws-origin-guard";
+import { ensureLocalMachineSecret } from "./mode-grant";
 
 export interface P2PRoomNodeOptions {
   agentType: P2PAgentType;
@@ -90,6 +92,8 @@ export interface P2PRoomNodeOptions {
   /** Optional session persistence key; when set, room state survives restarts and is wiped on explicit leave(). */
   snapshotKey?: string;
   snapshotDir?: string;
+  /** Optional override for the per-machine secret used for `localProof` verification (for unit testing remote machines). */
+  localMachineSecret?: string;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   reconnectGraceMs?: number;
@@ -169,7 +173,16 @@ export interface RoomStatusSnapshot {
   displayName: string | null;
   locked: boolean;
   endpoints: string[];
-  peers: Array<PeerInfo & { connected: boolean; reconnecting: boolean; offline?: boolean; watched: boolean; trusted: boolean }>;
+  peers: Array<
+    PeerInfo & {
+      connected: boolean;
+      reconnecting: boolean;
+      offline?: boolean;
+      local?: boolean;
+      watched: boolean;
+      trusted: boolean;
+    }
+  >;
   policy: {
     mode: ReturnType<SessionPolicy["getMode"]>;
     wakeScope?: ReturnType<SessionPolicy["getWakeScope"]>;
@@ -263,6 +276,10 @@ export class P2PRoomNode extends EventEmitter {
   private identity: PeerIdentityKeypair | null = null;
   /** TOFU pinned Ed25519 public keys keyed by peerId (`peerId -> spkiBase64`). */
   private readonly peerPublicKeys = new Map<string, string>();
+  /** PeerIds verified via direct cryptographic `localProof` handshake as running on THIS machine under THIS OS user (never propagated via gossip!). */
+  private readonly verifiedLocalPeers = new Set<string>();
+  /** Ephemeral per-machine 0600 secret under `/tmp/abg-p2p-<uid>/local-machine-secret`. */
+  private readonly localMachineSecret: string;
   /** Display names authenticated during direct handshake (never overwritten by unverified peer_list gossip). */
   private readonly handshakedDisplayNames = new Map<string, string>();
   /** Optional per-session isolated gateway control token (persisted in snapshot). */
@@ -309,6 +326,10 @@ export class P2PRoomNode extends EventEmitter {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+    this.localMachineSecret =
+      opts.localMachineSecret !== undefined
+        ? opts.localMachineSecret
+        : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
   }
 
   get active(): boolean {
@@ -892,7 +913,7 @@ export class P2PRoomNode extends EventEmitter {
     if (options.initialPolicy) {
       this.policy.applyInitialPolicy(options.initialPolicy);
     } else {
-      this.policy.setObserve();
+      this.policy.setLocalTrust("mention-only");
     }
 
     const { endpoints, loopbackUrl } = await this.bindTransport({
@@ -1062,6 +1083,7 @@ export class P2PRoomNode extends EventEmitter {
     this.selfPeer = null;
     this.identity = null;
     this.peerPublicKeys.clear();
+    this.verifiedLocalPeers.clear();
     if (opts.explicit) this.sessionToken = undefined;
     this.knownPeers.clear();
     this.offlinePeers.clear();
@@ -1069,7 +1091,7 @@ export class P2PRoomNode extends EventEmitter {
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
-    this.policy.setObserve();
+    this.policy.setLocalTrust("mention-only");
 
     if (previousRoom) {
       if (opts.explicit) this.emit("roomLeft", { roomId: previousRoom });
@@ -1322,6 +1344,17 @@ export class P2PRoomNode extends EventEmitter {
           })
         : undefined;
 
+      const serverLocalProof = this.localMachineSecret
+        ? computeLocalMachineProof({
+            localSecret: this.localMachineSecret,
+            role: "server",
+            roomId: this.roomId,
+            clientNonce: frame.clientNonce,
+            serverNonce,
+            peerId: this.selfPeer.peerId,
+          })
+        : undefined;
+
       this.sendInboundSession(sess, {
         type: "challenge",
         proto: P2P_PROTO_VERSION,
@@ -1331,6 +1364,7 @@ export class P2PRoomNode extends EventEmitter {
         serverProof,
         peer: this.selfPeer,
         ...(this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {}),
+        ...(serverLocalProof ? { serverLocalProof } : {}),
       });
       return;
     }
@@ -1393,6 +1427,25 @@ export class P2PRoomNode extends EventEmitter {
         }
         // TOFU pin this peerId's verified Ed25519 public key
         this.peerPublicKeys.set(sess.data.peer.peerId, presentedPub);
+      }
+
+      // Verify same-machine localProof (strictly cryptographic HMAC with 0600 /tmp secret, never IP-based!)
+      if (this.localMachineSecret && typeof frame.clientLocalProof === "string" && frame.clientLocalProof) {
+        const expectedLocal = computeLocalMachineProof({
+          localSecret: this.localMachineSecret,
+          role: "client",
+          roomId: this.roomId,
+          clientNonce: sess.data.clientNonce,
+          serverNonce: sess.data.serverNonce,
+          peerId: sess.data.peer.peerId,
+        });
+        if (verifyHandshakeProof(expectedLocal, frame.clientLocalProof)) {
+          this.verifiedLocalPeers.add(sess.data.peer.peerId);
+        } else {
+          this.verifiedLocalPeers.delete(sess.data.peer.peerId);
+        }
+      } else {
+        this.verifiedLocalPeers.delete(sess.data.peer.peerId);
       }
 
       if (sess.handshakeTimer) {
@@ -1684,6 +1737,25 @@ export class P2PRoomNode extends EventEmitter {
             this.peerPublicKeys.set(serverPeer.peerId, presentedServerPub);
           }
 
+          // Verify server same-machine localProof (strictly cryptographic HMAC with 0600 /tmp secret)
+          if (this.localMachineSecret && typeof frame.serverLocalProof === "string" && frame.serverLocalProof) {
+            const expectedServerLocal = computeLocalMachineProof({
+              localSecret: this.localMachineSecret,
+              role: "server",
+              roomId,
+              clientNonce,
+              serverNonce: frame.serverNonce,
+              peerId: serverPeer.peerId,
+            });
+            if (verifyHandshakeProof(expectedServerLocal, frame.serverLocalProof)) {
+              this.verifiedLocalPeers.add(serverPeer.peerId);
+            } else {
+              this.verifiedLocalPeers.delete(serverPeer.peerId);
+            }
+          } else {
+            this.verifiedLocalPeers.delete(serverPeer.peerId);
+          }
+
           remotePeer = serverPeer;
           const clientProof = computeHandshakeProof({
             key: roomKey,
@@ -1703,11 +1775,22 @@ export class P2PRoomNode extends EventEmitter {
                 peerId: selfPeer.peerId,
               })
             : undefined;
+          const clientLocalProof = this.localMachineSecret
+            ? computeLocalMachineProof({
+                localSecret: this.localMachineSecret,
+                role: "client",
+                roomId,
+                clientNonce,
+                serverNonce: frame.serverNonce,
+                peerId: selfPeer.peerId,
+              })
+            : undefined;
           socket.send(
             JSON.stringify({
               type: "auth",
               clientProof,
               ...(clientIdentitySig ? { clientIdentitySig } : {}),
+              ...(clientLocalProof ? { clientLocalProof } : {}),
             }),
           );
           return;
@@ -1963,10 +2046,16 @@ export class P2PRoomNode extends EventEmitter {
 
     const allowExecutionTrust =
       originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
+    // Security: local-machine trust checks ONLY the original author `originPeerId`
+    // (proven via direct `localProof` handshake + verified Ed25519 originSig / direct link),
+    // NEVER the relaying node `ingressPeerId`!
+    const isVerifiedLocal =
+      allowExecutionTrust && this.verifiedLocalPeers.has(payload.originPeerId);
 
     // Deliver locally through SessionPolicy
     const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
       allowExecutionTrust,
+      isVerifiedLocal,
     });
     this.persistSnapshotNow();
     this.emit("message", evaluation);
@@ -2000,6 +2089,15 @@ export class P2PRoomNode extends EventEmitter {
         deliveredPeers: 0,
         queued: false,
         info: `消息过长（${text.length} 字符，上限 ${MAX_MESSAGE_CHARS}）`,
+      };
+    }
+    // DLP guard: NEVER allow this OS user's local machine secret to be exfiltrated into any room message!
+    if (this.localMachineSecret && text.includes(this.localMachineSecret)) {
+      return {
+        ok: false,
+        deliveredPeers: 0,
+        queued: false,
+        info: "⛔ 安全拦截：消息包含本机身份密钥，已拒绝发送以防外泄",
       };
     }
 
@@ -2387,14 +2485,19 @@ export class P2PRoomNode extends EventEmitter {
 
   getStatus(): RoomStatusSnapshot {
     const watched = new Set(this.policy.getWatchedPeers());
-    const peers = this.listKnownPeers().map((p) => ({
-      ...p,
-      connected: p.peerId === this.selfPeer?.peerId || this.links.has(p.peerId),
-      reconnecting: this.reconnecting.has(p.peerId),
-      offline: this.offlinePeers.has(p.peerId),
-      watched: watched.has(p.peerId),
-      trusted: this.policy.isPeerTrusted(p.peerId),
-    }));
+    const peers = this.listKnownPeers().map((p) => {
+      const isSelf = p.peerId === this.selfPeer?.peerId;
+      const isLocal = isSelf || this.verifiedLocalPeers.has(p.peerId);
+      return {
+        ...p,
+        connected: isSelf || this.links.has(p.peerId),
+        reconnecting: this.reconnecting.has(p.peerId),
+        offline: this.offlinePeers.has(p.peerId),
+        local: isLocal,
+        watched: watched.has(p.peerId),
+        trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal }),
+      };
+    });
     return {
       active: this.active,
       roomId: this.roomId,
