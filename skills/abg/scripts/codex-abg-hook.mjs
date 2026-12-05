@@ -188,7 +188,11 @@ const inDesktop = isCodexDesktopEnv();
 // read-only notice pass through to the model so the user actually sees the message bubble
 // (with strict read-only boundary markers preventing any tool execution).
 const trimmedPrompt = String(prompt).trim();
-if (trimmedPrompt.startsWith("📨[房间消息") && !inDesktop && process.env.AGENTBRIDGE_CODEX_OBSERVE_LLM !== "1") {
+if (
+  (trimmedPrompt.startsWith("📨[房间消息") || trimmedPrompt.startsWith("📢[房间动态")) &&
+  !inDesktop &&
+  process.env.AGENTBRIDGE_CODEX_OBSERVE_LLM !== "1"
+) {
   const displayLines = trimmedPrompt
     .split(/\r?\n/)
     .filter((line) => !line.startsWith("（当前为只看不干模式"));

@@ -40,6 +40,7 @@ import {
 } from "./protocol";
 import {
   SessionPolicy,
+  formatCompactModeTag,
   formatModeSummary,
   type InboxItem,
   type InboxPullOptions,
@@ -47,6 +48,7 @@ import {
   type InitialRoomPolicy,
   type PolicyEvaluation,
   type SessionAuthMode,
+  type SystemNoticeEvaluation,
 } from "./session-policy";
 import {
   discoverLiveLocalRoom,
@@ -446,10 +448,52 @@ export class P2PRoomNode extends EventEmitter {
    * Unified policy mutation entry point: runs `mutate()` and immediately flushes
    * the fsync'd snapshot to disk. Throws on persistence error so callers
    * (especially `untrust` / `mode_grant`) never falsely report success.
+   * When the session's visible mode tag actually changes in an active room, also
+   * updates `selfPeer.modeTag` (gossiped via `peer_list`) and broadcasts a read-only
+   * system status notice so room members know how to interact with this session.
    */
   commitPolicy(mutate: (policy: SessionPolicy) => void): void {
+    const beforeTag = formatCompactModeTag(this.policy);
     mutate(this.policy);
+    const afterTag = formatCompactModeTag(this.policy);
+    if (this.selfPeer) {
+      this.selfPeer = {
+        ...this.selfPeer,
+        modeTag: afterTag,
+        seq: Math.max(this.selfPeer.seq + 1, Date.now()),
+      };
+      this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+    }
     this.persistSnapshotNow({ throwOnError: true });
+    if (this.active && beforeTag !== afterTag && this.links.size > 0) {
+      this.scheduleGossip();
+      this.broadcastSystemNotice(`已切换模式：${beforeTag} → ${afterTag}`);
+    }
+  }
+
+  /**
+   * Broadcast a non-executing room presence/mode system notice (signed with Ed25519 like normal chats,
+   * marked `kind: "system"` so recipients ALWAYS treat it as read-only status info, never as an instruction).
+   */
+  private broadcastSystemNotice(text: string): void {
+    if (!this.active || !this.roomId || !this.selfPeer || this.links.size === 0) return;
+    const payload: ChatPayload = {
+      messageId: randomUUID(),
+      roomId: this.roomId,
+      originPeerId: this.selfPeer.peerId,
+      originName: this.selfPeer.displayName,
+      originAgentType: this.selfPeer.agentType,
+      kind: "system",
+      text,
+      hop: DEFAULT_CHAT_HOP,
+      ts: Date.now(),
+    };
+    if (this.identity) {
+      payload.originSigV = 2;
+      payload.originSig = signChatPayload(this.identity.privateKey, payload);
+    }
+    this.rememberMessageId(payload.messageId);
+    this.dispatchPayload(payload);
   }
 
   /** Serialize join/leave transitions to guarantee strict single-room invariant. */
@@ -797,6 +841,10 @@ export class P2PRoomNode extends EventEmitter {
       inbox: snap.inbox,
       inboxMaxItems: snap.policy.inboxMaxItems,
     });
+    if (this.selfPeer) {
+      this.selfPeer = { ...this.selfPeer, modeTag: formatCompactModeTag(this.policy) };
+      this.knownPeers.set(snap.peerId, this.selfPeer);
+    }
 
     let discoveredLocal = false;
     if (!deferDial) {
@@ -951,6 +999,7 @@ export class P2PRoomNode extends EventEmitter {
       endpoints,
       seq: 1,
       identityPubKey: this.identity.publicKey,
+      modeTag: formatCompactModeTag(this.policy),
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -975,6 +1024,12 @@ export class P2PRoomNode extends EventEmitter {
     this.startHeartbeat();
     // Ensure initial policy (including trust/full-trust) is durably persisted to disk before reporting join success
     this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
+    // Announce presence + current mode to existing room members when joining an existing room
+    // (never runs on `restore()` so gateway restarts stay silent and don't spam the room).
+    if (joiningExisting && this.links.size > 0) {
+      const modeTag = formatCompactModeTag(this.policy);
+      this.broadcastSystemNotice(`加入了房间，当前模式：${modeTag}`);
+    }
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
 
@@ -2067,6 +2122,25 @@ export class P2PRoomNode extends EventEmitter {
     const isVerifiedLocal =
       allowExecutionTrust && this.verifiedLocalPeers.has(payload.originPeerId);
 
+    // System presence/mode broadcasts (`kind === "system"`) emit on a dedicated `systemNotice` channel
+    // so they surface to live sessions (even under `--mention-only`, except `silent`) WITHOUT polluting
+    // the chat `inbox` or triggering execution trust.
+    if (effectivePayload.kind === "system") {
+      const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now());
+      this.emit("systemNotice", notice);
+      if (!dmTo && payload.hop > 1) {
+        const forwarded: P2PFrame = {
+          type: "chat",
+          payload: { ...payload, hop: payload.hop - 1 },
+        };
+        for (const [peerId, peerLink] of this.links) {
+          if (peerId === ingressPeerId || peerId === payload.originPeerId) continue;
+          peerLink.send(forwarded);
+        }
+      }
+      return;
+    }
+
     // Deliver locally through SessionPolicy
     const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
       allowExecutionTrust,
@@ -2728,7 +2802,20 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256
       ? r.identityPubKey
       : undefined;
-  return { peerId, displayName, agentType, endpoints, seq, ...(identityPubKey ? { identityPubKey } : {}) };
+  const modeTag =
+    typeof r.modeTag === "string" && r.modeTag.trim().length > 0
+      ? sanitizeInline(r.modeTag, 40)
+      : undefined;
+  return {
+    peerId,
+    displayName,
+    agentType,
+    endpoints,
+    seq,
+    ...(identityPubKey ? { identityPubKey } : {}),
+    ...(modeTag ? { modeTag } : {}),
+  };
 }
 
 export type P2PMessageEvent = PolicyEvaluation;
+export type P2PSystemNoticeEvent = SystemNoticeEvaluation;

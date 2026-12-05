@@ -34,6 +34,8 @@ export interface PeerInfo {
   seq: number;
   /** Optional Ed25519 SPKI public key (base64) propagated over authenticated peer_list / welcome frames. */
   identityPubKey?: string;
+  /** Optional compact self-advertised mode tag (e.g. `local-trust·仅@`, `full-trust·全盘`, `observe·仅@`, `silent`). Purely informational! */
+  modeTag?: string;
 }
 
 export interface ChatPayload {
@@ -43,6 +45,8 @@ export interface ChatPayload {
   originName: string;
   originAgentType: P2PAgentType;
   text: string;
+  /** Optional system presence/mode announcement kind (`join` | `mode`). Never executes as an instruction (`trusted: false`). */
+  kind?: "chat" | "system";
   mentions?: string[];
   dmTo?: string;
   hop: number;

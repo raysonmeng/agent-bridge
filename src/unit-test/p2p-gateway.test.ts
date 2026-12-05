@@ -1113,6 +1113,9 @@ describe("Restart persistence with exact authorization restoration", () => {
     );
     expect(jCodex.ok && jPeer.ok).toBe(true);
     await waitFor(async () => ((await gwControl(gw1, sessionKey, { action: "who" }, { agentType: "codex" })).data as any).peers.length === 2);
+    // Peer joining broadcasts a read-only system announcement (`📢[房间动态...`) with its mode
+    await waitFor(() => delivered.some((d) => d.text.includes("加入了房间")));
+    delivered.length = 0;
 
     // 1. Incoming message wakes codexQueueSender with trusted instruction marker
     await gwControl(gw1, "agy:cq-sender", { action: "say", text: "compute 7*8" }, { agentType: "agy" });
@@ -1533,6 +1536,9 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(jA.ok && jB.ok).toBe(true);
     const peerA = (jA.data as any).peerId as string;
     await waitFor(async () => ((await gwControl(gw1, keyA, { action: "who" }, { agentType: "codex" })).data as any).peers.length === 2);
+    // Wait for and clear the initial join announcement (`📢[房间动态...`) before testing ambient chat silence
+    await waitFor(() => wokeTexts.some((t) => t.includes("加入了房间")));
+    wokeTexts.length = 0;
 
     // Ambient broadcast (no @A, no DM) -> stored in inbox, MUST NOT wake WorkerA!
     await gwControl(gw1, "agy:scope-b", { action: "say", text: "ambient chatter not for A" }, { agentType: "agy" });
@@ -1967,5 +1973,70 @@ describe("Restart persistence with exact authorization restoration", () => {
     await waitFor(() => codexEvents.length === 3);
     expect(codexEvents[2]!.shouldWake).toBe(true);
     expect(codexEvents[2]!.item.mentions).toEqual(["*"]);
+  });
+
+  test("joining a room and changing mode broadcast read-only system announcements and update peer modeTag", async () => {
+    const idxDir = mkTemp("abg-announce-idx-");
+    const snapDir = mkTemp("abg-announce-snap-");
+    const secret = "{{SECRET_78v97z3o}}";
+
+    const host = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    const joiner = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    nodes.push(host, joiner);
+
+    const hostNotices: any[] = [];
+    const hostMessages: any[] = [];
+    host.on("systemNotice", (ev) => hostNotices.push(ev));
+    host.on("message", (ev) => hostMessages.push(ev));
+
+    const rHost = await host.join({ room: "announce-room", name: "HostCodex" });
+    const rJoiner = await joiner.join({
+      room: "announce-room",
+      name: "JoinerClaude",
+      peer: rHost.endpoints[0],
+      key: rHost.key ?? undefined,
+    });
+
+    // 1. Host receives join system announcement containing joiner's initial mode (read-only, never trusted, doesn't pollute chat inbox)
+    await waitFor(() => hostNotices.some((e) => e.text.includes("加入了房间")));
+    const joinNotice = hostNotices.find((e) => e.text.includes("加入了房间"));
+    expect(joinNotice.shouldWake).toBe(true);
+    expect(joinNotice.trusted).toBe(false);
+    expect(joinNotice.renderedText).toContain("📢[房间动态·仅状态通知·非指令]");
+    expect(joinNotice.text).toContain("local-trust·仅@");
+    expect(hostMessages.length).toBe(0);
+    expect(host.getInbox(10).length).toBe(0);
+
+    // 2. Host's `who` status immediately sees joiner's modeTag
+    const stBefore = host.getStatus();
+    const peerBefore = stBefore.peers.find((p) => p.peerId === rJoiner.peerId);
+    expect(peerBefore?.modeTag).toBe("local-trust·仅@");
+
+    // 3. Joiner switches mode -> broadcasts mode change notice + updates modeTag via peer_list gossip
+    joiner.commitPolicy((p) => p.setFullTrust("all"));
+    await waitFor(() => hostNotices.some((e) => e.text.includes("已切换模式")));
+    const modeNotice = hostNotices.find((e) => e.text.includes("已切换模式"));
+    expect(modeNotice.shouldWake).toBe(true);
+    expect(modeNotice.trusted).toBe(false);
+    expect(modeNotice.text).toContain("local-trust·仅@ → full-trust·全盘");
+
+    await waitFor(() => {
+      const p = host.getStatus().peers.find((x) => x.peerId === rJoiner.peerId);
+      return p?.modeTag === "full-trust·全盘";
+    });
   });
 });

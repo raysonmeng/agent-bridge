@@ -1,4 +1,4 @@
-import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent } from "./p2p-room-node";
+import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent, type P2PSystemNoticeEvent } from "./p2p-room-node";
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant, type InitialRoomPolicy } from "./session-policy";
 import { resolveSessionDisplayName } from "./session-naming";
 import { listLiveLocalRooms } from "./local-index";
@@ -132,6 +132,7 @@ export class CodexP2PManager {
     private readonly deps: {
       getActiveThreadId: () => string | null;
       onWakeMessage: (threadId: string, ev: P2PMessageEvent) => void;
+      onSystemNotice?: (threadId: string, ev: P2PSystemNoticeEvent) => void;
       onClearPending?: () => void;
       log: (msg: string) => void;
       useExternalGatewayProxy?: boolean;
@@ -175,6 +176,14 @@ export class CodexP2PManager {
       if (!mappedKey) return;
       if (mappedKey !== PENDING_THREAD_KEY && current && mappedKey !== current) return;
       this.deps.onWakeMessage(current ?? mappedKey, ev);
+    });
+    node.on("systemNotice", (ev: P2PSystemNoticeEvent) => {
+      if (!ev.shouldWake || !this.deps.onSystemNotice) return;
+      const current = this.deps.getActiveThreadId();
+      const mappedKey = this.findKeyForNode(node);
+      if (!mappedKey) return;
+      if (mappedKey !== PENDING_THREAD_KEY && current && mappedKey !== current) return;
+      this.deps.onSystemNotice(current ?? mappedKey, ev);
     });
     this.nodes.set(key, node);
     return node;

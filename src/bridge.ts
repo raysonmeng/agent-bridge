@@ -25,7 +25,7 @@ import {
 } from "./control-protocol";
 import type { ControlClientIdentity } from "./control-protocol";
 import type { BridgeMessage } from "./types";
-import { P2PRoomNode, type P2PMessageEvent } from "./p2p/p2p-room-node";
+import { P2PRoomNode, type P2PMessageEvent, type P2PSystemNoticeEvent } from "./p2p/p2p-room-node";
 import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant, p2pRuntimeRoot } from "./p2p/mode-grant";
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
@@ -328,6 +328,7 @@ function formatQuickStatusText(): string {
       else if (!p.connected) tags.push("经中继");
       if (p.trusted) tags.push("已授信✅");
       else if (p.watched) tags.push("定向接收👁️");
+      if (p.modeTag) tags.push(`模式:${p.modeTag}`);
       return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
     }),
   ];
@@ -677,6 +678,27 @@ p2pNode.on("message", (ev: P2PMessageEvent) => {
     source: "room",
     content: ev.renderedText,
     timestamp: ev.item.ts,
+  });
+});
+
+p2pNode.on("systemNotice", (ev: P2PSystemNoticeEvent) => {
+  if (!ev.shouldWake) return;
+  if (monitorListeners.size > 0) {
+    for (const fn of [...monitorListeners]) {
+      try {
+        fn(ev.renderedText);
+      } catch {
+        monitorListeners.delete(fn);
+      }
+    }
+    if (!claudeHasNativeChannel) return;
+  }
+  if (!claudeHasNativeChannel) return;
+  void claude.pushNotification({
+    id: `p2p_sys_${ev.messageId}`,
+    source: "room",
+    content: ev.renderedText,
+    timestamp: ev.ts,
   });
 });
 

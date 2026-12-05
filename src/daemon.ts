@@ -2099,6 +2099,9 @@ const codexP2P = new CodexP2PManager({
   onWakeMessage: (_threadId, ev) => {
     codexP2PInbox.enqueue(ev.renderedText, ev.trusted);
   },
+  onSystemNotice: (_threadId, ev) => {
+    codexP2PInbox.enqueue(ev.renderedText, false);
+  },
   onClearPending: () => {
     codexP2PInbox.clearPending();
   },

@@ -316,6 +316,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     else if (!p.connected) tags.push("经中继");
     if (p.trusted) tags.push("已授信✅");
     else if (p.watched) tags.push("定向接收👁️");
+    if (p.modeTag) tags.push(`模式:${p.modeTag}`);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
   }
   return lines.join("\n");
