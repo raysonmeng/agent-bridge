@@ -1867,4 +1867,46 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(leakAttempt.ok).toBe(false);
     expect(leakAttempt.info).toContain("安全拦截");
   });
+
+  test("external proxy host (Claude) discovers existing gateway room even when local-rooms index is missing, preventing split-brain duplicate rooms", async () => {
+    const runtimeRoot = mkTemp("abg-nosplit-rt-");
+    const snapshotDir = mkTemp("abg-nosplit-snap-");
+    const emptyIndexDir = mkTemp("abg-nosplit-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: emptyIndexDir,
+      enableLocalIndex: false, // Simulate missing/pruned /tmp/local-rooms index!
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    // 1. Gateway-hosted session creates locked room "tsdlc-single"
+    const j1 = await gwControl(gw, "agy:ns-1", { action: "join", options: { room: "tsdlc-single", name: "AgyOne" } });
+    expect(j1.ok).toBe(true);
+    const key1 = (j1.data as any).key as string;
+
+    // 2. External Claude bridge joins "tsdlc-single" WITHOUT --key and WITHOUT local-rooms index ->
+    //    MUST discover the existing gateway room and join with `key1` instead of creating a split-brain second room!
+    const extClaude = new P2PRoomNode({
+      agentType: "claude",
+      useExternalGatewayProxy: true,
+      gatewayRuntimeRoot: runtimeRoot,
+      snapshotDir,
+      localIndexDir: emptyIndexDir,
+      enableLocalIndex: false,
+      log: () => {},
+    });
+    nodes.push(extClaude);
+    const j2 = await extClaude.join({ room: "tsdlc-single", name: "ClaudeJoiner" });
+    expect(j2.created).toBe(false);
+    expect(j2.discoveredLocal).toBe(true);
+    expect(j2.key).toBe(key1);
+    await waitFor(() => extClaude.getStatus().peers.length === 2);
+  });
 });

@@ -16009,10 +16009,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("26c17bf", "source"),
+  commit: defineString("88cf006", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("eb6042b4f5d0", "source")
+  codeHash: defineString("084734216d0c", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -18396,6 +18396,24 @@ async function lookupLocalRoomKeyOnGateway(roomId, opts = {}) {
     return null;
   }
 }
+async function listGatewayRooms(opts = {}) {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw)
+      return [];
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/rooms`, {
+      method: "GET",
+      headers: { "X-ABG-Gateway-Secret": gw.controlSecret },
+      signal: AbortSignal.timeout(1500)
+    });
+    if (!res.ok)
+      return [];
+    const body = await res.json();
+    return body.ok && Array.isArray(body.rooms) ? body.rooms : [];
+  } catch {
+    return [];
+  }
+}
 
 // src/p2p/p2p-room-node.ts
 var MAX_SEEN_IDS = 2048;
@@ -18874,6 +18892,15 @@ class P2PRoomNode extends EventEmitter3 {
         seedUrls = sameGw.map((s) => s.loopbackUrl);
         discoveredLocal = true;
         discoveredLocked = sameGw[0].locked;
+      }
+    }
+    if (seedUrls.length === 0 && this.opts.useExternalGatewayProxy) {
+      const gwRooms = await listGatewayRooms({ runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(() => []);
+      const hit = gwRooms.find((r) => r.roomId === roomId);
+      if (hit) {
+        seedUrls = [hit.loopbackUrl];
+        discoveredLocal = true;
+        discoveredLocked = hit.locked;
       }
     }
     if (seedUrls.length === 0 && this.opts.enableLocalIndex !== false) {
@@ -20334,17 +20361,14 @@ class P2PRoomNode extends EventEmitter3 {
   }
   async resolveSameMachineRoomKey(roomId) {
     try {
-      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir });
-      for (const s of snaps) {
-        if (s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()) {
-          return s.key.trim();
-        }
-      }
-    } catch {}
-    try {
       const gwKey = await lookupLocalRoomKeyOnGateway(roomId, { runtimeRoot: this.opts.gatewayRuntimeRoot });
       if (gwKey)
         return gwKey;
+    } catch {}
+    try {
+      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir }).filter((s) => s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()).sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
+      if (snaps[0]?.key)
+        return snaps[0].key.trim();
     } catch {}
     return null;
   }

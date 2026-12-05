@@ -62,6 +62,7 @@ import {
 } from "./room-snapshot";
 import type { GatewayInboundSocket, P2PPortRouter } from "./port-router";
 import {
+  listGatewayRooms,
   lookupLocalRoomKeyOnGateway,
   registerGatewayProxyRoute,
   unregisterGatewayProxyRoute,
@@ -842,7 +843,12 @@ export class P2PRoomNode extends EventEmitter {
       await this.leaveInternal({ explicit: true });
     }
 
-    // Local zero-config discovery when no --peer was supplied
+    // Local zero-config discovery when no --peer was supplied:
+    //  1. In-process gateway router (`portRouter`) — checks every live session & proxy route in the 18765 gateway.
+    //  2. External host processes (Claude `bridge-server.js` / Codex daemon) MUST ALSO query the 18765 gateway
+    //     (`/gateway/rooms`) BEFORE falling back to `/tmp/local-rooms/*.json`, because if the old index file
+    //     pointing to a dead peer was pruned or overwritten, querying the live gateway guarantees we NEVER
+    //     accidentally create a duplicate split-brain room with a second random key!
     let seedUrls = explicitPeers;
     let discoveredLocal = false;
     let discoveredLocked: boolean | null = null;
@@ -852,6 +858,15 @@ export class P2PRoomNode extends EventEmitter {
         seedUrls = sameGw.map((s) => s.loopbackUrl);
         discoveredLocal = true;
         discoveredLocked = sameGw[0]!.locked;
+      }
+    }
+    if (seedUrls.length === 0 && this.opts.useExternalGatewayProxy) {
+      const gwRooms = await listGatewayRooms({ runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(() => []);
+      const hit = gwRooms.find((r) => r.roomId === roomId);
+      if (hit) {
+        seedUrls = [hit.loopbackUrl];
+        discoveredLocal = true;
+        discoveredLocked = hit.locked;
       }
     }
     if (seedUrls.length === 0 && this.opts.enableLocalIndex !== false) {
@@ -2555,21 +2570,19 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   private async resolveSameMachineRoomKey(roomId: string): Promise<string | null> {
-    // 1. Check persisted owner-only 0600 snapshots on this machine first
-    try {
-      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir });
-      for (const s of snaps) {
-        if (s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()) {
-          return s.key.trim();
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    // 2. Ask this machine's local 18765 gateway (covers in-memory rooms whose creator hasn't written a snapshot yet)
+    // 1. Prefer the LIVE 18765 gateway first (authoritative active room key)
     try {
       const gwKey = await lookupLocalRoomKeyOnGateway(roomId, { runtimeRoot: this.opts.gatewayRuntimeRoot });
       if (gwKey) return gwKey;
+    } catch {
+      /* ignore */
+    }
+    // 2. Fall back to persisted owner-only 0600 snapshots on this machine (prefer most recently saved)
+    try {
+      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir })
+        .filter((s) => s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim())
+        .sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
+      if (snaps[0]?.key) return snaps[0].key.trim();
     } catch {
       /* ignore */
     }

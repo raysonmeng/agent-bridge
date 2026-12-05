@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("26c17bf", "source"),
+    commit: defineString("88cf006", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("eb6042b4f5d0", "source")
+    codeHash: defineString("084734216d0c", "source")
   });
 });
 
@@ -9912,6 +9912,15 @@ var init_p2p_room_node = __esm(() => {
           discoveredLocked = sameGw[0].locked;
         }
       }
+      if (seedUrls.length === 0 && this.opts.useExternalGatewayProxy) {
+        const gwRooms = await listGatewayRooms({ runtimeRoot: this.opts.gatewayRuntimeRoot }).catch(() => []);
+        const hit = gwRooms.find((r) => r.roomId === roomId);
+        if (hit) {
+          seedUrls = [hit.loopbackUrl];
+          discoveredLocal = true;
+          discoveredLocked = hit.locked;
+        }
+      }
       if (seedUrls.length === 0 && this.opts.enableLocalIndex !== false) {
         const local = await discoverLiveLocalRoom(roomId, { indexDir: this.opts.localIndexDir });
         if (local) {
@@ -11370,17 +11379,14 @@ var init_p2p_room_node = __esm(() => {
     }
     async resolveSameMachineRoomKey(roomId) {
       try {
-        const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir });
-        for (const s of snaps) {
-          if (s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()) {
-            return s.key.trim();
-          }
-        }
-      } catch {}
-      try {
         const gwKey = await lookupLocalRoomKeyOnGateway(roomId, { runtimeRoot: this.opts.gatewayRuntimeRoot });
         if (gwKey)
           return gwKey;
+      } catch {}
+      try {
+        const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir }).filter((s) => s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()).sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
+        if (snaps[0]?.key)
+          return snaps[0].key.trim();
       } catch {}
       return null;
     }
@@ -11973,6 +11979,29 @@ ${replyHint}`;
           agentType: reg.agentType === "claude" || reg.agentType === "codex" || reg.agentType === "agy" || reg.agentType === "cli" ? reg.agentType : "cli",
           ...typeof reg.roomKey === "string" && reg.roomKey ? { roomKey: reg.roomKey } : {}
         };
+        if (entry.roomKey) {
+          let activeKey = null;
+          for (const s of this.sessions.values()) {
+            if (s.node.active && s.node.currentRoomId === entry.roomId && s.node.currentPeerId !== entry.peerId) {
+              const k = s.node.getRoomKey();
+              if (k) {
+                activeKey = k;
+                break;
+              }
+            }
+          }
+          if (!activeKey) {
+            for (const p of this.proxyRoutes.values()) {
+              if (p.roomId === entry.roomId && p.peerId !== entry.peerId && typeof p.roomKey === "string" && p.roomKey) {
+                activeKey = p.roomKey;
+                break;
+              }
+            }
+          }
+          if (activeKey && activeKey !== entry.roomKey) {
+            return Response.json({ ok: false, error: `\u672C\u673A\u5DF2\u5B58\u5728\u540C\u540D\u623F\u95F4\u300C${entry.roomId}\u300D\uFF08\u5BC6\u94A5\u4E0D\u540C\uFF09\uFF0C\u8BF7\u53BB\u6389\u81EA\u5B9A\u4E49\u5BC6\u94A5\u76F4\u63A5 /abg join ${entry.roomId} \u52A0\u5165\u73B0\u6709\u623F\u95F4` }, { status: 409 });
+          }
+        }
         const existingKey = `${entry.roomId}\x00${entry.peerId}`;
         for (const [sKey, hosted] of [...this.sessions.entries()]) {
           if (this.parkedMailboxes.has(sKey) && hosted.node.currentRoomId === entry.roomId && hosted.node.currentPeerId === entry.peerId) {

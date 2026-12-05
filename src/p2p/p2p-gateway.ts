@@ -766,6 +766,34 @@ export class P2PGatewayServer {
               : "cli",
           ...(typeof (reg as any).roomKey === "string" && (reg as any).roomKey ? { roomKey: (reg as any).roomKey } : {}),
         };
+        // Split-brain guard: if the same roomId is already live on this machine's gateway with a
+        // DIFFERENT roomKey, reject creating a duplicate split-brain room with a clear error!
+        if (entry.roomKey) {
+          let activeKey: string | null = null;
+          for (const s of this.sessions.values()) {
+            if (s.node.active && s.node.currentRoomId === entry.roomId && s.node.currentPeerId !== entry.peerId) {
+              const k = s.node.getRoomKey();
+              if (k) {
+                activeKey = k;
+                break;
+              }
+            }
+          }
+          if (!activeKey) {
+            for (const p of this.proxyRoutes.values()) {
+              if (p.roomId === entry.roomId && p.peerId !== entry.peerId && typeof (p as any).roomKey === "string" && (p as any).roomKey) {
+                activeKey = (p as any).roomKey as string;
+                break;
+              }
+            }
+          }
+          if (activeKey && activeKey !== entry.roomKey) {
+            return Response.json(
+              { ok: false, error: `本机已存在同名房间「${entry.roomId}」（密钥不同），请去掉自定义密钥直接 /abg join ${entry.roomId} 加入现有房间` },
+              { status: 409 },
+            );
+          }
+        }
         const existingKey = `${entry.roomId}\0${entry.peerId}`;
         // If this machine's gateway was holding a parked offline mailbox for this exact (roomId, peerId),
         // suspend it seamlessly so the live host window reclaims the route immediately!
