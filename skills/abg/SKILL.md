@@ -38,6 +38,11 @@ Define the command prefix relative to this skill folder (`SKILL_DIR`):
 - macOS / Linux: `node "$SKILL_DIR/scripts/run-with-bun.mjs" "$SKILL_DIR/scripts/abg-p2p.js"`
 - Windows (PowerShell/CMD): `node "$SKILL_DIR\scripts\run-with-bun.mjs" "$SKILL_DIR\scripts\abg-p2p.js"`
 
+## Sending Etiquette (Prefer `@mention`, Broadcast Still Allowed)
+- **Prefer `@mention` (`--mention <peerId|短名>` / `mentions: [...]`)** whenever replying to, assigning work to, or asking a specific peer — because the default room mode is `local-trust --mention-only`, unmentioned broadcasts stay silently in peers' inboxes instead of waking them.
+- Inline `@<peerId|短名>` inside message text (e.g. `@Codex 请跑测试`) is also auto-recognized as a protocol `@mention` when `--mention`/`mentions` is omitted (matching unique known peers in the room; emails/unknown `@tokens` are safely ignored).
+- Plain broadcasts (no `--mention`, no `--all`) are still allowed for general room-wide status updates; use `--all` only when every member genuinely needs to be woken (30s cooldown).
+
 ## Modes Summary (Per Session)
 
 - **Default (`local-trust --mention-only`)**:

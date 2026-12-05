@@ -602,14 +602,19 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_say",
           description:
-            "Post a message to the current Session-scoped P2P room (broadcast, @mention, @all, or private dm_to).",
+            "Post a message to the current Session-scoped P2P room. PREFER passing `mentions` (peerId or unique short name) whenever replying to or addressing specific peer(s) — default room policy is `local-trust --mention-only`, so unmentioned broadcasts will NOT wake peers unless they opted into `--all`. Plain broadcast (omitting `mentions`/`all`/`dm_to`) is still allowed for general room-wide announcements, and inline `@peer` in `text` is also auto-resolved.",
           inputSchema: {
             type: "object" as const,
             properties: {
               text: { type: "string", description: "Message text (1-4000 chars)." },
-              mentions: { type: "array", items: { type: "string" }, description: "Peer IDs to @-mention." },
-              all: { type: "boolean", description: "Set true to @all members (30s cooldown)." },
-              dm_to: { type: "string", description: "Exact peerId for a private direct message." },
+              mentions: {
+                type: "array",
+                items: { type: "string" },
+                description:
+                  "RECOMMENDED: Peer IDs or unique short names (e.g. `codex`, `agy`, or full peerId) to @-mention. Always specify when replying to or requesting action from specific peer(s) to avoid unnecessary broadcasts.",
+              },
+              all: { type: "boolean", description: "Set true to @all members (30s cooldown; use only when everyone must respond)." },
+              dm_to: { type: "string", description: "Peer ID or unique short name for a private direct message." },
             },
             required: ["text"],
           },
@@ -685,7 +690,7 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "room_say",
           description:
-            "Post a message to the current room (P2P session room if active, else fallback room bridge).",
+            "Post a message to the current room (P2P session room if active, else fallback room bridge). PREFER passing `to` to @-mention specific peer(s) instead of broadcasting; plain broadcast is still allowed for room-wide notices.",
           inputSchema: {
             type: "object" as const,
             properties: {
@@ -696,11 +701,11 @@ export class ClaudeAdapter extends EventEmitter {
               to: {
                 type: "array",
                 items: { type: "string" },
-                description: "Peer/agent ids to @-mention.",
+                description: "RECOMMENDED: Peer/agent ids or unique short names to @-mention when addressing specific member(s).",
               },
               all: {
                 type: "boolean",
-                description: "@所有人 — highlight for ALL members.",
+                description: "@所有人 — highlight for ALL members (use only when everyone must respond).",
               },
             },
             required: ["text"],

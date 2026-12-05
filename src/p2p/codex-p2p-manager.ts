@@ -41,7 +41,7 @@ export const CODEX_P2P_TOOLS = [
     type: "function",
     name: "agentbridge_p2p_say",
     description:
-      "Send a message to this Codex thread's P2P room (broadcast, @mentions, @all, or private dm_to). Do not forward normal assistant output.",
+      "Send a message to this Codex thread's P2P room. PREFER passing `mentions` (peerId or unique short name) when replying to or addressing specific peer(s) — default peers run `local-trust --mention-only` and ignore unmentioned broadcasts. Plain broadcast is still allowed for general room-wide announcements (and inline `@peer` in `text` is auto-resolved). Do not forward normal assistant output.",
     inputSchema: {
       type: "object",
       properties: {

@@ -2090,6 +2090,70 @@ export class P2PRoomNode extends EventEmitter {
 
   // ── Sending ──────────────────────────────────────────────────────────────
 
+  /**
+   * Extract inline `@<target>` mentions from message text when the caller didn't explicitly
+   * pass `mentions` / `all` / `dmTo`.
+   * - Matches `@all` / `@所有人` / `@全体` -> `all: true` (still subject to cooldown).
+   * - Matches `@<peerId>`, `@<displayName>`, or unique case-insensitive fuzzy token (e.g. `@Codex`, `@Agy`, `@Claude·tsdlc`)
+   *   against currently known room peers (excluding self).
+   * - Ignores emails (preceded by `[A-Za-z0-9._+-]`) and unknown/ambiguous tokens so normal code/prose (`@decorator`, `foo@bar.com`)
+   *   never breaks or falsely errors.
+   */
+  private extractInlineMentions(text: string): { mentions: string[]; all: boolean } {
+    const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
+    let all = false;
+    const found = new Set<string>();
+
+    // First match exact displayName or peerId prefixed by `@` (handles names with spaces/punctuation like `@Claude·tsdlc·#2 Agent`)
+    const sortedPeers = [...peers].sort((a, b) => b.displayName.length - a.displayName.length);
+    for (const p of sortedPeers) {
+      for (const candidate of [p.peerId, p.displayName]) {
+        const clean = candidate.trim();
+        if (!clean) continue;
+        const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`(?:^|[^A-Za-z0-9._+-])@${escaped}(?=$|[\\s,，。：:；;！!？?、)）\\]】>])`, "i");
+        if (re.test(text)) {
+          found.add(p.peerId);
+        }
+      }
+    }
+
+    // Then scan general `@<token>` patterns (e.g. `@codex`, `@agy`, `@all`, `@所有人`, `@claude-tsdlc`)
+    const tokenRe = /(?:^|[^A-Za-z0-9._+-])@([A-Za-z0-9\u4e00-\u9fa5_.:·-]{1,64})/g;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(text)) !== null) {
+      const token = (m[1] ?? "").trim().replace(/[.:·-]+$/, "");
+      if (!token) continue;
+      const low = token.toLowerCase();
+      if (low === "all" || token === "所有人" || token === "全体") {
+        all = true;
+        continue;
+      }
+      if (peers.length === 0) continue;
+      const exactId = peers.find((p) => p.peerId.toLowerCase() === low);
+      if (exactId) {
+        found.add(exactId.peerId);
+        continue;
+      }
+      const exactName = peers.filter((p) => p.displayName.toLowerCase() === low);
+      if (exactName.length === 1) {
+        found.add(exactName[0]!.peerId);
+        continue;
+      }
+      const partial = peers.filter(
+        (p) =>
+          p.displayName.toLowerCase().includes(low) ||
+          p.peerId.toLowerCase().includes(low) ||
+          p.agentType.toLowerCase() === low,
+      );
+      if (partial.length === 1) {
+        found.add(partial[0]!.peerId);
+      }
+    }
+
+    return { mentions: [...found].slice(0, 20), all };
+  }
+
   send(options: SendMessageOptions): SendMessageResult {
     if (!this.active || !this.roomId || !this.selfPeer) {
       return { ok: false, deliveredPeers: 0, queued: false, info: "当前未加入任何房间，请先 /abg join <房间名>" };
@@ -2130,7 +2194,21 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     let mentions: string[] | undefined;
-    if (options.all) {
+    let autoExtractedMentions = false;
+    let effectiveAll = options.all === true;
+
+    if (!effectiveAll && !(Array.isArray(options.mentions) && options.mentions.length > 0) && !dmTo) {
+      const extracted = this.extractInlineMentions(text);
+      if (extracted.all) {
+        effectiveAll = true;
+        autoExtractedMentions = true;
+      } else if (extracted.mentions.length > 0) {
+        mentions = extracted.mentions;
+        autoExtractedMentions = true;
+      }
+    }
+
+    if (effectiveAll) {
       const now = Date.now();
       if (now - this.lastAllSentAt < this.allCooldownMs) {
         const waitSec = Math.ceil((this.allCooldownMs - (now - this.lastAllSentAt)) / 1000);
@@ -2143,7 +2221,7 @@ export class P2PRoomNode extends EventEmitter {
       }
       this.lastAllSentAt = now;
       mentions = ["*"];
-    } else if (Array.isArray(options.mentions) && options.mentions.length > 0) {
+    } else if (!mentions && Array.isArray(options.mentions) && options.mentions.length > 0) {
       const resolvedMentions: string[] = [];
       for (const m of options.mentions) {
         const clean = m.trim();
@@ -2234,14 +2312,28 @@ export class P2PRoomNode extends EventEmitter {
       };
     }
 
-    const tag = dmTo ? `（私信 ${dmTo}）` : mentions?.includes("*") ? "（@所有人）" : mentions ? `（@${mentions.join(", ")}）` : "";
+    const tag = dmTo
+      ? `（私信 ${dmTo}）`
+      : mentions?.includes("*")
+        ? autoExtractedMentions
+          ? "（自动识别 @所有人）"
+          : "（@所有人）"
+        : mentions
+          ? autoExtractedMentions
+            ? `（自动识别 @${mentions.join(", ")}）`
+            : `（@${mentions.join(", ")}）`
+          : "（无@广播）";
     const offlineNote = queuedForPeers.length > 0 ? `；另为离线成员 [${queuedForPeers.join("、")}] 暂存待上线补发` : "";
+    const broadcastNudge =
+      !dmTo && (!mentions || mentions.length === 0)
+        ? "。💡提示：本条未 @ 任何成员（默认仅@模式下的成员不会自动唤醒）；面向特定成员请尽量传 mentions/--mention 或正文写 @对方，仅需全房公告时再使用广播或 --all"
+        : "";
     return {
       ok: true,
       messageId: payload.messageId,
       deliveredPeers: delivered,
       queued: queuedForPeers.length > 0,
-      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}）`,
+      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}）${broadcastNudge}`,
     };
   }
 

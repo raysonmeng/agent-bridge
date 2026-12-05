@@ -1909,4 +1909,63 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(j2.key).toBe(key1);
     await waitFor(() => extClaude.getStatus().peers.length === 2);
   });
+
+  test("inline @mention auto-extraction wakes local-trust --mention-only peer while plain broadcast stays allowed with soft nudge", async () => {
+    const idxDir = mkTemp("abg-inline-at-idx-");
+    const snapDir = mkTemp("abg-inline-at-snap-");
+    const secret = "inline-mention-secret-0123456789abcdef";
+
+    const codex = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    const claude = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    nodes.push(codex, claude);
+
+    const rCodex = await codex.join({ room: "at-room", name: "Codex·tsdlc" });
+    await claude.join({ room: "at-room", name: "Claude·tsdlc", peer: rCodex.endpoints[0], key: rCodex.key ?? undefined });
+    await waitFor(() => claude.getStatus().peers.length === 2 && codex.getStatus().peers.length === 2);
+
+    const codexEvents: any[] = [];
+    codex.on("message", (ev) => codexEvents.push(ev));
+
+    // 1. Plain broadcast (no mentions, no inline @peer, email foo@bar.com ignored) -> STILL ALLOWED, includes soft nudge, doesn't wake mention-only peer
+    const bcast = claude.send({ text: "同步进度：联系 foo@bar.com 即可" });
+    expect(bcast.ok).toBe(true);
+    expect(bcast.info).toContain("无@广播");
+    expect(bcast.info).toContain("提示");
+    await waitFor(() => codexEvents.length === 1);
+    expect(codexEvents[0]!.shouldWake).toBe(false);
+    expect(codexEvents[0]!.item.mentions).toEqual([]);
+
+    // 2. Inline `@Codex` without explicit `mentions` array -> auto-extracted to codex peerId, wakes & trusts local peer!
+    const inlineAt = claude.send({ text: "@Codex 请帮忙跑一下单测" });
+    expect(inlineAt.ok).toBe(true);
+    expect(inlineAt.info).toContain(`自动识别 @${rCodex.peerId}`);
+    expect(inlineAt.info).not.toContain("无@广播");
+    await waitFor(() => codexEvents.length === 2);
+    expect(codexEvents[1]!.shouldWake).toBe(true);
+    expect(codexEvents[1]!.trusted).toBe(true);
+    expect(codexEvents[1]!.item.mentions).toEqual([rCodex.peerId]);
+    expect(codexEvents[1]!.renderedText).toContain(`mentions=["`);
+
+    // 3. Inline `@所有人` without `all: true` -> auto-extracted to `["*"]`
+    const inlineAll = claude.send({ text: "@所有人 开会同步一下" });
+    expect(inlineAll.ok).toBe(true);
+    expect(inlineAll.info).toContain("自动识别 @所有人");
+    await waitFor(() => codexEvents.length === 3);
+    expect(codexEvents[2]!.shouldWake).toBe(true);
+    expect(codexEvents[2]!.item.mentions).toEqual(["*"]);
+  });
 });
