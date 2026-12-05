@@ -408,9 +408,46 @@ try {
   process.exit(0);
 }
 
+const hookEvent = payload.hook_event_name ?? "";
+const hookSessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+
+// 0. SessionStart hook: bind THIS Claude window's real `session_id` to its `bridge-server.js`
+//    so every Claude conversation persists its room/auth snapshot and auto-restores on `/resume`
+//    (including reclaiming any messages parked on this machine's 18765 gateway while closed!).
+if (hookEvent === "SessionStart") {
+  if (hookSessionId) {
+    // Poll briefly (up to ~1.5s) in case MCP bridge-server.js is still finishing startup
+    for (let i = 0; i < 15; i++) {
+      const rec = findClaudeBridgeControl();
+      if (rec) {
+        try {
+          await callBridgeControl(rec, { action: "bind_session", sessionId: hookSessionId });
+        } catch {
+          /* ignore */
+        }
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  process.exit(0);
+}
+
+// Even on normal non-`/abg` UserPromptSubmit turns, opportunistically bind `session_id` if not bound yet
+const bridgeRec = findClaudeBridgeControl();
+
 const prompt = payload.prompt ?? payload.user_prompt ?? "";
 const cmd = parseAbgPrompt(prompt);
-if (!cmd) process.exit(0);
+if (!cmd) {
+  if (bridgeRec && hookSessionId) {
+    try {
+      await callBridgeControl(bridgeRec, { action: "bind_session", sessionId: hookSessionId });
+    } catch {
+      /* ignore */
+    }
+  }
+  process.exit(0);
+}
 
 // 1. Instant `/abg` / `/abg help` — zero network, zero LLM!
 if (cmd.sub === "help") {
@@ -423,43 +460,46 @@ const grantDir = join(resolveRuntimeRoot(), "mode-grants");
 const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
 
 // 2. Fast local control short-circuit against THIS Claude window's bridge-server.js!
-const bridgeRec = findClaudeBridgeControl();
 if (bridgeRec) {
+  const withSid = (obj) => (hookSessionId ? { ...obj, sessionId: hookSessionId } : obj);
   try {
     if (cmd.sub === "rooms" || cmd.sub === "list") {
-      const r = await callBridgeControl(bridgeRec, { action: "rooms" });
+      const r = await callBridgeControl(bridgeRec, withSid({ action: "rooms" }));
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "who" || cmd.sub === "status") {
-      const r = await callBridgeControl(bridgeRec, { action: "status" });
+      const r = await callBridgeControl(bridgeRec, withSid({ action: "status" }));
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "invite") {
-      const r = await callBridgeControl(bridgeRec, { action: "invite" });
+      const r = await callBridgeControl(bridgeRec, withSid({ action: "invite" }));
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "inbox") {
       const parsedInbox = parseInboxArgs(cmd.rest);
       if (parsedInbox) {
-        const r = await callBridgeControl(bridgeRec, parsedInbox);
+        const r = await callBridgeControl(bridgeRec, withSid(parsedInbox));
         if (r?.text) stopWithOutput(r.text);
       }
     } else if (cmd.sub === "say") {
       const parsedSay = parseSayArgs(cmd.rest);
       if (parsedSay) {
-        const r = await callBridgeControl(bridgeRec, { action: "say", ...parsedSay });
+        const r = await callBridgeControl(bridgeRec, withSid({ action: "say", ...parsedSay }));
         if (r?.text) stopWithOutput(r.text);
       }
     } else if (cmd.sub === "leave") {
-      const r = await callBridgeControl(bridgeRec, { action: "leave" });
+      const r = await callBridgeControl(bridgeRec, withSid({ action: "leave" }));
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "mode") {
       const parsedMode = parseModeArgs(cmd.rest);
       if (parsedMode) {
-        const r = await callBridgeControl(bridgeRec, {
-          action: "mode",
-          modeAction: parsedMode.action,
-          ...(parsedMode.peerId ? { peerId: parsedMode.peerId } : {}),
-          ...(parsedMode.peers ? { peers: parsedMode.peers } : {}),
-          ...(parsedMode.wakeScope ? { wakeScope: parsedMode.wakeScope } : {}),
-        });
+        const r = await callBridgeControl(
+          bridgeRec,
+          withSid({
+            action: "mode",
+            modeAction: parsedMode.action,
+            ...(parsedMode.peerId ? { peerId: parsedMode.peerId } : {}),
+            ...(parsedMode.peers ? { peers: parsedMode.peers } : {}),
+            ...(parsedMode.wakeScope ? { wakeScope: parsedMode.wakeScope } : {}),
+          }),
+        );
         if (r?.text) stopWithOutput(r.text);
       }
     } else if (cmd.sub === "join" && bridgeRec.hasNativeChannel) {
@@ -467,9 +507,12 @@ if (bridgeRec) {
       // plain unwrapped `claude` still needs one model turn on `join` so it can arm built-in `Monitor`.
       const parsedJoin = parseJoinFull(cmd.rest);
       if (parsedJoin) {
-        const r = await callBridgeControl(bridgeRec, { action: "join", options: parsedJoin.options });
+        const r = await callBridgeControl(bridgeRec, withSid({ action: "join", options: parsedJoin.options }));
         if (r?.text) stopWithOutput(r.text);
       }
+    } else if (cmd.sub === "join" && hookSessionId) {
+      // Plain unwrapped Claude: still bind session_id BEFORE model calls abg_room_join so snapshot is saved!
+      await callBridgeControl(bridgeRec, { action: "bind_session", sessionId: hookSessionId }).catch(() => {});
     }
   } catch {
     // Bridge unreachable or busy -> fall back seamlessly to legacy grant + model execution below

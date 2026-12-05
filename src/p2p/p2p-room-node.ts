@@ -54,12 +54,17 @@ import {
 } from "./local-index";
 import {
   clearRoomSnapshot,
+  listAllRoomSnapshots,
   loadRoomSnapshot,
   saveRoomSnapshot,
   type P2PRoomSnapshot,
 } from "./room-snapshot";
 import type { GatewayInboundSocket, P2PPortRouter } from "./port-router";
-import { registerGatewayProxyRoute, unregisterGatewayProxyRoute } from "./gateway-client";
+import {
+  lookupLocalRoomKeyOnGateway,
+  registerGatewayProxyRoute,
+  unregisterGatewayProxyRoute,
+} from "./gateway-client";
 import { isAllowedWsUpgrade, wsOriginRejectedResponse } from "../ws-origin-guard";
 
 export interface P2PRoomNodeOptions {
@@ -333,8 +338,64 @@ export class P2PRoomNode extends EventEmitter {
     }
   }
 
+  getRoomKey(): string | null {
+    return this.roomKey;
+  }
+
   getLastControlActivityAt(): number {
     return this.lastControlActivityAt;
+  }
+
+  getSnapshotKey(): string | undefined {
+    return this.opts.snapshotKey;
+  }
+
+  /**
+   * Bind or update the session persistence key dynamically (e.g. when Claude Code's
+   * `SessionStart` / `UserPromptSubmit` hook delivers `session_id` after MCP startup).
+   * If already active in a room, immediately flushes the snapshot to disk.
+   */
+  setSnapshotKey(key: string): void {
+    const clean = key.trim();
+    if (!clean) return;
+    this.opts.snapshotKey = clean;
+    if (this.active) {
+      this.persistSnapshotNow();
+    }
+  }
+
+  /**
+   * Resolve a user-friendly peer query (exact peerId, exact displayName, or unique
+   * case-insensitive substring of displayName / peerId / agentType) to an exact peerId.
+   * Throws a clear disambiguation error if multiple peers match.
+   */
+  resolvePeerRef(query: string): string {
+    const raw = String(query ?? "").trim();
+    if (!raw) throw new Error("peerId 不能为空");
+    const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
+    // 1. Exact peerId match
+    const exactId = peers.find((p) => p.peerId === raw);
+    if (exactId) return exactId.peerId;
+    // If no known peers yet or raw looks like an explicit qualified peerId (`agent:...` / `agent@...`), pass through
+    if (peers.length === 0) return raw;
+    const low = raw.toLowerCase();
+    // 2. Exact case-insensitive displayName match
+    const exactNames = peers.filter((p) => p.displayName.toLowerCase() === low);
+    if (exactNames.length === 1) return exactNames[0]!.peerId;
+    // 3. Unique substring match on displayName, peerId, or agentType
+    const partial = peers.filter(
+      (p) =>
+        p.displayName.toLowerCase().includes(low) ||
+        p.peerId.toLowerCase().includes(low) ||
+        p.agentType.toLowerCase() === low,
+    );
+    if (partial.length === 1) return partial[0]!.peerId;
+    if (partial.length > 1) {
+      const list = partial.map((p) => `${p.displayName} (${p.peerId})`).join("、");
+      throw new Error(`「${raw}」匹配到多个成员，请写更具体一点或用完整 peerId：${list}`);
+    }
+    // Fall back to raw peerId (allows pre-trusting a peer before it connects)
+    return raw;
   }
 
   touchControlActivity(now = Date.now()): void {
@@ -490,6 +551,7 @@ export class P2PRoomNode extends EventEmitter {
     peerId: string;
     locked: boolean;
     preferredPort?: number;
+    roomKey?: string | null;
   }): Promise<{ endpoints: string[]; loopbackUrl: string }> {
     if (this.opts.portRouter) {
       const router = this.opts.portRouter;
@@ -531,7 +593,8 @@ export class P2PRoomNode extends EventEmitter {
           loopbackUrl: localUrl,
           ownerPid: process.pid,
           agentType: this.opts.agentType,
-        },
+          ...(params.roomKey || this.roomKey ? { roomKey: params.roomKey ?? this.roomKey } : {}),
+        } as any,
         { runtimeRoot: this.opts.gatewayRuntimeRoot },
       );
       if (!reg.ok) {
@@ -653,6 +716,7 @@ export class P2PRoomNode extends EventEmitter {
       peerId: snap.peerId,
       locked: snap.locked,
       preferredPort: snap.preferredPort,
+      roomKey: snap.key,
     });
 
     this.roomId = snap.roomId;
@@ -787,7 +851,20 @@ export class P2PRoomNode extends EventEmitter {
         key = options.key.trim();
         locked = true;
       } else if (discoveredLocked === true) {
-        throw new Error(`本机房间「${roomId}」已加锁，请提供 --key <密钥> 加入`);
+        // Same-machine keyless convenience: if joining a local room hosted on THIS machine by the
+        // same OS user, automatically reuse the local room key from the machine's 0600 snapshots
+        // or gateway so the user never has to copy-paste keys between two local windows!
+        // Remote cross-machine peers still MUST provide `--key`.
+        const localKey =
+          discoveredLocal && !options.peer
+            ? await this.resolveSameMachineRoomKey(roomId)
+            : null;
+        if (localKey) {
+          key = localKey;
+          locked = true;
+        } else {
+          throw new Error(`本机房间「${roomId}」已加锁，请提供 --key <密钥> 加入`);
+        }
       } else {
         key = null;
         locked = false;
@@ -818,7 +895,12 @@ export class P2PRoomNode extends EventEmitter {
       this.policy.setObserve();
     }
 
-    const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
+    const { endpoints, loopbackUrl } = await this.bindTransport({
+      roomId,
+      peerId,
+      locked,
+      roomKey: key,
+    });
 
     this.roomId = roomId;
     this.roomKey = key;
@@ -1921,7 +2003,15 @@ export class P2PRoomNode extends EventEmitter {
       };
     }
 
-    const dmTo = options.dmTo?.trim() || undefined;
+    const rawDmTo = options.dmTo?.trim() || undefined;
+    let dmTo: string | undefined;
+    if (rawDmTo) {
+      try {
+        dmTo = this.resolvePeerRef(rawDmTo);
+      } catch (err: any) {
+        return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
+      }
+    }
     if (dmTo === this.selfPeer.peerId) {
       return { ok: false, deliveredPeers: 0, queued: false, info: "不能给自己发私信" };
     }
@@ -1941,7 +2031,17 @@ export class P2PRoomNode extends EventEmitter {
       this.lastAllSentAt = now;
       mentions = ["*"];
     } else if (Array.isArray(options.mentions) && options.mentions.length > 0) {
-      mentions = options.mentions.map((m) => m.trim()).filter(Boolean).slice(0, 20);
+      const resolvedMentions: string[] = [];
+      for (const m of options.mentions) {
+        const clean = m.trim();
+        if (!clean) continue;
+        try {
+          resolvedMentions.push(clean === "*" ? "*" : this.resolvePeerRef(clean));
+        } catch (err: any) {
+          return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
+        }
+      }
+      mentions = resolvedMentions.slice(0, 20);
     }
 
     const payload: ChatPayload = {
@@ -2349,6 +2449,28 @@ export class P2PRoomNode extends EventEmitter {
     } catch {
       return false;
     }
+  }
+
+  private async resolveSameMachineRoomKey(roomId: string): Promise<string | null> {
+    // 1. Check persisted owner-only 0600 snapshots on this machine first
+    try {
+      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir });
+      for (const s of snaps) {
+        if (s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()) {
+          return s.key.trim();
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    // 2. Ask this machine's local 18765 gateway (covers in-memory rooms whose creator hasn't written a snapshot yet)
+    try {
+      const gwKey = await lookupLocalRoomKeyOnGateway(roomId, { runtimeRoot: this.opts.gatewayRuntimeRoot });
+      if (gwKey) return gwKey;
+    } catch {
+      /* ignore */
+    }
+    return null;
   }
 
   private rememberMessageId(id: string): boolean {

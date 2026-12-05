@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("53386f2", "source"),
+  commit: defineString("197ea4b", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("f358d0672490", "source")
+  codeHash: defineString("698721af6fe4", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -8594,6 +8594,40 @@ function loadRoomSnapshot(snapshotKey, opts = {}) {
     return null;
   }
 }
+function listAllRoomSnapshots(opts = {}) {
+  const dir = opts.dir ?? defaultSnapshotDir();
+  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_SNAPSHOT_TTL_MS;
+  if (!existsSync9(dir))
+    return [];
+  let files;
+  try {
+    files = readdirSync4(dir).filter((f) => f.endsWith(".json") && !f.includes(".corrupt.") && !f.includes(".tmp."));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    const full = join14(dir, f);
+    try {
+      const raw = JSON.parse(readFileSync11(full, "utf-8"));
+      const snap = parseSnapshotRaw(raw);
+      if (!snap) {
+        quarantineCorruptSnapshot(full, opts.log);
+        continue;
+      }
+      if (maxAgeMs > 0 && Date.now() - snap.savedAt > maxAgeMs) {
+        try {
+          rmSync2(full, { force: true });
+        } catch {}
+        continue;
+      }
+      out.push(snap);
+    } catch {
+      quarantineCorruptSnapshot(full, opts.log);
+    }
+  }
+  return out;
+}
 function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
   const file = snapshotFilePath(snapshotKey, dir);
   if (!existsSync9(file))
@@ -8929,6 +8963,24 @@ async function unregisterGatewayProxyRoute(roomId, peerId, opts = {}) {
     });
   } catch {}
 }
+async function lookupLocalRoomKeyOnGateway(roomId, opts = {}) {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw)
+      return null;
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/room-key?room=${encodeURIComponent(roomId)}`, {
+      method: "GET",
+      headers: { "X-ABG-Gateway-Secret": gw.controlSecret },
+      signal: AbortSignal.timeout(1500)
+    });
+    if (!res.ok)
+      return null;
+    const body = await res.json();
+    return body.ok && typeof body.key === "string" && body.key ? body.key : null;
+  } catch {
+    return null;
+  }
+}
 
 // src/p2p/p2p-room-node.ts
 var MAX_SEEN_IDS = 2048;
@@ -9009,8 +9061,46 @@ class P2PRoomNode extends EventEmitter2 {
       this.persistSnapshotNow();
     }
   }
+  getRoomKey() {
+    return this.roomKey;
+  }
   getLastControlActivityAt() {
     return this.lastControlActivityAt;
+  }
+  getSnapshotKey() {
+    return this.opts.snapshotKey;
+  }
+  setSnapshotKey(key) {
+    const clean = key.trim();
+    if (!clean)
+      return;
+    this.opts.snapshotKey = clean;
+    if (this.active) {
+      this.persistSnapshotNow();
+    }
+  }
+  resolvePeerRef(query) {
+    const raw = String(query ?? "").trim();
+    if (!raw)
+      throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
+    const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
+    const exactId = peers.find((p) => p.peerId === raw);
+    if (exactId)
+      return exactId.peerId;
+    if (peers.length === 0)
+      return raw;
+    const low = raw.toLowerCase();
+    const exactNames = peers.filter((p) => p.displayName.toLowerCase() === low);
+    if (exactNames.length === 1)
+      return exactNames[0].peerId;
+    const partial = peers.filter((p) => p.displayName.toLowerCase().includes(low) || p.peerId.toLowerCase().includes(low) || p.agentType.toLowerCase() === low);
+    if (partial.length === 1)
+      return partial[0].peerId;
+    if (partial.length > 1) {
+      const list = partial.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001");
+      throw new Error(`\u300C${raw}\u300D\u5339\u914D\u5230\u591A\u4E2A\u6210\u5458\uFF0C\u8BF7\u5199\u66F4\u5177\u4F53\u4E00\u70B9\u6216\u7528\u5B8C\u6574 peerId\uFF1A${list}`);
+    }
+    return raw;
   }
   touchControlActivity(now = Date.now()) {
     this.lastControlActivityAt = now;
@@ -9158,7 +9248,8 @@ class P2PRoomNode extends EventEmitter2 {
         locked: params.locked,
         loopbackUrl: localUrl,
         ownerPid: process.pid,
-        agentType: this.opts.agentType
+        agentType: this.opts.agentType,
+        ...params.roomKey || this.roomKey ? { roomKey: params.roomKey ?? this.roomKey } : {}
       }, { runtimeRoot: this.opts.gatewayRuntimeRoot });
       if (!reg.ok) {
         try {
@@ -9260,7 +9351,8 @@ class P2PRoomNode extends EventEmitter2 {
       roomId: snap.roomId,
       peerId: snap.peerId,
       locked: snap.locked,
-      preferredPort: snap.preferredPort
+      preferredPort: snap.preferredPort,
+      roomKey: snap.key
     });
     this.roomId = snap.roomId;
     this.roomKey = snap.key;
@@ -9382,7 +9474,13 @@ class P2PRoomNode extends EventEmitter2 {
         key = options.key.trim();
         locked = true;
       } else if (discoveredLocked === true) {
-        throw new Error(`\u672C\u673A\u623F\u95F4\u300C${roomId}\u300D\u5DF2\u52A0\u9501\uFF0C\u8BF7\u63D0\u4F9B --key <\u5BC6\u94A5> \u52A0\u5165`);
+        const localKey = discoveredLocal && !options.peer ? await this.resolveSameMachineRoomKey(roomId) : null;
+        if (localKey) {
+          key = localKey;
+          locked = true;
+        } else {
+          throw new Error(`\u672C\u673A\u623F\u95F4\u300C${roomId}\u300D\u5DF2\u52A0\u9501\uFF0C\u8BF7\u63D0\u4F9B --key <\u5BC6\u94A5> \u52A0\u5165`);
+        }
       } else {
         key = null;
         locked = false;
@@ -9407,7 +9505,12 @@ class P2PRoomNode extends EventEmitter2 {
     } else {
       this.policy.setObserve();
     }
-    const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
+    const { endpoints, loopbackUrl } = await this.bindTransport({
+      roomId,
+      peerId,
+      locked,
+      roomKey: key
+    });
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
@@ -10344,7 +10447,15 @@ class P2PRoomNode extends EventEmitter2 {
         info: `\u6D88\u606F\u8FC7\u957F\uFF08${text.length} \u5B57\u7B26\uFF0C\u4E0A\u9650 ${MAX_MESSAGE_CHARS}\uFF09`
       };
     }
-    const dmTo = options.dmTo?.trim() || undefined;
+    const rawDmTo = options.dmTo?.trim() || undefined;
+    let dmTo;
+    if (rawDmTo) {
+      try {
+        dmTo = this.resolvePeerRef(rawDmTo);
+      } catch (err) {
+        return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
+      }
+    }
     if (dmTo === this.selfPeer.peerId) {
       return { ok: false, deliveredPeers: 0, queued: false, info: "\u4E0D\u80FD\u7ED9\u81EA\u5DF1\u53D1\u79C1\u4FE1" };
     }
@@ -10363,7 +10474,18 @@ class P2PRoomNode extends EventEmitter2 {
       this.lastAllSentAt = now;
       mentions = ["*"];
     } else if (Array.isArray(options.mentions) && options.mentions.length > 0) {
-      mentions = options.mentions.map((m) => m.trim()).filter(Boolean).slice(0, 20);
+      const resolvedMentions = [];
+      for (const m of options.mentions) {
+        const clean = m.trim();
+        if (!clean)
+          continue;
+        try {
+          resolvedMentions.push(clean === "*" ? "*" : this.resolvePeerRef(clean));
+        } catch (err) {
+          return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
+        }
+      }
+      mentions = resolvedMentions.slice(0, 20);
     }
     const payload = {
       messageId: randomUUID5(),
@@ -10724,6 +10846,22 @@ class P2PRoomNode extends EventEmitter2 {
       return false;
     }
   }
+  async resolveSameMachineRoomKey(roomId) {
+    try {
+      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir });
+      for (const s of snaps) {
+        if (s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()) {
+          return s.key.trim();
+        }
+      }
+    } catch {}
+    try {
+      const gwKey = await lookupLocalRoomKeyOnGateway(roomId, { runtimeRoot: this.opts.gatewayRuntimeRoot });
+      if (gwKey)
+        return gwKey;
+    } catch {}
+    return null;
+  }
   rememberMessageId(id) {
     const now = Date.now();
     for (const [k, ts] of this.seenMessages) {
@@ -10776,9 +10914,12 @@ import { existsSync as existsSync13, readdirSync as readdirSync5, readFileSync a
 import { homedir as homedir6 } from "os";
 import { basename as basename3, join as join18 } from "path";
 var COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+var POLLUTED_TITLE_RE = /(?:\uD83D\uDCE8|\u2705|\[\u623F\u95F4|\[p2p|\u623F\u95F4\u6D88\u606F|\u623F\u95F4\u534F\u4F5C\u6307\u4EE4|<channel\b|<task-notification\b|Operation stopped by hook)/i;
 function compactSlug(raw, maxLen = 18) {
   const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
-  if (!cleaned || COMMAND_TITLE_RE.test(cleaned))
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
+    return "";
+  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48)
     return "";
   const chars = Array.from(cleaned);
   return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";

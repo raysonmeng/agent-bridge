@@ -15938,10 +15938,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("53386f2", "source"),
+  commit: defineString("197ea4b", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("f358d0672490", "source")
+  codeHash: defineString("698721af6fe4", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -17876,6 +17876,40 @@ function loadRoomSnapshot(snapshotKey, opts = {}) {
     return null;
   }
 }
+function listAllRoomSnapshots(opts = {}) {
+  const dir = opts.dir ?? defaultSnapshotDir();
+  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_SNAPSHOT_TTL_MS;
+  if (!existsSync9(dir))
+    return [];
+  let files;
+  try {
+    files = readdirSync4(dir).filter((f) => f.endsWith(".json") && !f.includes(".corrupt.") && !f.includes(".tmp."));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    const full = join8(dir, f);
+    try {
+      const raw = JSON.parse(readFileSync8(full, "utf-8"));
+      const snap = parseSnapshotRaw(raw);
+      if (!snap) {
+        quarantineCorruptSnapshot(full, opts.log);
+        continue;
+      }
+      if (maxAgeMs > 0 && Date.now() - snap.savedAt > maxAgeMs) {
+        try {
+          rmSync3(full, { force: true });
+        } catch {}
+        continue;
+      }
+      out.push(snap);
+    } catch {
+      quarantineCorruptSnapshot(full, opts.log);
+    }
+  }
+  return out;
+}
 function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
   const file = snapshotFilePath(snapshotKey, dir);
   if (!existsSync9(file))
@@ -18273,6 +18307,24 @@ async function reclaimGatewayMailbox(snapshotKey, opts = {}) {
     return { reclaimed: false, itemCount: 0 };
   }
 }
+async function lookupLocalRoomKeyOnGateway(roomId, opts = {}) {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw)
+      return null;
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/room-key?room=${encodeURIComponent(roomId)}`, {
+      method: "GET",
+      headers: { "X-ABG-Gateway-Secret": gw.controlSecret },
+      signal: AbortSignal.timeout(1500)
+    });
+    if (!res.ok)
+      return null;
+    const body = await res.json();
+    return body.ok && typeof body.key === "string" && body.key ? body.key : null;
+  } catch {
+    return null;
+  }
+}
 
 // src/p2p/p2p-room-node.ts
 var MAX_SEEN_IDS = 2048;
@@ -18353,8 +18405,46 @@ class P2PRoomNode extends EventEmitter3 {
       this.persistSnapshotNow();
     }
   }
+  getRoomKey() {
+    return this.roomKey;
+  }
   getLastControlActivityAt() {
     return this.lastControlActivityAt;
+  }
+  getSnapshotKey() {
+    return this.opts.snapshotKey;
+  }
+  setSnapshotKey(key) {
+    const clean = key.trim();
+    if (!clean)
+      return;
+    this.opts.snapshotKey = clean;
+    if (this.active) {
+      this.persistSnapshotNow();
+    }
+  }
+  resolvePeerRef(query) {
+    const raw = String(query ?? "").trim();
+    if (!raw)
+      throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
+    const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
+    const exactId = peers.find((p) => p.peerId === raw);
+    if (exactId)
+      return exactId.peerId;
+    if (peers.length === 0)
+      return raw;
+    const low = raw.toLowerCase();
+    const exactNames = peers.filter((p) => p.displayName.toLowerCase() === low);
+    if (exactNames.length === 1)
+      return exactNames[0].peerId;
+    const partial = peers.filter((p) => p.displayName.toLowerCase().includes(low) || p.peerId.toLowerCase().includes(low) || p.agentType.toLowerCase() === low);
+    if (partial.length === 1)
+      return partial[0].peerId;
+    if (partial.length > 1) {
+      const list = partial.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001");
+      throw new Error(`\u300C${raw}\u300D\u5339\u914D\u5230\u591A\u4E2A\u6210\u5458\uFF0C\u8BF7\u5199\u66F4\u5177\u4F53\u4E00\u70B9\u6216\u7528\u5B8C\u6574 peerId\uFF1A${list}`);
+    }
+    return raw;
   }
   touchControlActivity(now = Date.now()) {
     this.lastControlActivityAt = now;
@@ -18502,7 +18592,8 @@ class P2PRoomNode extends EventEmitter3 {
         locked: params.locked,
         loopbackUrl: localUrl,
         ownerPid: process.pid,
-        agentType: this.opts.agentType
+        agentType: this.opts.agentType,
+        ...params.roomKey || this.roomKey ? { roomKey: params.roomKey ?? this.roomKey } : {}
       }, { runtimeRoot: this.opts.gatewayRuntimeRoot });
       if (!reg.ok) {
         try {
@@ -18604,7 +18695,8 @@ class P2PRoomNode extends EventEmitter3 {
       roomId: snap.roomId,
       peerId: snap.peerId,
       locked: snap.locked,
-      preferredPort: snap.preferredPort
+      preferredPort: snap.preferredPort,
+      roomKey: snap.key
     });
     this.roomId = snap.roomId;
     this.roomKey = snap.key;
@@ -18726,7 +18818,13 @@ class P2PRoomNode extends EventEmitter3 {
         key = options.key.trim();
         locked = true;
       } else if (discoveredLocked === true) {
-        throw new Error(`\u672C\u673A\u623F\u95F4\u300C${roomId}\u300D\u5DF2\u52A0\u9501\uFF0C\u8BF7\u63D0\u4F9B --key <\u5BC6\u94A5> \u52A0\u5165`);
+        const localKey = discoveredLocal && !options.peer ? await this.resolveSameMachineRoomKey(roomId) : null;
+        if (localKey) {
+          key = localKey;
+          locked = true;
+        } else {
+          throw new Error(`\u672C\u673A\u623F\u95F4\u300C${roomId}\u300D\u5DF2\u52A0\u9501\uFF0C\u8BF7\u63D0\u4F9B --key <\u5BC6\u94A5> \u52A0\u5165`);
+        }
       } else {
         key = null;
         locked = false;
@@ -18751,7 +18849,12 @@ class P2PRoomNode extends EventEmitter3 {
     } else {
       this.policy.setObserve();
     }
-    const { endpoints, loopbackUrl } = await this.bindTransport({ roomId, peerId, locked });
+    const { endpoints, loopbackUrl } = await this.bindTransport({
+      roomId,
+      peerId,
+      locked,
+      roomKey: key
+    });
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
@@ -19688,7 +19791,15 @@ class P2PRoomNode extends EventEmitter3 {
         info: `\u6D88\u606F\u8FC7\u957F\uFF08${text.length} \u5B57\u7B26\uFF0C\u4E0A\u9650 ${MAX_MESSAGE_CHARS}\uFF09`
       };
     }
-    const dmTo = options.dmTo?.trim() || undefined;
+    const rawDmTo = options.dmTo?.trim() || undefined;
+    let dmTo;
+    if (rawDmTo) {
+      try {
+        dmTo = this.resolvePeerRef(rawDmTo);
+      } catch (err) {
+        return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
+      }
+    }
     if (dmTo === this.selfPeer.peerId) {
       return { ok: false, deliveredPeers: 0, queued: false, info: "\u4E0D\u80FD\u7ED9\u81EA\u5DF1\u53D1\u79C1\u4FE1" };
     }
@@ -19707,7 +19818,18 @@ class P2PRoomNode extends EventEmitter3 {
       this.lastAllSentAt = now;
       mentions = ["*"];
     } else if (Array.isArray(options.mentions) && options.mentions.length > 0) {
-      mentions = options.mentions.map((m) => m.trim()).filter(Boolean).slice(0, 20);
+      const resolvedMentions = [];
+      for (const m of options.mentions) {
+        const clean = m.trim();
+        if (!clean)
+          continue;
+        try {
+          resolvedMentions.push(clean === "*" ? "*" : this.resolvePeerRef(clean));
+        } catch (err) {
+          return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
+        }
+      }
+      mentions = resolvedMentions.slice(0, 20);
     }
     const payload = {
       messageId: randomUUID4(),
@@ -20068,6 +20190,22 @@ class P2PRoomNode extends EventEmitter3 {
       return false;
     }
   }
+  async resolveSameMachineRoomKey(roomId) {
+    try {
+      const snaps = listAllRoomSnapshots({ dir: this.opts.snapshotDir });
+      for (const s of snaps) {
+        if (s.roomId === roomId && s.locked && typeof s.key === "string" && s.key.trim()) {
+          return s.key.trim();
+        }
+      }
+    } catch {}
+    try {
+      const gwKey = await lookupLocalRoomKeyOnGateway(roomId, { runtimeRoot: this.opts.gatewayRuntimeRoot });
+      if (gwKey)
+        return gwKey;
+    } catch {}
+    return null;
+  }
   rememberMessageId(id) {
     const now = Date.now();
     for (const [k, ts] of this.seenMessages) {
@@ -20120,9 +20258,12 @@ import { existsSync as existsSync13, readdirSync as readdirSync5, readFileSync a
 import { homedir as homedir3 } from "os";
 import { basename as basename3, join as join12 } from "path";
 var COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+var POLLUTED_TITLE_RE = /(?:\uD83D\uDCE8|\u2705|\[\u623F\u95F4|\[p2p|\u623F\u95F4\u6D88\u606F|\u623F\u95F4\u534F\u4F5C\u6307\u4EE4|<channel\b|<task-notification\b|Operation stopped by hook)/i;
 function compactSlug(raw, maxLen = 18) {
   const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
-  if (!cleaned || COMMAND_TITLE_RE.test(cleaned))
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
+    return "";
+  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48)
     return "";
   const chars = Array.from(cleaned);
   return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
@@ -20347,8 +20488,52 @@ claude.setRoomMessageSender(async (text, mentions) => {
   return daemonClient.sendRoomMessage(text, mentions);
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
-var explicitClaudeSessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || "";
-var claudeSnapshotKey = explicitClaudeSessionId ? `claude:${explicitClaudeSessionId}` : undefined;
+function detectClaudeHostInfo() {
+  let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
+  let hostClaudePid = null;
+  let resumedSessionId = null;
+  if (process.platform === "win32")
+    return { hasNativeChannel, hostClaudePid, resumedSessionId };
+  try {
+    let pid = process.ppid;
+    for (let depth = 0;depth < 5 && pid > 1; depth++) {
+      const out = execFileSync4("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 800,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      if (!out)
+        break;
+      const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(out);
+      if (!m)
+        break;
+      const nextPpid = Number.parseInt(m[1], 10);
+      const comm = m[2].toLowerCase();
+      const fullCmd = m[3];
+      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
+        hostClaudePid = pid;
+      }
+      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
+        hasNativeChannel = true;
+      }
+      if (!resumedSessionId) {
+        const rm = /(?:^|\s)(?:--resume|-r)(?:\s+|=)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)/i.exec(fullCmd);
+        if (rm?.[1])
+          resumedSessionId = rm[1];
+      }
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid)
+        break;
+      pid = nextPpid;
+    }
+  } catch {}
+  return { hasNativeChannel, hostClaudePid, resumedSessionId };
+}
+var claudeHostInfo = detectClaudeHostInfo();
+var claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
+var hostClaudePid = claudeHostInfo.hostClaudePid;
+var boundClaudeSessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || claudeHostInfo.resumedSessionId || "";
+var claudeSnapshotKey = boundClaudeSessionId ? `claude:${boundClaudeSessionId}` : undefined;
+var claudeRestoreAttemptedForKey = "";
 var p2pNode = new P2PRoomNode({
   agentType: "claude",
   displayName: process.env.AGENTBRIDGE_CLAUDE_NAME || undefined,
@@ -20356,19 +20541,40 @@ var p2pNode = new P2PRoomNode({
   snapshotKey: claudeSnapshotKey,
   log: (msg) => log(`[P2P] ${msg}`)
 });
-if (claudeSnapshotKey) {
-  (async () => {
-    try {
-      const reclaimed = await reclaimGatewayMailbox(claudeSnapshotKey);
-      const restored = await p2pNode.restore({ timeoutMs: 2500 });
-      if (restored) {
-        const stats = p2pNode.getInboxStats();
-        log(`[P2P] Auto-restored Claude session ${claudeSnapshotKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()}, inbox=${stats.remaining}/${stats.maxSize}${reclaimed.reclaimed ? ", reclaimed machine mailbox" : ""})`);
-      }
-    } catch (err) {
-      log(`[P2P] Claude session restore skipped: ${String(err)}`);
+async function bindAndRestoreClaudeSession(sessionId) {
+  const clean = sessionId.trim();
+  if (!clean)
+    return { bound: false };
+  const nextKey = `claude:${clean}`;
+  const changed = nextKey !== claudeSnapshotKey;
+  boundClaudeSessionId = clean;
+  claudeSnapshotKey = nextKey;
+  p2pNode.setSnapshotKey(nextKey);
+  if (p2pNode.active) {
+    if (changed) {
+      log(`[P2P] Bound active Claude room "${p2pNode.currentRoomId}" to session ${nextKey} (persisted for resume)`);
     }
-  })();
+    return { bound: true, restoredRoom: p2pNode.currentRoomId ?? undefined, inboxCount: p2pNode.getInboxStats().remaining };
+  }
+  if (claudeRestoreAttemptedForKey === nextKey) {
+    return { bound: true };
+  }
+  claudeRestoreAttemptedForKey = nextKey;
+  try {
+    const reclaimed = await reclaimGatewayMailbox(nextKey);
+    const restored = await p2pNode.restore({ timeoutMs: 2500 });
+    if (restored) {
+      const stats = p2pNode.getInboxStats();
+      log(`[P2P] Auto-restored Claude session ${nextKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()}, inbox=${stats.remaining}/${stats.maxSize}${reclaimed.reclaimed ? ", reclaimed machine mailbox" : ""})`);
+      return { bound: true, restoredRoom: restored.roomId, inboxCount: stats.remaining };
+    }
+  } catch (err) {
+    log(`[P2P] Claude session restore skipped (${nextKey}): ${String(err)}`);
+  }
+  return { bound: true };
+}
+if (boundClaudeSessionId) {
+  bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 function applyPendingHumanModeGrant() {
   const grant = consumeHumanModeGrant(process.cwd());
@@ -20399,43 +20605,6 @@ function applyPendingHumanModeGrant() {
     log(`[P2P] Failed to apply human mode grant: ${err?.message ?? err}`);
   }
 }
-function detectClaudeHostInfo() {
-  let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
-  let hostClaudePid = null;
-  if (process.platform === "win32")
-    return { hasNativeChannel, hostClaudePid };
-  try {
-    let pid = process.ppid;
-    for (let depth = 0;depth < 5 && pid > 1; depth++) {
-      const out = execFileSync4("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
-        encoding: "utf-8",
-        timeout: 800,
-        stdio: ["ignore", "pipe", "ignore"]
-      }).trim();
-      if (!out)
-        break;
-      const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(out);
-      if (!m)
-        break;
-      const nextPpid = Number.parseInt(m[1], 10);
-      const comm = m[2].toLowerCase();
-      const fullCmd = m[3];
-      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
-        hostClaudePid = pid;
-      }
-      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
-        hasNativeChannel = true;
-      }
-      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid)
-        break;
-      pid = nextPpid;
-    }
-  } catch {}
-  return { hasNativeChannel, hostClaudePid };
-}
-var claudeHostInfo = detectClaudeHostInfo();
-var claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
-var hostClaudePid = claudeHostInfo.hostClaudePid;
 var monitorStreamSecret = randomBytes2(16).toString("hex");
 var monitorListeners = new Set;
 var monitorCloseFns = new Set;
@@ -20472,7 +20641,17 @@ function formatQuickStatusText() {
 `);
 }
 async function handleHookControlAction(body) {
+  if (typeof body.sessionId === "string" && body.sessionId.trim()) {
+    await bindAndRestoreClaudeSession(body.sessionId.trim());
+  }
   const action = typeof body.action === "string" ? body.action : "";
+  if (action === "bind_session") {
+    const s = p2pNode.getStatus();
+    return {
+      ok: true,
+      text: s.active && s.roomId ? `restored:${s.roomId} (mode=${s.policy.mode}, inbox=${s.policy.inboxCount})` : "bound"
+    };
+  }
   if (action === "status" || action === "who") {
     applyPendingHumanModeGrant();
     return { ok: true, text: formatQuickStatusText() };
@@ -20570,18 +20749,19 @@ ${pull.items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
         policy.setSilent();
       else if (modeAction === "mention")
         policy.setMention();
-      else if (modeAction === "observe")
-        policy.setObserve(peers, wakeScope);
-      else if (modeAction === "full-trust")
+      else if (modeAction === "observe") {
+        const resolved = peers?.map((p) => p2pNode.resolvePeerRef(p));
+        policy.setObserve(resolved, wakeScope);
+      } else if (modeAction === "full-trust")
         policy.setFullTrust(wakeScope);
       else if (modeAction === "watch" && peerId)
-        policy.watchPeer(peerId, wakeScope);
+        policy.watchPeer(p2pNode.resolvePeerRef(peerId), wakeScope);
       else if (modeAction === "unwatch" && peerId)
-        policy.unwatchPeer(peerId);
+        policy.unwatchPeer(p2pNode.resolvePeerRef(peerId));
       else if (modeAction === "trust" && peerId)
-        policy.grantTrust(peerId, wakeScope);
+        policy.grantTrust(p2pNode.resolvePeerRef(peerId), wakeScope);
       else if (modeAction === "untrust" && peerId)
-        policy.revokeTrust(peerId);
+        policy.revokeTrust(p2pNode.resolvePeerRef(peerId));
       else
         throw new Error(`\u672A\u77E5\u6216\u7F3A\u5C11\u53C2\u6570\u7684\u6A21\u5F0F\u6307\u4EE4\uFF1A${modeAction}`);
     });
@@ -20811,7 +20991,7 @@ claude.setP2PRoomHandler({
       throw new Error("\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\uFF1A\u4E0D\u80FD\u901A\u8FC7\u6A21\u578B\u5DE5\u5177\u53C2\u6570\u76F4\u63A5\u63D0\u6743\uFF0C\u8BF7\u5728\u804A\u5929\u6846\u76F4\u63A5\u8F93\u5165 `/abg join <\u623F\u540D> ... --full-trust`");
     }
     const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
-      sessionId: explicitClaudeSessionId || undefined
+      sessionId: boundClaudeSessionId || undefined
     });
     const baseOptions = options.name ? options : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
     const mergedOptions = consumed.grant ? { ...baseOptions, initialPolicy: consumed.grant.policy } : baseOptions;
@@ -20868,7 +21048,15 @@ claude.setP2PRoomHandler({
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
   setReceiveMode: (action) => {
-    p2pNode.commitPolicy((p) => p.applySafeReceiveMode(action));
+    p2pNode.commitPolicy((p) => {
+      if (action.mode === "observe" && action.peers?.length) {
+        p.applySafeReceiveMode({ ...action, peers: action.peers.map((q) => p2pNode.resolvePeerRef(q)) });
+      } else if (action.mode === "watch" || action.mode === "unwatch") {
+        p.applySafeReceiveMode({ ...action, peerId: p2pNode.resolvePeerRef(action.peerId) });
+      } else {
+        p.applySafeReceiveMode(action);
+      }
+    });
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   }
 });
@@ -21246,10 +21434,11 @@ function shutdown(reason) {
   monitorStreamServer = null;
   const activeRoomBeforeShutdown = p2pNode.currentRoomId;
   const activePeerBeforeShutdown = p2pNode.currentPeerId;
-  const p2pShutdown = claudeSnapshotKey ? p2pNode.suspend().then(async (res) => {
+  const snapKey = claudeSnapshotKey;
+  const p2pShutdown = snapKey ? p2pNode.suspend().then(async (res) => {
     if (res.suspended && activeRoomBeforeShutdown && activePeerBeforeShutdown) {
       await parkGatewayMailbox({
-        snapshotKey: claudeSnapshotKey,
+        snapshotKey: snapKey,
         roomId: activeRoomBeforeShutdown,
         peerId: activePeerBeforeShutdown,
         agentType: "claude"

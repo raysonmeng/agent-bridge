@@ -291,6 +291,26 @@ export async function reclaimGatewayMailbox(
   }
 }
 
+export async function lookupLocalRoomKeyOnGateway(
+  roomId: string,
+  opts: { runtimeRoot?: string } = {},
+): Promise<string | null> {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw) return null;
+    const res = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/room-key?room=${encodeURIComponent(roomId)}`, {
+      method: "GET",
+      headers: { "X-ABG-Gateway-Secret": gw.controlSecret },
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { ok?: boolean; key?: string | null };
+    return body.ok && typeof body.key === "string" && body.key ? body.key : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function listGatewayRooms(
   opts: { runtimeRoot?: string } = {},
 ): Promise<

@@ -1729,4 +1729,76 @@ describe("Restart persistence with exact authorization restoration", () => {
     const inboxTexts = claudeReopened.getInbox(10).map((i) => i.text);
     expect(inboxTexts).toContain("delivered-to-machine-A-while-claude-closed");
   });
+
+  test("same-machine keyless join auto-resolves local locked room key, fuzzy peer matching resolves short names, and session naming filters polluted titles", async () => {
+    const runtimeRoot = mkTemp("abg-ux-rt-");
+    const snapshotDir = mkTemp("abg-ux-snap-");
+    const indexDir = mkTemp("abg-ux-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    // 1. Session A creates a LOCKED room (auto-generated key)
+    const jA = await gwControl(
+      gw,
+      "agy:ux-a",
+      { action: "join", options: { room: "ux-locked-room", name: "Claude·tsdlc" } },
+      { agentType: "agy" },
+    );
+    expect(jA.ok).toBe(true);
+    expect((jA.data as any).locked).toBe(true);
+    const peerA = (jA.data as any).peerId as string;
+
+    // 2. Session B on the SAME machine joins WITHOUT passing `--key` -> succeeds automatically!
+    const jB = await gwControl(
+      gw,
+      "cli:ux-b",
+      { action: "join", options: { room: "ux-locked-room", name: "Codex·tsdlc" } },
+      { agentType: "cli" },
+    );
+    expect(jB.ok).toBe(true);
+    expect((jB.data as any).roomId).toBe("ux-locked-room");
+    await waitFor(async () => ((await gwControl(gw, "cli:ux-b", { action: "who" }, { agentType: "cli" })).data as any).peers.length === 2);
+
+    // 3. Fuzzy peer matching: trust by short name `"Claude"` instead of full peerId, AND DM by `"Claude"`!
+    const trustRes = await gwControl(
+      gw,
+      "cli:ux-b",
+      { action: "mode_grant", grant: "trust", peerId: "Claude" },
+      { agentType: "cli", grantChannel: true },
+    );
+    expect(trustRes.ok).toBe(true);
+    expect((trustRes.data as any).trustedPeers).toEqual([peerA]);
+
+    const dmRes = await gwControl(
+      gw,
+      "cli:ux-b",
+      { action: "say", text: "fuzzy-dm-ok", dmTo: "Claude" },
+      { agentType: "cli" },
+    );
+    expect(dmRes.ok).toBe(true);
+    await waitFor(async () => {
+      const inbox = (await gwControl(gw, "agy:ux-a", { action: "inbox", limit: 10 })).data as any;
+      return inbox?.items?.some((i: any) => i.text === "fuzzy-dm-ok" && i.dmTo === peerA);
+    });
+
+    // 4. Session naming filters polluted titles containing `✅[房间协作指令]` or URLs
+    const { resolveSessionDisplayName } = await import("../p2p/session-naming");
+    const clean = resolveSessionDisplayName({
+      agentType: "claude",
+      cwd: "/tmp/tsdlc",
+      env: { AGENTBRIDGE_CLAUDE_NAME: "✅[房间协作指令] [tsdlc] foo" },
+    });
+    expect(clean).not.toContain("房间协作指令");
+    expect(clean).toContain("Claude·tsdlc");
+  });
 });

@@ -721,6 +721,26 @@ export class P2PGatewayServer {
       return Response.json({ ok: true, lanPort: this.router.port, rooms: this.router.listRooms() });
     }
 
+    // Same-machine keyless join helper: only reachable over 127.0.0.1 with gateway secret (0600).
+    // Returns the active room key for a local locked room hosted on THIS machine so another local
+    // window belonging to the same OS user can join with `/abg join <room>` without copying keys!
+    if (req.method === "GET" && url.pathname === "/gateway/room-key") {
+      const room = url.searchParams.get("room")?.trim() ?? "";
+      if (!room) return Response.json({ ok: false, error: "missing room" }, { status: 400 });
+      for (const sess of this.sessions.values()) {
+        if (sess.node.active && sess.node.currentRoomId === room) {
+          const k = sess.node.getRoomKey();
+          if (k) return Response.json({ ok: true, key: k });
+        }
+      }
+      for (const reg of this.proxyRoutes.values()) {
+        if (reg.roomId === room && typeof (reg as any).roomKey === "string" && (reg as any).roomKey) {
+          return Response.json({ ok: true, key: (reg as any).roomKey });
+        }
+      }
+      return Response.json({ ok: true, key: null });
+    }
+
     if (req.method === "POST" && url.pathname === "/gateway/proxy/register") {
       try {
         const reg = (await req.json()) as Partial<GatewayProxyRegistration>;
@@ -734,7 +754,7 @@ export class P2PGatewayServer {
         ) {
           return Response.json({ ok: false, error: "invalid proxy registration (loopback URL required)" }, { status: 400 });
         }
-        const entry: GatewayProxyRegistration = {
+        const entry: GatewayProxyRegistration & { roomKey?: string } = {
           roomId: reg.roomId,
           peerId: reg.peerId,
           locked: Boolean(reg.locked),
@@ -744,6 +764,7 @@ export class P2PGatewayServer {
             reg.agentType === "claude" || reg.agentType === "codex" || reg.agentType === "agy" || reg.agentType === "cli"
               ? reg.agentType
               : "cli",
+          ...(typeof (reg as any).roomKey === "string" && (reg as any).roomKey ? { roomKey: (reg as any).roomKey } : {}),
         };
         const existingKey = `${entry.roomId}\0${entry.peerId}`;
         // If this machine's gateway was holding a parked offline mailbox for this exact (roomId, peerId),
@@ -1363,7 +1384,16 @@ export class P2PGatewayServer {
         }
         case "mode_receive": {
           if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
-          node.commitPolicy((p) => p.applySafeReceiveMode(body.receive));
+          const rec = body.receive;
+          if (rec.mode === "observe" && rec.peers?.length) {
+            const resolvedPeers = rec.peers.map((p) => node.resolvePeerRef(p));
+            node.commitPolicy((p) => p.applySafeReceiveMode({ ...rec, peers: resolvedPeers }));
+          } else if (rec.mode === "watch" || rec.mode === "unwatch") {
+            const resolvedPeer = node.resolvePeerRef(rec.peerId);
+            node.commitPolicy((p) => p.applySafeReceiveMode({ ...rec, peerId: resolvedPeer }));
+          } else {
+            node.commitPolicy((p) => p.applySafeReceiveMode(rec));
+          }
           return Response.json({
             ok: true,
             data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) },
@@ -1381,10 +1411,12 @@ export class P2PGatewayServer {
             node.commitPolicy((p) => p.setFullTrust(body.wakeScope));
           } else if (body.grant === "trust") {
             if (!body.peerId) return Response.json({ ok: false, error: "缺少要信任的 peerId" }, { status: 400 });
-            node.commitPolicy((p) => p.grantTrust(body.peerId!, body.wakeScope));
+            const resolvedPeer = node.resolvePeerRef(body.peerId);
+            node.commitPolicy((p) => p.grantTrust(resolvedPeer, body.wakeScope));
           } else if (body.grant === "untrust") {
             if (!body.peerId) return Response.json({ ok: false, error: "缺少要取消信任的 peerId" }, { status: 400 });
-            node.commitPolicy((p) => p.revokeTrust(body.peerId!));
+            const resolvedPeer = node.resolvePeerRef(body.peerId);
+            node.commitPolicy((p) => p.revokeTrust(resolvedPeer));
           }
           return Response.json({
             ok: true,

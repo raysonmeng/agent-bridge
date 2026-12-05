@@ -154,16 +154,72 @@ claude.setRoomMessageSender(async (text: string, mentions?: string[]) => {
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
 
+// Detect whether the hosting Claude Code process was launched with MCP push channels enabled
+// (`abg claude` / shell wrapper sets AGENTBRIDGE_CLAUDE_CHANNEL=1 and passes --dangerously-load-development-channels),
+// capture the hosting `claude` ancestor PID, and also parse `--resume <uuid>` from its argv
+// so resumed Claude windows immediately know their exact session ID even BEFORE hooks fire!
+function detectClaudeHostInfo(): {
+  hasNativeChannel: boolean;
+  hostClaudePid: number | null;
+  resumedSessionId: string | null;
+} {
+  let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
+  let hostClaudePid: number | null = null;
+  let resumedSessionId: string | null = null;
+  if (process.platform === "win32") return { hasNativeChannel, hostClaudePid, resumedSessionId };
+  try {
+    let pid = process.ppid;
+    for (let depth = 0; depth < 5 && pid > 1; depth++) {
+      const out = execFileSync("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 800,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (!out) break;
+      const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(out);
+      if (!m) break;
+      const nextPpid = Number.parseInt(m[1]!, 10);
+      const comm = m[2]!.toLowerCase();
+      const fullCmd = m[3]!;
+      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
+        hostClaudePid = pid;
+      }
+      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
+        hasNativeChannel = true;
+      }
+      if (!resumedSessionId) {
+        const rm = /(?:^|\s)(?:--resume|-r)(?:\s+|=)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)/i.exec(fullCmd);
+        if (rm?.[1]) resumedSessionId = rm[1];
+      }
+      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
+      pid = nextPpid;
+    }
+  } catch {
+    /* ignore */
+  }
+  return { hasNativeChannel, hostClaudePid, resumedSessionId };
+}
+
+const claudeHostInfo = detectClaudeHostInfo();
+const claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
+const hostClaudePid = claudeHostInfo.hostClaudePid;
+
 // Session-scoped P2P room node (Contracts #1 & #3):
 // Completely decoupled from daemonClient/daemonDisabled so Claude sessions can join,
 // host, invite, chat, and leave P2P rooms even without Codex or a running daemon.
 // Routes through the machine's single-port P2P gateway (loopback proxy) so Claude
 // never opens a per-session external LAN port.
-// When an explicit Claude session ID is available in env, persist & auto-restore
-// room membership + exact authorization across restarts without leaking across sessions.
-const explicitClaudeSessionId =
-  process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || "";
-const claudeSnapshotKey = explicitClaudeSessionId ? `claude:${explicitClaudeSessionId}` : undefined;
+// Session ID sources (in priority order):
+//   1. Explicit env (`AGENTBRIDGE_CLAUDE_SESSION_ID` / `CLAUDE_SESSION_ID`)
+//   2. Ancestor `claude --resume <uuid>` argv (instant restore on startup!)
+//   3. Dynamic binding from `SessionStart` / `UserPromptSubmit` hook (`POST /control { action: "bind_session", sessionId }`)
+let boundClaudeSessionId =
+  process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() ||
+  process.env.CLAUDE_SESSION_ID?.trim() ||
+  claudeHostInfo.resumedSessionId ||
+  "";
+let claudeSnapshotKey: string | undefined = boundClaudeSessionId ? `claude:${boundClaudeSessionId}` : undefined;
+let claudeRestoreAttemptedForKey = "";
 
 const p2pNode = new P2PRoomNode({
   agentType: "claude",
@@ -173,23 +229,46 @@ const p2pNode = new P2PRoomNode({
   log: (msg) => log(`[P2P] ${msg}`),
 });
 
-if (claudeSnapshotKey) {
-  void (async () => {
-    try {
-      // If this machine's 18765 gateway was holding an offline mailbox while the Claude window was closed,
-      // reclaim it first so every message received while offline is flushed to the snapshot on disk!
-      const reclaimed = await reclaimGatewayMailbox(claudeSnapshotKey);
-      const restored = await p2pNode.restore({ timeoutMs: 2_500 });
-      if (restored) {
-        const stats = p2pNode.getInboxStats();
-        log(
-          `[P2P] Auto-restored Claude session ${claudeSnapshotKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()}, inbox=${stats.remaining}/${stats.maxSize}${reclaimed.reclaimed ? ", reclaimed machine mailbox" : ""})`,
-        );
-      }
-    } catch (err) {
-      log(`[P2P] Claude session restore skipped: ${String(err)}`);
+async function bindAndRestoreClaudeSession(sessionId: string): Promise<{ bound: boolean; restoredRoom?: string; inboxCount?: number }> {
+  const clean = sessionId.trim();
+  if (!clean) return { bound: false };
+  const nextKey = `claude:${clean}`;
+  const changed = nextKey !== claudeSnapshotKey;
+  boundClaudeSessionId = clean;
+  claudeSnapshotKey = nextKey;
+  p2pNode.setSnapshotKey(nextKey);
+
+  // If already active in a room, persisting under the newly bound session key is all we need
+  if (p2pNode.active) {
+    if (changed) {
+      log(`[P2P] Bound active Claude room "${p2pNode.currentRoomId}" to session ${nextKey} (persisted for resume)`);
     }
-  })();
+    return { bound: true, restoredRoom: p2pNode.currentRoomId ?? undefined, inboxCount: p2pNode.getInboxStats().remaining };
+  }
+
+  if (claudeRestoreAttemptedForKey === nextKey) {
+    return { bound: true };
+  }
+  claudeRestoreAttemptedForKey = nextKey;
+
+  try {
+    const reclaimed = await reclaimGatewayMailbox(nextKey);
+    const restored = await p2pNode.restore({ timeoutMs: 2_500 });
+    if (restored) {
+      const stats = p2pNode.getInboxStats();
+      log(
+        `[P2P] Auto-restored Claude session ${nextKey} into room "${restored.roomId}" (mode=${p2pNode.policy.getMode()}, inbox=${stats.remaining}/${stats.maxSize}${reclaimed.reclaimed ? ", reclaimed machine mailbox" : ""})`,
+      );
+      return { bound: true, restoredRoom: restored.roomId, inboxCount: stats.remaining };
+    }
+  } catch (err) {
+    log(`[P2P] Claude session restore skipped (${nextKey}): ${String(err)}`);
+  }
+  return { bound: true };
+}
+
+if (boundClaudeSessionId) {
+  void bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 
 function applyPendingHumanModeGrant(): void {
@@ -221,46 +300,6 @@ function applyPendingHumanModeGrant(): void {
   }
 }
 
-// Detect whether the hosting Claude Code process was launched with MCP push channels enabled
-// (`abg claude` sets AGENTBRIDGE_CLAUDE_CHANNEL=1 and passes --dangerously-load-development-channels),
-// and capture the hosting `claude` ancestor PID so `UserPromptSubmit` hook can execute local
-// `/abg` commands directly in ~30ms without invoking the LLM!
-function detectClaudeHostInfo(): { hasNativeChannel: boolean; hostClaudePid: number | null } {
-  let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
-  let hostClaudePid: number | null = null;
-  if (process.platform === "win32") return { hasNativeChannel, hostClaudePid };
-  try {
-    let pid = process.ppid;
-    for (let depth = 0; depth < 5 && pid > 1; depth++) {
-      const out = execFileSync("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
-        encoding: "utf-8",
-        timeout: 800,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      if (!out) break;
-      const m = /^(\d+)\s+(\S+)\s+(.*)$/.exec(out);
-      if (!m) break;
-      const nextPpid = Number.parseInt(m[1]!, 10);
-      const comm = m[2]!.toLowerCase();
-      const fullCmd = m[3]!;
-      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
-        hostClaudePid = pid;
-      }
-      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
-        hasNativeChannel = true;
-      }
-      if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
-      pid = nextPpid;
-    }
-  } catch {
-    /* ignore */
-  }
-  return { hasNativeChannel, hostClaudePid };
-}
-
-const claudeHostInfo = detectClaudeHostInfo();
-const claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
-const hostClaudePid = claudeHostInfo.hostClaudePid;
 const monitorStreamSecret = randomBytes(16).toString("hex");
 const monitorListeners = new Set<(line: string) => void>();
 const monitorCloseFns = new Set<() => void>();
@@ -292,7 +331,21 @@ function formatQuickStatusText(): string {
 }
 
 async function handleHookControlAction(body: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
+  // Always opportunistically bind the Claude session_id passed by hooks (`SessionStart` / `UserPromptSubmit`)
+  // so every Claude conversation persists its room + auth across exits and `/resume`!
+  if (typeof body.sessionId === "string" && body.sessionId.trim()) {
+    await bindAndRestoreClaudeSession(body.sessionId.trim());
+  }
   const action = typeof body.action === "string" ? body.action : "";
+  if (action === "bind_session") {
+    const s = p2pNode.getStatus();
+    return {
+      ok: true,
+      text: s.active && s.roomId
+        ? `restored:${s.roomId} (mode=${s.policy.mode}, inbox=${s.policy.inboxCount})`
+        : "bound",
+    };
+  }
   if (action === "status" || action === "who") {
     applyPendingHumanModeGrant();
     return { ok: true, text: formatQuickStatusText() };
@@ -382,12 +435,14 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent") policy.setSilent();
       else if (modeAction === "mention") policy.setMention();
-      else if (modeAction === "observe") policy.setObserve(peers, wakeScope);
-      else if (modeAction === "full-trust") policy.setFullTrust(wakeScope);
-      else if (modeAction === "watch" && peerId) policy.watchPeer(peerId, wakeScope);
-      else if (modeAction === "unwatch" && peerId) policy.unwatchPeer(peerId);
-      else if (modeAction === "trust" && peerId) policy.grantTrust(peerId, wakeScope);
-      else if (modeAction === "untrust" && peerId) policy.revokeTrust(peerId);
+      else if (modeAction === "observe") {
+        const resolved = peers?.map((p) => p2pNode.resolvePeerRef(p));
+        policy.setObserve(resolved, wakeScope);
+      } else if (modeAction === "full-trust") policy.setFullTrust(wakeScope);
+      else if (modeAction === "watch" && peerId) policy.watchPeer(p2pNode.resolvePeerRef(peerId), wakeScope);
+      else if (modeAction === "unwatch" && peerId) policy.unwatchPeer(p2pNode.resolvePeerRef(peerId));
+      else if (modeAction === "trust" && peerId) policy.grantTrust(p2pNode.resolvePeerRef(peerId), wakeScope);
+      else if (modeAction === "untrust" && peerId) policy.revokeTrust(p2pNode.resolvePeerRef(peerId));
       else throw new Error(`未知或缺少参数的模式指令：${modeAction}`);
     });
     log(`[P2P] Hook instant mode change: ${modeAction}${peerId ? ` (${peerId})` : peers?.length ? ` (${peers.join(",")})` : ""}${wakeScope ? ` [${wakeScope}]` : ""}`);
@@ -642,7 +697,7 @@ claude.setP2PRoomHandler({
       throw new Error("安全策略拒绝：不能通过模型工具参数直接提权，请在聊天框直接输入 `/abg join <房名> ... --full-trust`");
     }
     const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
-      sessionId: explicitClaudeSessionId || undefined,
+      sessionId: boundClaudeSessionId || undefined,
     });
     const baseOptions = options.name
       ? options
@@ -701,7 +756,15 @@ claude.setP2PRoomHandler({
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
   setReceiveMode: (action) => {
-    p2pNode.commitPolicy((p) => p.applySafeReceiveMode(action));
+    p2pNode.commitPolicy((p) => {
+      if (action.mode === "observe" && action.peers?.length) {
+        p.applySafeReceiveMode({ ...action, peers: action.peers.map((q) => p2pNode.resolvePeerRef(q)) });
+      } else if (action.mode === "watch" || action.mode === "unwatch") {
+        p.applySafeReceiveMode({ ...action, peerId: p2pNode.resolvePeerRef(action.peerId) });
+      } else {
+        p.applySafeReceiveMode(action);
+      }
+    });
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
 });
@@ -1250,11 +1313,12 @@ function shutdown(reason: string) {
   // mailbox so remote peers can deliver directly to THIS machine while the Claude window is closed!
   const activeRoomBeforeShutdown = p2pNode.currentRoomId;
   const activePeerBeforeShutdown = p2pNode.currentPeerId;
-  const p2pShutdown = claudeSnapshotKey
+  const snapKey = claudeSnapshotKey;
+  const p2pShutdown = snapKey
     ? p2pNode.suspend().then(async (res) => {
         if (res.suspended && activeRoomBeforeShutdown && activePeerBeforeShutdown) {
           await parkGatewayMailbox({
-            snapshotKey: claudeSnapshotKey,
+            snapshotKey: snapKey,
             roomId: activeRoomBeforeShutdown,
             peerId: activePeerBeforeShutdown,
             agentType: "claude",

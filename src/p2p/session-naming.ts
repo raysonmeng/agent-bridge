@@ -5,13 +5,16 @@ import { basename, join } from "node:path";
 import { sanitizeInline, type P2PAgentType } from "./protocol";
 
 const COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+const POLLUTED_TITLE_RE = /(?:📨|✅|\[房间|\[p2p|房间消息|房间协作指令|<channel\b|<task-notification\b|Operation stopped by hook)/i;
 
 function compactSlug(raw: string, maxLen = 18): string {
   const cleaned = sanitizeInline(raw, 80)
     .replace(/^["'「『（(]+|["'」』）)]+$/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  if (!cleaned || COMMAND_TITLE_RE.test(cleaned)) return "";
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned)) return "";
+  // Drop sentence-like prompt dumps (URLs, colons + long prose) so names stay short & crisp
+  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48) return "";
   const chars = Array.from(cleaned);
   return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "…";
 }
