@@ -154,19 +154,24 @@ claude.setRoomMessageSender(async (text: string, mentions?: string[]) => {
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
 
-// Detect whether the hosting Claude Code process was launched with MCP push channels enabled
-// (`abg claude` / shell wrapper sets AGENTBRIDGE_CLAUDE_CHANNEL=1 and passes --dangerously-load-development-channels),
-// capture the hosting `claude` ancestor PID, and also parse `--resume <uuid>` from its argv
-// so resumed Claude windows immediately know their exact session ID even BEFORE hooks fire!
+// Detect whether the hosting Claude Code process was launched with MCP push channels enabled.
+// IMPORTANT: Plain `--channels=plugin:agentbridge@agentbridge` is SILENTLY REJECTED by Claude Code's
+// official channels allowlist unless `agentbridge` is explicitly allowlisted in enterprise managed settings
+// (`plugin ... is not on the approved channels allowlist (use --dangerously-load-development-channels for local dev)`).
+// Therefore ONLY `--dangerously-load-development-channels` (or explicit AGENTBRIDGE_CLAUDE_CHANNEL=1)
+// counts as verified native push! Sessions launched with `--channels=plugin:agentbridge@agentbridge`
+// are flagged `usedUnapprovedChannelsFlag=true` so we emit a clear warning and fall back to Monitor.
 function detectClaudeHostInfo(): {
   hasNativeChannel: boolean;
+  usedUnapprovedChannelsFlag: boolean;
   hostClaudePid: number | null;
   resumedSessionId: string | null;
 } {
   let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
+  let usedUnapprovedChannelsFlag = false;
   let hostClaudePid: number | null = null;
   let resumedSessionId: string | null = null;
-  if (process.platform === "win32") return { hasNativeChannel, hostClaudePid, resumedSessionId };
+  if (process.platform === "win32") return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
   try {
     let pid = process.ppid;
     for (let depth = 0; depth < 5 && pid > 1; depth++) {
@@ -184,8 +189,10 @@ function detectClaudeHostInfo(): {
       if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
         hostClaudePid = pid;
       }
-      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
+      if (fullCmd.includes("--dangerously-load-development-channels")) {
         hasNativeChannel = true;
+      } else if (/\s--channels(?:\s|=)/.test(fullCmd)) {
+        usedUnapprovedChannelsFlag = true;
       }
       if (!resumedSessionId) {
         const rm = /(?:^|\s)(?:--resume|-r)(?:\s+|=)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)/i.exec(fullCmd);
@@ -197,11 +204,12 @@ function detectClaudeHostInfo(): {
   } catch {
     /* ignore */
   }
-  return { hasNativeChannel, hostClaudePid, resumedSessionId };
+  return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
 }
 
 const claudeHostInfo = detectClaudeHostInfo();
 const claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
+const claudeUsedUnapprovedChannels = claudeHostInfo.usedUnapprovedChannelsFlag && !claudeHasNativeChannel;
 const hostClaudePid = claudeHostInfo.hostClaudePid;
 
 // Session-scoped P2P room node (Contracts #1 & #3):
@@ -317,6 +325,15 @@ function formatQuickStatusText(): string {
     `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
     `本会话：${s.displayName} (${s.peerId})`,
     `授权模式：${formatModeSummary(p2pNode.policy)}`,
+    ...(claudeUsedUnapprovedChannels
+      ? [
+          "⚠️ 推送通道告警：当前窗口使用 `--channels` 启动，Claude Code 官方白名单会静默拒收 agentbridge 推送！请改用 `--dangerously-load-development-channels plugin:agentbridge@agentbridge` 启动（或使用 Monitor 兜底）。",
+        ]
+      : !claudeHasNativeChannel && monitorListeners.size === 0
+        ? [
+            "⚠️ 当前窗口未启用原生通道推送且未挂载 Monitor（消息仅存 inbox 不会主动唤醒）。请使用 `--dangerously-load-development-channels plugin:agentbridge@agentbridge` 启动。",
+          ]
+        : []),
     `在线成员（${s.peers.length}）：`,
     ...s.peers.map((p) => {
       const tags: string[] = [p.agentType];
@@ -748,8 +765,11 @@ claude.setP2PRoomHandler({
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
       const { port, secret } = ensureMonitorStreamServer();
+      const reasonPrefix = claudeUsedUnapprovedChannels
+        ? "｜⚠️ 当前窗口使用了 `--channels` 启动，Claude Code 官方白名单会静默拒收本地插件推送！请把启动参数改为 `--dangerously-load-development-channels plugin:agentbridge@agentbridge`（本窗口已自动启用 Monitor 兜底监听）：\n"
+        : "｜⚠️ 当前窗口启动时未带原生通道参数，已自动启用兜底监听。下次开新终端只要装过 `node skills/abg/scripts/install.mjs`（自动写入 shell `claude` 包装，无感带通道参数）就会走原生直推、彻底告别 Monitor！\n";
       monitorHint =
-        `｜⚠️ 当前窗口启动时未带原生通道参数，已自动启用兜底监听。下次开新终端只要装过 \`node skills/abg/scripts/install.mjs\`（自动写入 shell \`claude\` 包装，无感带通道参数）就会走原生直推、彻底告别 Monitor！\n` +
+        `${reasonPrefix}` +
         `请立即调用内置 Monitor 工具开启当前窗口实时唤醒（最长 30m）：\n` +
         `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
     }

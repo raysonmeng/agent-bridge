@@ -16091,10 +16091,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("6240c17", "source"),
+  commit: defineString("1a31b8c", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("dbee593c0987", "source")
+  codeHash: defineString("770f03ef2a5e", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -21039,10 +21039,11 @@ claude.setRoomMessageSender(async (text, mentions) => {
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
 function detectClaudeHostInfo() {
   let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
+  let usedUnapprovedChannelsFlag = false;
   let hostClaudePid = null;
   let resumedSessionId = null;
   if (process.platform === "win32")
-    return { hasNativeChannel, hostClaudePid, resumedSessionId };
+    return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
   try {
     let pid = process.ppid;
     for (let depth = 0;depth < 5 && pid > 1; depth++) {
@@ -21062,8 +21063,10 @@ function detectClaudeHostInfo() {
       if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
         hostClaudePid = pid;
       }
-      if (fullCmd.includes("--dangerously-load-development-channels") || /\s--channels(?:\s|=)/.test(fullCmd)) {
+      if (fullCmd.includes("--dangerously-load-development-channels")) {
         hasNativeChannel = true;
+      } else if (/\s--channels(?:\s|=)/.test(fullCmd)) {
+        usedUnapprovedChannelsFlag = true;
       }
       if (!resumedSessionId) {
         const rm = /(?:^|\s)(?:--resume|-r)(?:\s+|=)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)/i.exec(fullCmd);
@@ -21075,10 +21078,11 @@ function detectClaudeHostInfo() {
       pid = nextPpid;
     }
   } catch {}
-  return { hasNativeChannel, hostClaudePid, resumedSessionId };
+  return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
 }
 var claudeHostInfo = detectClaudeHostInfo();
 var claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
+var claudeUsedUnapprovedChannels = claudeHostInfo.usedUnapprovedChannelsFlag && !claudeHasNativeChannel;
 var hostClaudePid = claudeHostInfo.hostClaudePid;
 var boundClaudeSessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || claudeHostInfo.resumedSessionId || "";
 var claudeSnapshotKey = boundClaudeSessionId ? `claude:${boundClaudeSessionId}` : undefined;
@@ -21170,6 +21174,11 @@ function formatQuickStatusText() {
     `\uD83D\uDCE1 \u623F\u95F4\uFF1A${s.roomId}\uFF08${s.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00"}\uFF09`,
     `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})`,
     `\u6388\u6743\u6A21\u5F0F\uFF1A${formatModeSummary(p2pNode.policy)}`,
+    ...claudeUsedUnapprovedChannels ? [
+      "\u26A0\uFE0F \u63A8\u9001\u901A\u9053\u544A\u8B66\uFF1A\u5F53\u524D\u7A97\u53E3\u4F7F\u7528 `--channels` \u542F\u52A8\uFF0CClaude Code \u5B98\u65B9\u767D\u540D\u5355\u4F1A\u9759\u9ED8\u62D2\u6536 agentbridge \u63A8\u9001\uFF01\u8BF7\u6539\u7528 `--dangerously-load-development-channels plugin:agentbridge@agentbridge` \u542F\u52A8\uFF08\u6216\u4F7F\u7528 Monitor \u515C\u5E95\uFF09\u3002"
+    ] : !claudeHasNativeChannel && monitorListeners.size === 0 ? [
+      "\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u672A\u542F\u7528\u539F\u751F\u901A\u9053\u63A8\u9001\u4E14\u672A\u6302\u8F7D Monitor\uFF08\u6D88\u606F\u4EC5\u5B58 inbox \u4E0D\u4F1A\u4E3B\u52A8\u5524\u9192\uFF09\u3002\u8BF7\u4F7F\u7528 `--dangerously-load-development-channels plugin:agentbridge@agentbridge` \u542F\u52A8\u3002"
+    ] : [],
     `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`,
     ...s.peers.map((p) => {
       const tags = [p.agentType];
@@ -21597,8 +21606,8 @@ claude.setP2PRoomHandler({
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
       const { port, secret } = ensureMonitorStreamServer();
-      monitorHint = `\uFF5C\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u542F\u52A8\u65F6\u672A\u5E26\u539F\u751F\u901A\u9053\u53C2\u6570\uFF0C\u5DF2\u81EA\u52A8\u542F\u7528\u515C\u5E95\u76D1\u542C\u3002\u4E0B\u6B21\u5F00\u65B0\u7EC8\u7AEF\u53EA\u8981\u88C5\u8FC7 \`node skills/abg/scripts/install.mjs\`\uFF08\u81EA\u52A8\u5199\u5165 shell \`claude\` \u5305\u88C5\uFF0C\u65E0\u611F\u5E26\u901A\u9053\u53C2\u6570\uFF09\u5C31\u4F1A\u8D70\u539F\u751F\u76F4\u63A8\u3001\u5F7B\u5E95\u544A\u522B Monitor\uFF01
-` + `\u8BF7\u7ACB\u5373\u8C03\u7528\u5185\u7F6E Monitor \u5DE5\u5177\u5F00\u542F\u5F53\u524D\u7A97\u53E3\u5B9E\u65F6\u5524\u9192\uFF08\u6700\u957F 30m\uFF09\uFF1A
+      const reasonPrefix = claudeUsedUnapprovedChannels ? "\uFF5C\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u4F7F\u7528\u4E86 `--channels` \u542F\u52A8\uFF0CClaude Code \u5B98\u65B9\u767D\u540D\u5355\u4F1A\u9759\u9ED8\u62D2\u6536\u672C\u5730\u63D2\u4EF6\u63A8\u9001\uFF01\u8BF7\u628A\u542F\u52A8\u53C2\u6570\u6539\u4E3A `--dangerously-load-development-channels plugin:agentbridge@agentbridge`\uFF08\u672C\u7A97\u53E3\u5DF2\u81EA\u52A8\u542F\u7528 Monitor \u515C\u5E95\u76D1\u542C\uFF09\uFF1A\n" : "\uFF5C\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u542F\u52A8\u65F6\u672A\u5E26\u539F\u751F\u901A\u9053\u53C2\u6570\uFF0C\u5DF2\u81EA\u52A8\u542F\u7528\u515C\u5E95\u76D1\u542C\u3002\u4E0B\u6B21\u5F00\u65B0\u7EC8\u7AEF\u53EA\u8981\u88C5\u8FC7 `node skills/abg/scripts/install.mjs`\uFF08\u81EA\u52A8\u5199\u5165 shell `claude` \u5305\u88C5\uFF0C\u65E0\u611F\u5E26\u901A\u9053\u53C2\u6570\uFF09\u5C31\u4F1A\u8D70\u539F\u751F\u76F4\u63A8\u3001\u5F7B\u5E95\u544A\u522B Monitor\uFF01\n";
+      monitorHint = `${reasonPrefix}` + `\u8BF7\u7ACB\u5373\u8C03\u7528\u5185\u7F6E Monitor \u5DE5\u5177\u5F00\u542F\u5F53\u524D\u7A97\u53E3\u5B9E\u65F6\u5524\u9192\uFF08\u6700\u957F 30m\uFF09\uFF1A
 ` + `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
     }
     const extraParts = [consumed.warning, monitorHint].filter(Boolean);
