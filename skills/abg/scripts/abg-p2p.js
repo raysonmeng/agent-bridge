@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("1a31b8c", "source"),
+    commit: defineString("26f8931", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("770f03ef2a5e", "source")
+    codeHash: defineString("3dd1abfb0411", "source")
   });
 });
 
@@ -3507,8 +3507,31 @@ var init_max_permissions = __esm(() => {
 
 // src/cli/claude.ts
 import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync9 } from "fs";
+import { existsSync as existsSync9, readFileSync as readFileSync7 } from "fs";
 import { constants as osConstants } from "os";
+function isAgentBridgeChannelManagedAllowed() {
+  const managedPaths = process.platform === "darwin" ? ["/Library/Application Support/ClaudeCode/managed-settings.json"] : process.platform === "win32" ? ["C:\\Program Files\\ClaudeCode\\managed-settings.json"] : ["/etc/claude-code/managed-settings.json"];
+  for (const p of managedPaths) {
+    try {
+      if (!existsSync9(p))
+        continue;
+      const cfg = JSON.parse(readFileSync7(p, "utf-8"));
+      if (cfg.channelsEnabled === false)
+        continue;
+      if (!Array.isArray(cfg.allowedChannelPlugins))
+        continue;
+      const allowed = cfg.allowedChannelPlugins.some((entry) => {
+        if (typeof entry === "string") {
+          return entry === "agentbridge@agentbridge" || entry === "plugin:agentbridge@agentbridge" || entry === "agentbridge";
+        }
+        return entry && entry.plugin === "agentbridge" && (!entry.marketplace || entry.marketplace === "agentbridge");
+      });
+      if (allowed)
+        return true;
+    } catch {}
+  }
+  return false;
+}
 async function runClaude(args) {
   const originalEnv = { ...process.env };
   const envGuardResult = guardAgentBridgeEnv({
@@ -3550,11 +3573,13 @@ async function runClaude(args) {
   lifecycle.clearKilled();
   warnIfPluginCacheMissing();
   const channelEntry = `plugin:${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
+  const managedAllowed = isAgentBridgeChannelManagedAllowed();
+  const channelFlag = managedAllowed ? "--channels" : "--dangerously-load-development-channels";
   if (permissionPlan.inject) {
     console.error(`[agentbridge] running with ${CLAUDE_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
   }
   const fullArgs = [
-    "--dangerously-load-development-channels",
+    channelFlag,
     channelEntry,
     ...permissionPlan.inject ? [CLAUDE_MAX_PERMISSION_FLAG] : [],
     ...rest
@@ -3746,7 +3771,7 @@ var CODEX_BIN_ENV = "AGENTBRIDGE_CODEX_BIN";
 var init_codex_command = () => {};
 
 // src/agents-contract.ts
-import { existsSync as existsSync10, readFileSync as readFileSync7 } from "fs";
+import { existsSync as existsSync10, readFileSync as readFileSync8 } from "fs";
 import { join as join9 } from "path";
 function checkAgentsMdContract(cwd) {
   const path = join9(cwd, "AGENTS.md");
@@ -3754,7 +3779,7 @@ function checkAgentsMdContract(cwd) {
   let content = "";
   if (exists) {
     try {
-      content = readFileSync7(path, "utf-8");
+      content = readFileSync8(path, "utf-8");
     } catch {
       return {
         fresh: false,
@@ -3783,7 +3808,7 @@ var init_agents_contract = __esm(() => {
 });
 
 // src/wrapper-exit-observability.ts
-import { readFileSync as readFileSync8, readdirSync as readdirSync3, statSync as statSync5 } from "fs";
+import { readFileSync as readFileSync9, readdirSync as readdirSync3, statSync as statSync5 } from "fs";
 import { join as join10 } from "path";
 function discoverNativeChildPid(launcherPid, run) {
   try {
@@ -3794,7 +3819,7 @@ function discoverNativeChildPid(launcherPid, run) {
     return null;
   }
 }
-function readUnifiedTurnInProgress(paths, read = (p) => readFileSync8(p, "utf-8"), isPidAlive = defaultIsPidAlive) {
+function readUnifiedTurnInProgress(paths, read = (p) => readFileSync9(p, "utf-8"), isPidAlive = defaultIsPidAlive) {
   const record = readUnifiedDaemonRecord(paths, read);
   if (!record)
     return null;
@@ -3996,7 +4021,7 @@ var init_stderr_ring_buffer = __esm(() => {
 import {
   existsSync as existsSync12,
   readdirSync as readdirSync4,
-  readFileSync as readFileSync9
+  readFileSync as readFileSync10
 } from "fs";
 import { homedir as homedir3 } from "os";
 import { basename as basename4, join as join11 } from "path";
@@ -4008,7 +4033,7 @@ function codexHome(env = process.env) {
 }
 function readRawCurrentThread(stateDir) {
   try {
-    const parsed = JSON.parse(readFileSync9(stateDir.currentThreadFile, "utf-8"));
+    const parsed = JSON.parse(readFileSync10(stateDir.currentThreadFile, "utf-8"));
     if (parsed?.version === 1 && typeof parsed.threadId === "string" && parsed.threadId.length > 0 && (parsed.status === "pending" || parsed.status === "current") && typeof parsed.cwd === "string") {
       return parsed;
     }
@@ -4096,7 +4121,7 @@ import {
   writeSync,
   closeSync as closeSync3,
   writeFileSync as writeFileSync5,
-  readFileSync as readFileSync10,
+  readFileSync as readFileSync11,
   unlinkSync as unlinkSync6,
   existsSync as existsSync13,
   mkdirSync as mkdirSync6
@@ -4552,7 +4577,7 @@ function guardNoLiveManagedTui(stateDir, proxyUrl) {
 }
 function readTuiPid(stateDir) {
   try {
-    const raw = readFileSync10(stateDir.tuiPidFile, "utf-8").trim();
+    const raw = readFileSync11(stateDir.tuiPidFile, "utf-8").trim();
     if (!raw)
       return null;
     const pid = Number.parseInt(raw, 10);
@@ -4732,14 +4757,14 @@ async function fetchDaemonStatus(port, path = "/healthz", timeoutMs = DAEMON_STA
 var DAEMON_STATUS_FETCH_TIMEOUT_MS = 1000;
 
 // src/control-token.ts
-import { chmodSync, readFileSync as readFileSync11 } from "fs";
+import { chmodSync, readFileSync as readFileSync12 } from "fs";
 import { join as join13 } from "path";
 function resolveControlTokenPath(stateDir) {
   return join13(stateDir, CONTROL_TOKEN_FILENAME);
 }
 function readControlToken(path) {
   try {
-    const raw = readFileSync11(path, "utf-8").trim();
+    const raw = readFileSync12(path, "utf-8").trim();
     return raw.length > 0 ? raw : null;
   } catch {
     return null;
@@ -4821,7 +4846,7 @@ __export(exports_antigravity_hook, {
   disableAntigravityCapture: () => disableAntigravityCapture,
   runAntigravityHook: () => runAntigravityHook
 });
-import { existsSync as existsSync14, readFileSync as readFileSync12 } from "fs";
+import { existsSync as existsSync14, readFileSync as readFileSync13 } from "fs";
 import { homedir as homedir5 } from "os";
 import { join as join14 } from "path";
 import { execFile as execFile2 } from "child_process";
@@ -4830,7 +4855,7 @@ async function disableAntigravityCapture() {
   const manifest = join14(homedir5(), ".gemini", "config", "plugins", "agentbridge-native", "plugin.json");
   if (!existsSync14(manifest))
     return;
-  const plugin = JSON.parse(readFileSync12(manifest, "utf8"));
+  const plugin = JSON.parse(readFileSync13(manifest, "utf8"));
   if (plugin.name !== "agentbridge-native" || plugin.description !== "AgentBridge managed native reply capture") {
     throw new Error("Refusing to change an unmanaged native plugin");
   }
@@ -5230,7 +5255,7 @@ var init_resume = __esm(() => {
 });
 
 // src/cli/kill.ts
-import { readFileSync as readFileSync13, unlinkSync as unlinkSync7 } from "fs";
+import { readFileSync as readFileSync14, unlinkSync as unlinkSync7 } from "fs";
 import { join as join16 } from "path";
 async function runKill(args = []) {
   const argError = validateKillArgs(args);
@@ -5524,7 +5549,7 @@ async function killManagedCodexTui(stateDir, proxyUrl, log, gracefulTimeoutMs = 
 }
 function readTuiPid2(stateDir) {
   try {
-    const raw = readFileSync13(stateDir.tuiPidFile, "utf-8").trim();
+    const raw = readFileSync14(stateDir.tuiPidFile, "utf-8").trim();
     if (!raw)
       return null;
     const pid = Number.parseInt(raw, 10);
@@ -6240,7 +6265,7 @@ import {
   copyFileSync,
   existsSync as existsSync15,
   mkdirSync as mkdirSync7,
-  readFileSync as readFileSync14
+  readFileSync as readFileSync15
 } from "fs";
 import { dirname as dirname5, join as join18 } from "path";
 function isKickoffText(text) {
@@ -6251,7 +6276,7 @@ function isKickoffText(text) {
 function extractFirstRealUserMessage(rolloutPath) {
   if (!existsSync15(rolloutPath))
     return null;
-  const raw = readFileSync14(rolloutPath, "utf-8");
+  const raw = readFileSync15(rolloutPath, "utf-8");
   for (const line of raw.split(`
 `)) {
     if (!line.trim())
@@ -6415,7 +6440,7 @@ var init_resume_pollution = __esm(() => {
 });
 
 // src/cli/doctor.ts
-import { existsSync as existsSync16, readFileSync as readFileSync15, readdirSync as readdirSync6, realpathSync as realpathSync4, statSync as statSync9 } from "fs";
+import { existsSync as existsSync16, readFileSync as readFileSync16, readdirSync as readdirSync6, realpathSync as realpathSync4, statSync as statSync9 } from "fs";
 import { join as join19 } from "path";
 async function runDoctor(args = []) {
   if (args[0] === "resume-pollution") {
@@ -6688,7 +6713,7 @@ function artifactAlignmentCheck() {
 }
 function extractBundleStamp(path) {
   try {
-    const text = readFileSync15(path, "utf-8");
+    const text = readFileSync16(path, "utf-8");
     const commit = text.match(/commit:\s*defineString\("([^"]+)",\s*"source"\)/)?.[1] ?? null;
     if (!commit)
       return null;
@@ -6857,7 +6882,7 @@ var init_budget = __esm(() => {
 });
 
 // src/cli/logs.ts
-import { existsSync as existsSync17, readFileSync as readFileSync16 } from "fs";
+import { existsSync as existsSync17, readFileSync as readFileSync17 } from "fs";
 import { spawn as spawn5 } from "child_process";
 function parseLogsArgs(args) {
   let codex = false;
@@ -6950,7 +6975,7 @@ async function runLogs(args) {
 function printTail(logPath, count, label, pairName) {
   let text;
   try {
-    text = readFileSync16(logPath, "utf8");
+    text = readFileSync17(logPath, "utf8");
   } catch (err) {
     console.error(`[agentbridge] failed to read ${label} for pair ${pairName}: ` + `${err instanceof Error ? err.message : String(err)} (${logPath})`);
     process.exit(1);
@@ -7712,7 +7737,7 @@ var init_session_policy = __esm(() => {
 });
 
 // src/p2p/mode-grant.ts
-import { chmodSync as chmodSync2, existsSync as existsSync18, mkdirSync as mkdirSync8, openSync as openSync4, readFileSync as readFileSync17, rmSync as rmSync3, writeFileSync as writeFileSync6, closeSync as closeSync4 } from "fs";
+import { chmodSync as chmodSync2, existsSync as existsSync18, mkdirSync as mkdirSync8, openSync as openSync4, readFileSync as readFileSync18, rmSync as rmSync3, writeFileSync as writeFileSync6, closeSync as closeSync4 } from "fs";
 import { tmpdir } from "os";
 import { join as join20 } from "path";
 import { createHash as createHash2, randomBytes as randomBytes2 } from "crypto";
@@ -7736,7 +7761,7 @@ function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()) {
   for (let attempt = 0;attempt < 3; attempt++) {
     if (existsSync18(file)) {
       try {
-        const val = readFileSync17(file, "utf-8").trim();
+        const val = readFileSync18(file, "utf-8").trim();
         if (val.length >= 32)
           return val;
       } catch {}
@@ -7760,7 +7785,7 @@ function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()) {
       return secret;
     }
   }
-  return readFileSync17(file, "utf-8").trim();
+  return readFileSync18(file, "utf-8").trim();
 }
 function splitPeerIdList(raw, out, flagName) {
   const items = raw.split(",").map((s) => sanitizeInline(s, 120)).filter(Boolean);
@@ -7907,7 +7932,7 @@ var init_mode_grant = __esm(() => {
 
 // src/p2p/local-index.ts
 import { createHash as createHash3 } from "crypto";
-import { chmodSync as chmodSync3, closeSync as closeSync5, existsSync as existsSync19, mkdirSync as mkdirSync9, openSync as openSync5, readdirSync as readdirSync7, readFileSync as readFileSync18, unlinkSync as unlinkSync8, writeSync as writeSync2 } from "fs";
+import { chmodSync as chmodSync3, closeSync as closeSync5, existsSync as existsSync19, mkdirSync as mkdirSync9, openSync as openSync5, readdirSync as readdirSync7, readFileSync as readFileSync19, unlinkSync as unlinkSync8, writeSync as writeSync2 } from "fs";
 import { join as join21 } from "path";
 function defaultIndexDir() {
   return join21(p2pRuntimeRoot(), "local-rooms");
@@ -7928,7 +7953,7 @@ function readLocalRoomEntry(roomName, indexDir = defaultIndexDir()) {
     const file = entryFilePath(roomId, indexDir);
     if (!existsSync19(file))
       return null;
-    const parsed = JSON.parse(readFileSync18(file, "utf-8"));
+    const parsed = JSON.parse(readFileSync19(file, "utf-8"));
     if (parsed.roomId !== roomId || typeof parsed.peerId !== "string" || typeof parsed.loopbackUrl !== "string" || typeof parsed.pid !== "number") {
       return null;
     }
@@ -8071,7 +8096,7 @@ async function listLiveLocalRooms(opts = {}) {
   }
   const results = await Promise.all(files.map(async (f) => {
     try {
-      const parsed = JSON.parse(readFileSync18(join21(dir, f), "utf-8"));
+      const parsed = JSON.parse(readFileSync19(join21(dir, f), "utf-8"));
       if (typeof parsed.roomId !== "string" || typeof parsed.peerId !== "string" || typeof parsed.loopbackUrl !== "string" || typeof parsed.pid !== "number") {
         return null;
       }
@@ -8130,7 +8155,7 @@ var ALLOWED_ORIGINS_ENV = "AGENTBRIDGE_WS_ALLOWED_ORIGINS";
 
 // src/p2p/port-router.ts
 import { randomBytes as randomBytes3, timingSafeEqual as timingSafeEqual2 } from "crypto";
-import { chmodSync as chmodSync4, existsSync as existsSync20, mkdirSync as mkdirSync10, openSync as openSync6, closeSync as closeSync6, readFileSync as readFileSync19, rmSync as rmSync4, writeSync as writeSync3 } from "fs";
+import { chmodSync as chmodSync4, existsSync as existsSync20, mkdirSync as mkdirSync10, openSync as openSync6, closeSync as closeSync6, readFileSync as readFileSync20, rmSync as rmSync4, writeSync as writeSync3 } from "fs";
 import { join as join22 } from "path";
 function isValidLoopbackWsUrl(raw) {
   try {
@@ -8183,7 +8208,7 @@ function readGatewayRecord(runtimeRoot = p2pRuntimeRoot()) {
   try {
     if (!existsSync20(file))
       return null;
-    const raw = JSON.parse(readFileSync19(file, "utf-8"));
+    const raw = JSON.parse(readFileSync20(file, "utf-8"));
     if (raw.version !== 1 || typeof raw.pid !== "number" || typeof raw.lanPort !== "number" || typeof raw.controlPort !== "number" || typeof raw.controlSecret !== "string" || !raw.controlSecret) {
       return null;
     }
@@ -8245,7 +8270,7 @@ function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
   let fd = acquire();
   if (fd === null) {
     try {
-      const raw = JSON.parse(readFileSync19(lockFile, "utf-8"));
+      const raw = JSON.parse(readFileSync20(lockFile, "utf-8"));
       if (!raw.ts || Date.now() - raw.ts > 1e4) {
         rmSync4(lockFile, { force: true });
         fd = acquire();
@@ -9296,7 +9321,7 @@ var init_codex_queue_transport = __esm(() => {
 
 // src/p2p/room-snapshot.ts
 import { createHash as createHash4 } from "crypto";
-import { chmodSync as chmodSync6, existsSync as existsSync23, mkdirSync as mkdirSync14, readdirSync as readdirSync8, readFileSync as readFileSync20, renameSync as renameSync3, rmSync as rmSync6 } from "fs";
+import { chmodSync as chmodSync6, existsSync as existsSync23, mkdirSync as mkdirSync14, readdirSync as readdirSync8, readFileSync as readFileSync21, renameSync as renameSync3, rmSync as rmSync6 } from "fs";
 import { join as join26 } from "path";
 function defaultSnapshotDir() {
   const override = process.env.AGENTBRIDGE_P2P_SNAPSHOT_DIR?.trim();
@@ -9383,7 +9408,7 @@ function loadRoomSnapshot(snapshotKey, opts = {}) {
     return null;
   let content;
   try {
-    content = readFileSync20(file, "utf-8");
+    content = readFileSync21(file, "utf-8");
   } catch (err) {
     if (err?.code === "EPERM" || err?.code === "EACCES") {
       throw new Error(`\u65E0\u6743\u8BFB\u53D6\u6301\u4E45\u5316\u623F\u95F4\u5FEB\u7167\uFF08${file}\uFF09\uFF1A${err.message}`);
@@ -9422,7 +9447,7 @@ function listAllRoomSnapshots(opts = {}) {
   for (const f of files) {
     const full = join26(dir, f);
     try {
-      const raw = JSON.parse(readFileSync20(full, "utf-8"));
+      const raw = JSON.parse(readFileSync21(full, "utf-8"));
       const snap = parseSnapshotRaw(raw);
       if (!snap) {
         quarantineCorruptSnapshot(full, opts.log);
@@ -11778,7 +11803,7 @@ __export(exports_p2p_gateway, {
   writeSessionToken: () => writeSessionToken
 });
 import { createHash as createHash5, randomBytes as randomBytes4 } from "crypto";
-import { chmodSync as chmodSync7, existsSync as existsSync24, mkdirSync as mkdirSync15, readFileSync as readFileSync21, rmSync as rmSync7 } from "fs";
+import { chmodSync as chmodSync7, existsSync as existsSync24, mkdirSync as mkdirSync15, readFileSync as readFileSync22, rmSync as rmSync7 } from "fs";
 import { dirname as dirname7, join as join27 } from "path";
 function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()) {
   return join27(runtimeRoot, "session-tokens");
@@ -11792,7 +11817,7 @@ function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   try {
     if (!existsSync24(file))
       return null;
-    const raw = JSON.parse(readFileSync21(file, "utf-8"));
+    const raw = JSON.parse(readFileSync22(file, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.token !== "string" || !raw.token)
       return null;
     return raw.token;
@@ -13123,7 +13148,7 @@ var init_p2p_gateway = __esm(() => {
 
 // src/p2p/session-naming.ts
 import { execFileSync as execFileSync9 } from "child_process";
-import { existsSync as existsSync25, readdirSync as readdirSync9, readFileSync as readFileSync22, statSync as statSync10 } from "fs";
+import { existsSync as existsSync25, readdirSync as readdirSync9, readFileSync as readFileSync23, statSync as statSync10 } from "fs";
 import { homedir as homedir8 } from "os";
 import { basename as basename5, join as join28 } from "path";
 function compactSlug(raw, maxLen = 18) {
@@ -13192,7 +13217,7 @@ function readClaudeSessionTitle(cwd, env = process.env) {
     const latest = files[0];
     if (!latest || Date.now() - latest.mtime > 15 * 60000)
       return "";
-    const head = readFileSync22(latest.p, "utf-8").slice(0, 16384);
+    const head = readFileSync23(latest.p, "utf-8").slice(0, 16384);
     for (const line of head.split(`
 `)) {
       if (!line.trim())
@@ -13217,7 +13242,7 @@ function readAgyConversationHint(conversationId) {
     if (existsSync25(brainDir)) {
       const planPath = join28(brainDir, "implementation_plan.md");
       if (existsSync25(planPath)) {
-        const firstLine = readFileSync22(planPath, "utf-8").split(`
+        const firstLine = readFileSync23(planPath, "utf-8").split(`
 `).find((l) => l.startsWith("# "));
         if (firstLine) {
           const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
@@ -13289,7 +13314,7 @@ __export(exports_p2p, {
   runSkill: () => runSkill
 });
 import { resolve as resolvePath4 } from "path";
-import { existsSync as existsSync26, readFileSync as readFileSync23 } from "fs";
+import { existsSync as existsSync26, readFileSync as readFileSync24 } from "fs";
 import { execFileSync as execFileSync10 } from "child_process";
 import { join as join29 } from "path";
 import { randomUUID as randomUUID5 } from "crypto";
@@ -13304,7 +13329,7 @@ function findAncestorClaudeBridge() {
     for (let depth = 0;depth < 8 && pid > 1; depth++) {
       const candidate = join29(bridgesDir, `${pid}.json`);
       if (existsSync26(candidate)) {
-        const rec = JSON.parse(readFileSync23(candidate, "utf-8"));
+        const rec = JSON.parse(readFileSync24(candidate, "utf-8"));
         if (typeof rec?.port === "number")
           return { claudePid: pid, port: rec.port };
       }
@@ -14484,7 +14509,7 @@ __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
 import { createHash as createHash6, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
-import { chmodSync as chmodSync8, existsSync as existsSync27, mkdirSync as mkdirSync16, readFileSync as readFileSync24, rmSync as rmSync8, writeFileSync as writeFileSync9 } from "fs";
+import { chmodSync as chmodSync8, existsSync as existsSync27, mkdirSync as mkdirSync16, readFileSync as readFileSync25, rmSync as rmSync8, writeFileSync as writeFileSync9 } from "fs";
 import { connect as netConnect } from "net";
 import { dirname as dirname8, join as join30, resolve as resolvePath5 } from "path";
 function p2pSessionsDir() {
@@ -14511,7 +14536,7 @@ function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   try {
     if (!existsSync27(p))
       return null;
-    const raw = JSON.parse(readFileSync24(p, "utf-8"));
+    const raw = JSON.parse(readFileSync25(p, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.pid !== "number" || typeof raw.controlPort !== "number") {
       return null;
     }

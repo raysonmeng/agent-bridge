@@ -6507,7 +6507,7 @@ var require_dist = __commonJS(function(exports, module) {
 });
 
 // src/bridge.ts
-import { chmodSync as chmodSync6, existsSync as existsSync14, mkdirSync as mkdirSync12, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
+import { chmodSync as chmodSync6, existsSync as existsSync14, mkdirSync as mkdirSync12, readFileSync as readFileSync11, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
 import { randomBytes as randomBytes3, randomUUID as randomUUID5, timingSafeEqual as timingSafeEqual2 } from "crypto";
 import { execFileSync as execFileSync4 } from "child_process";
 import { join as join13 } from "path";
@@ -16091,10 +16091,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("1a31b8c", "source"),
+  commit: defineString("26f8931", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("770f03ef2a5e", "source")
+  codeHash: defineString("3dd1abfb0411", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -21037,11 +21037,35 @@ claude.setRoomMessageSender(async (text, mentions) => {
   return daemonClient.sendRoomMessage(text, mentions);
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
+function isAgentBridgeChannelManagedAllowed() {
+  const managedPaths = process.platform === "darwin" ? ["/Library/Application Support/ClaudeCode/managed-settings.json"] : process.platform === "win32" ? ["C:\\Program Files\\ClaudeCode\\managed-settings.json"] : ["/etc/claude-code/managed-settings.json"];
+  for (const p of managedPaths) {
+    try {
+      if (!existsSync14(p))
+        continue;
+      const cfg = JSON.parse(readFileSync11(p, "utf-8"));
+      if (cfg.channelsEnabled === false)
+        continue;
+      if (!Array.isArray(cfg.allowedChannelPlugins))
+        continue;
+      const allowed = cfg.allowedChannelPlugins.some((entry) => {
+        if (typeof entry === "string") {
+          return entry === "agentbridge@agentbridge" || entry === "plugin:agentbridge@agentbridge" || entry === "agentbridge";
+        }
+        return entry && entry.plugin === "agentbridge" && (!entry.marketplace || entry.marketplace === "agentbridge");
+      });
+      if (allowed)
+        return true;
+    } catch {}
+  }
+  return false;
+}
 function detectClaudeHostInfo() {
   let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
   let usedUnapprovedChannelsFlag = false;
   let hostClaudePid = null;
   let resumedSessionId = null;
+  const managedAllowed = isAgentBridgeChannelManagedAllowed();
   if (process.platform === "win32")
     return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
   try {
@@ -21066,7 +21090,11 @@ function detectClaudeHostInfo() {
       if (fullCmd.includes("--dangerously-load-development-channels")) {
         hasNativeChannel = true;
       } else if (/\s--channels(?:\s|=)/.test(fullCmd)) {
-        usedUnapprovedChannelsFlag = true;
+        if (managedAllowed) {
+          hasNativeChannel = true;
+        } else {
+          usedUnapprovedChannelsFlag = true;
+        }
       }
       if (!resumedSessionId) {
         const rm = /(?:^|\s)(?:--resume|-r)(?:\s+|=)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)/i.exec(fullCmd);

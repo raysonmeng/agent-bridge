@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { launchAgentProfile } from "./agent-profile";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { MARKETPLACE_NAME, PLUGIN_NAME } from "../cli";
 import {
@@ -23,6 +23,36 @@ import {
 
 /** Flags that AgentBridge owns and will inject automatically. */
 const OWNED_FLAGS = ["--channels", "--dangerously-load-development-channels"];
+
+function isAgentBridgeChannelManagedAllowed(): boolean {
+  const managedPaths =
+    process.platform === "darwin"
+      ? ["/Library/Application Support/ClaudeCode/managed-settings.json"]
+      : process.platform === "win32"
+        ? ["C:\\Program Files\\ClaudeCode\\managed-settings.json"]
+        : ["/etc/claude-code/managed-settings.json"];
+  for (const p of managedPaths) {
+    try {
+      if (!existsSync(p)) continue;
+      const cfg = JSON.parse(readFileSync(p, "utf-8")) as {
+        channelsEnabled?: boolean;
+        allowedChannelPlugins?: Array<string | { plugin?: string; marketplace?: string }>;
+      };
+      if (cfg.channelsEnabled === false) continue;
+      if (!Array.isArray(cfg.allowedChannelPlugins)) continue;
+      const allowed = cfg.allowedChannelPlugins.some((entry) => {
+        if (typeof entry === "string") {
+          return entry === "agentbridge@agentbridge" || entry === "plugin:agentbridge@agentbridge" || entry === "agentbridge";
+        }
+        return entry && entry.plugin === "agentbridge" && (!entry.marketplace || entry.marketplace === "agentbridge");
+      });
+      if (allowed) return true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return false;
+}
 
 export async function runClaude(args: string[]) {
   const originalEnv = { ...process.env };
@@ -99,15 +129,15 @@ export async function runClaude(args: string[]) {
   // AgentBridge is installed as a plugin, so use the plugin channel format.
   const channelEntry = `plugin:${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
 
-  // Only use --dangerously-load-development-channels for now.
-  // --channels checks the approved allowlist (Anthropic-curated) and fails
-  // for custom plugins. The dev flag bypasses this per-entry.
-  // Once published to the official marketplace, switch to --channels.
+  // Prefer dialog-free `--channels` when OS-level managed-settings.json allowlists agentbridge;
+  // otherwise fall back to `--dangerously-load-development-channels` for local dev.
+  const managedAllowed = isAgentBridgeChannelManagedAllowed();
+  const channelFlag = managedAllowed ? "--channels" : "--dangerously-load-development-channels";
   if (permissionPlan.inject) {
     console.error(`[agentbridge] running with ${CLAUDE_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
   }
   const fullArgs = [
-    "--dangerously-load-development-channels", channelEntry,
+    channelFlag, channelEntry,
     ...(permissionPlan.inject ? [CLAUDE_MAX_PERMISSION_FLAG] : []),
     ...rest,
   ];

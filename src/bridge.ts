@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
@@ -154,13 +154,48 @@ claude.setRoomMessageSender(async (text: string, mentions?: string[]) => {
 });
 claude.setRoomMembersProvider(() => daemonClient.requestRoomMembers());
 
+// Check whether Claude Code's OS-level managed-settings.json has explicitly enabled channels
+// and allowlisted `agentbridge` (`channelsEnabled: true` + `allowedChannelPlugins` containing
+// `agentbridge`). When present, plain `--channels=plugin:agentbridge@agentbridge` works with
+// ZERO startup confirmation dialog AND full native inbound push!
+function isAgentBridgeChannelManagedAllowed(): boolean {
+  const managedPaths =
+    process.platform === "darwin"
+      ? ["/Library/Application Support/ClaudeCode/managed-settings.json"]
+      : process.platform === "win32"
+        ? ["C:\\Program Files\\ClaudeCode\\managed-settings.json"]
+        : ["/etc/claude-code/managed-settings.json"];
+  for (const p of managedPaths) {
+    try {
+      if (!existsSync(p)) continue;
+      const cfg = JSON.parse(readFileSync(p, "utf-8")) as {
+        channelsEnabled?: boolean;
+        allowedChannelPlugins?: Array<string | { plugin?: string; marketplace?: string }>;
+      };
+      if (cfg.channelsEnabled === false) continue;
+      if (!Array.isArray(cfg.allowedChannelPlugins)) continue;
+      const allowed = cfg.allowedChannelPlugins.some((entry) => {
+        if (typeof entry === "string") {
+          return entry === "agentbridge@agentbridge" || entry === "plugin:agentbridge@agentbridge" || entry === "agentbridge";
+        }
+        return entry && entry.plugin === "agentbridge" && (!entry.marketplace || entry.marketplace === "agentbridge");
+      });
+      if (allowed) return true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
 // Detect whether the hosting Claude Code process was launched with MCP push channels enabled.
 // IMPORTANT: Plain `--channels=plugin:agentbridge@agentbridge` is SILENTLY REJECTED by Claude Code's
-// official channels allowlist unless `agentbridge` is explicitly allowlisted in enterprise managed settings
+// official channels allowlist UNLESS `agentbridge` is explicitly allowlisted in managed-settings.json
 // (`plugin ... is not on the approved channels allowlist (use --dangerously-load-development-channels for local dev)`).
-// Therefore ONLY `--dangerously-load-development-channels` (or explicit AGENTBRIDGE_CLAUDE_CHANNEL=1)
-// counts as verified native push! Sessions launched with `--channels=plugin:agentbridge@agentbridge`
-// are flagged `usedUnapprovedChannelsFlag=true` so we emit a clear warning and fall back to Monitor.
+// Therefore:
+//  - `--dangerously-load-development-channels` -> verified native push
+//  - `--channels` + `managed-settings.json` allows `agentbridge` -> verified native push (zero dialog!)
+//  - `--channels` WITHOUT managed allowlist -> flagged `usedUnapprovedChannelsFlag=true` with warning + Monitor fallback
 function detectClaudeHostInfo(): {
   hasNativeChannel: boolean;
   usedUnapprovedChannelsFlag: boolean;
@@ -171,6 +206,7 @@ function detectClaudeHostInfo(): {
   let usedUnapprovedChannelsFlag = false;
   let hostClaudePid: number | null = null;
   let resumedSessionId: string | null = null;
+  const managedAllowed = isAgentBridgeChannelManagedAllowed();
   if (process.platform === "win32") return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
   try {
     let pid = process.ppid;
@@ -192,7 +228,11 @@ function detectClaudeHostInfo(): {
       if (fullCmd.includes("--dangerously-load-development-channels")) {
         hasNativeChannel = true;
       } else if (/\s--channels(?:\s|=)/.test(fullCmd)) {
-        usedUnapprovedChannelsFlag = true;
+        if (managedAllowed) {
+          hasNativeChannel = true;
+        } else {
+          usedUnapprovedChannelsFlag = true;
+        }
       }
       if (!resumedSessionId) {
         const rm = /(?:^|\s)(?:--resume|-r)(?:\s+|=)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)/i.exec(fullCmd);
