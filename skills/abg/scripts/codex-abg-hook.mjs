@@ -242,6 +242,9 @@ if (cmd.sub === "mode") {
   } else {
     cliArgs = ["p2p", "join", ...cmd.tokens];
   }
+} else if (cmd.sub === "kick" && (cmd.tokens.includes("--force") || cmd.tokens.includes("-f"))) {
+  isPrivileged = true;
+  cliArgs = ["p2p-grant", "kick", ...cmd.tokens];
 } else {
   cliArgs = ["p2p", cmd.sub === "list" ? "rooms" : cmd.sub, ...cmd.tokens];
 }

@@ -36,6 +36,8 @@ export interface PeerInfo {
   identityPubKey?: string;
   /** Optional compact self-advertised mode tag (e.g. `local-trust·仅@`, `full-trust·全盘`, `observe·仅@`, `silent`). Purely informational! */
   modeTag?: string;
+  /** Whether this peer currently has a live interactive host window open (true = open window; false = parked/offline/headless). */
+  windowOpen?: boolean;
 }
 
 export interface ChatPayload {
@@ -137,6 +139,8 @@ export type P2PFrame =
       kickerPeerId: string;
       kickerName: string;
       reason?: string;
+      /** Explicit human `--force` override (never exposed to AI tools). */
+      force?: boolean;
     }
   | {
       type: "ping";

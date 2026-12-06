@@ -21,7 +21,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg listen [--since <messageId>]                                                 # 持续流式监听房间唤醒消息（每条输出一行）
 /abg mode [silent | observe [peerId,...]] [--all | --mention-only]                # 2 档只读模式 + 触发范围（全盘接收 / 仅被@或私信触发）
 /abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only]       # 执行授权 + 触发范围（仅人类确认可提权）
-/abg kick <peerId|短名> [原因]                                                     # 踢出本机不活跃会话（远程节点仅本机断开+屏蔽，防止跨机误踢）
+/abg kick <peerId|短名> [--force] [原因]                                           # 踢出本机离线/关窗/僵尸会话（默认禁止踢活跃打开窗口，人工加 --force 可强踢；远程仅本机屏蔽）
 /abg unkick <peerId>                                                              # 解除对远程节点的本机屏蔽
 /abg gateway [status | start | stop | install | uninstall]                        # 管理本机单端口常驻网关（默认 18765，支持系统自启守护）
 /abg leave                                                                        # 退出当前房间并清除持久化快照

@@ -683,7 +683,7 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_kick",
           description:
-            "Remove an inactive/unwanted peer from the room (strictly local-safe: verified same-machine peers are cleanly evicted from the room; remote-machine peers are ONLY disconnected & blocked locally and can NEVER be remotely force-evicted). Supports peerId or unique short name.",
+            "Remove an offline/parked/closed inactive local session from the room (strictly refuses to kick any peer whose interactive window is currently OPEN; remote-machine peers are ONLY disconnected & blocked locally and can never be remotely force-evicted). Supports peerId or unique short name.",
           inputSchema: {
             type: "object" as const,
             properties: {

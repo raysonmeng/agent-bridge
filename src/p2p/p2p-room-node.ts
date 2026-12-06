@@ -97,6 +97,8 @@ export interface P2PRoomNodeOptions {
   snapshotDir?: string;
   /** Optional override for the per-machine secret used for `localProof` verification (for unit testing remote machines). */
   localMachineSecret?: string;
+  /** Initial window-open liveness flag advertised to peers (default true for live host windows, false for parked/offline mailboxes). */
+  windowOpen?: boolean;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   reconnectGraceMs?: number;
@@ -330,6 +332,7 @@ export class P2PRoomNode extends EventEmitter {
   private proxyKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private gossipTimer: ReturnType<typeof setTimeout> | null = null;
   private lastAllSentAt = 0;
+  private windowOpen: boolean;
 
   constructor(opts: P2PRoomNodeOptions) {
     super();
@@ -339,6 +342,7 @@ export class P2PRoomNode extends EventEmitter {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+    this.windowOpen = opts.windowOpen ?? true;
     this.localMachineSecret =
       opts.localMachineSecret !== undefined
         ? opts.localMachineSecret
@@ -395,6 +399,27 @@ export class P2PRoomNode extends EventEmitter {
     this.opts.snapshotKey = clean;
     if (this.active) {
       this.persistSnapshotNow();
+    }
+  }
+
+  isWindowOpen(): boolean {
+    return this.windowOpen;
+  }
+
+  /** Update whether this session currently has an open interactive host window, and gossip to peers if changed. */
+  setWindowOpen(open: boolean): void {
+    if (this.windowOpen === open) return;
+    this.windowOpen = open;
+    if (this.selfPeer) {
+      this.selfPeer = {
+        ...this.selfPeer,
+        windowOpen: open,
+        seq: Math.max(this.selfPeer.seq + 1, Date.now()),
+      };
+      this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+      if (this.active && this.links.size > 0) {
+        this.scheduleGossip();
+      }
     }
   }
 
@@ -815,6 +840,7 @@ export class P2PRoomNode extends EventEmitter {
       endpoints,
       seq: Date.now(),
       identityPubKey: this.identity.publicKey,
+      windowOpen: this.windowOpen,
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -1015,6 +1041,7 @@ export class P2PRoomNode extends EventEmitter {
       seq: 1,
       identityPubKey: this.identity.publicKey,
       modeTag: formatCompactModeTag(this.policy),
+      windowOpen: this.windowOpen,
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -2517,7 +2544,7 @@ export class P2PRoomNode extends EventEmitter {
    */
   kickPeer(
     peerQuery: string,
-    opts: { reason?: string; localOverride?: boolean } = {},
+    opts: { reason?: string; localOverride?: boolean; targetWindowOpen?: boolean; force?: boolean } = {},
   ): KickPeerResult {
     if (!this.active || !this.roomId || !this.selfPeer) {
       return { ok: false, action: "rejected", info: "当前未加入任何房间" };
@@ -2541,6 +2568,26 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     if (isTargetLocal) {
+      const isOnlineLinked = this.links.has(targetPeerId);
+      const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
+      // Guard: refuse to kick a local session whose interactive window is currently OPEN unless explicit human `--force` is passed!
+      // A peer is considered to have an open window when:
+      //  - caller (gateway) explicitly reports `targetWindowOpen === true`, OR
+      //  - `targetWindowOpen` is undefined AND target is actively connected (`links.has`) AND `targetPeer.windowOpen !== false`.
+      const targetWindowOpen =
+        opts.targetWindowOpen !== undefined
+          ? opts.targetWindowOpen
+          : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+      if (targetWindowOpen && !opts.force) {
+        return {
+          ok: false,
+          targetPeerId,
+          targetName,
+          action: "rejected",
+          info: `拒绝踢出：本机会话「${targetName} (${targetPeerId})」当前窗口仍处于打开活跃状态。请对方自行 /abg leave，或人工加 --force 强制踢出`,
+        };
+      }
+
       const link = this.links.get(targetPeerId);
       if (link) {
         try {
@@ -2551,6 +2598,7 @@ export class P2PRoomNode extends EventEmitter {
             kickerPeerId: this.selfPeer.peerId,
             kickerName: this.selfPeer.displayName,
             ...(reason ? { reason } : {}),
+            ...(opts.force ? { force: true } : {}),
           });
         } catch {
           /* ignore */
@@ -2613,6 +2661,12 @@ export class P2PRoomNode extends EventEmitter {
     // Remote machines can NEVER force-kick any local session — silently ignore & log!
     if (!this.verifiedLocalPeers.has(fromPeerId)) {
       this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
+      return;
+    }
+    // Defense-in-depth on receiver side: if THIS session currently has an open interactive window,
+    // ignore non-forced `peer_kick` frames so an open window can never be silently evicted!
+    if (this.windowOpen && frame.force !== true) {
+      this.log(`ignored non-forced peer_kick from ${fromPeerId} because this session window is open`);
       return;
     }
     const kickerName = sanitizeInline(frame.kickerName || fromPeerId, 40);
@@ -2971,6 +3025,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     typeof r.modeTag === "string" && r.modeTag.trim().length > 0
       ? sanitizeInline(r.modeTag, 40)
       : undefined;
+  const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   return {
     peerId,
     displayName,
@@ -2979,6 +3034,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     seq,
     ...(identityPubKey ? { identityPubKey } : {}),
     ...(modeTag ? { modeTag } : {}),
+    ...(windowOpen !== undefined ? { windowOpen } : {}),
   };
 }
 

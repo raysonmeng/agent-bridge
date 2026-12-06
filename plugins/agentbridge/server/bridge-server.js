@@ -15464,7 +15464,7 @@ chat_id: ${this.sessionId}`);
         },
         {
           name: "abg_room_kick",
-          description: "Remove an inactive/unwanted peer from the room (strictly local-safe: verified same-machine peers are cleanly evicted from the room; remote-machine peers are ONLY disconnected & blocked locally and can NEVER be remotely force-evicted). Supports peerId or unique short name.",
+          description: "Remove an offline/parked/closed inactive local session from the room (strictly refuses to kick any peer whose interactive window is currently OPEN; remote-machine peers are ONLY disconnected & blocked locally and can never be remotely force-evicted). Supports peerId or unique short name.",
           inputSchema: {
             type: "object",
             properties: {
@@ -16091,10 +16091,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("2a9110e", "source"),
+  commit: defineString("6240c17", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("fb9306729238", "source")
+  codeHash: defineString("dbee593c0987", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -18550,6 +18550,7 @@ class P2PRoomNode extends EventEmitter3 {
   proxyKeepaliveTimer = null;
   gossipTimer = null;
   lastAllSentAt = 0;
+  windowOpen;
   constructor(opts) {
     super();
     this.opts = opts;
@@ -18558,6 +18559,7 @@ class P2PRoomNode extends EventEmitter3 {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+    this.windowOpen = opts.windowOpen ?? true;
     this.localMachineSecret = opts.localMachineSecret !== undefined ? opts.localMachineSecret : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
   }
   get active() {
@@ -18597,6 +18599,25 @@ class P2PRoomNode extends EventEmitter3 {
     this.opts.snapshotKey = clean;
     if (this.active) {
       this.persistSnapshotNow();
+    }
+  }
+  isWindowOpen() {
+    return this.windowOpen;
+  }
+  setWindowOpen(open) {
+    if (this.windowOpen === open)
+      return;
+    this.windowOpen = open;
+    if (this.selfPeer) {
+      this.selfPeer = {
+        ...this.selfPeer,
+        windowOpen: open,
+        seq: Math.max(this.selfPeer.seq + 1, Date.now())
+      };
+      this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+      if (this.active && this.links.size > 0) {
+        this.scheduleGossip();
+      }
     }
   }
   resolvePeerRef(query) {
@@ -18929,7 +18950,8 @@ class P2PRoomNode extends EventEmitter3 {
       agentType: this.opts.agentType,
       endpoints,
       seq: Date.now(),
-      identityPubKey: this.identity.publicKey
+      identityPubKey: this.identity.publicKey,
+      windowOpen: this.windowOpen
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -19098,7 +19120,8 @@ class P2PRoomNode extends EventEmitter3 {
       endpoints,
       seq: 1,
       identityPubKey: this.identity.publicKey,
-      modeTag: formatCompactModeTag(this.policy)
+      modeTag: formatCompactModeTag(this.policy),
+      windowOpen: this.windowOpen
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -20382,6 +20405,18 @@ class P2PRoomNode extends EventEmitter3 {
       return { ok: false, action: "rejected", info: `\u623F\u95F4\u4E2D\u672A\u627E\u5230\u6210\u5458\u300C${peerQuery}\u300D` };
     }
     if (isTargetLocal) {
+      const isOnlineLinked = this.links.has(targetPeerId);
+      const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
+      const targetWindowOpen = opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+      if (targetWindowOpen && !opts.force) {
+        return {
+          ok: false,
+          targetPeerId,
+          targetName,
+          action: "rejected",
+          info: `\u62D2\u7EDD\u8E22\u51FA\uFF1A\u672C\u673A\u4F1A\u8BDD\u300C${targetName} (${targetPeerId})\u300D\u5F53\u524D\u7A97\u53E3\u4ECD\u5904\u4E8E\u6253\u5F00\u6D3B\u8DC3\u72B6\u6001\u3002\u8BF7\u5BF9\u65B9\u81EA\u884C /abg leave\uFF0C\u6216\u4EBA\u5DE5\u52A0 --force \u5F3A\u5236\u8E22\u51FA`
+        };
+      }
       const link = this.links.get(targetPeerId);
       if (link) {
         try {
@@ -20391,7 +20426,8 @@ class P2PRoomNode extends EventEmitter3 {
             targetPeerId,
             kickerPeerId: this.selfPeer.peerId,
             kickerName: this.selfPeer.displayName,
-            ...reason ? { reason } : {}
+            ...reason ? { reason } : {},
+            ...opts.force ? { force: true } : {}
           });
         } catch {}
       }
@@ -20441,6 +20477,10 @@ class P2PRoomNode extends EventEmitter3 {
       return;
     if (!this.verifiedLocalPeers.has(fromPeerId)) {
       this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
+      return;
+    }
+    if (this.windowOpen && frame.force !== true) {
+      this.log(`ignored non-forced peer_kick from ${fromPeerId} because this session window is open`);
       return;
     }
     const kickerName = sanitizeInline(frame.kickerName || fromPeerId, 40);
@@ -20748,6 +20788,7 @@ function sanitizePeerInfo(raw) {
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
+  const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   return {
     peerId,
     displayName,
@@ -20755,7 +20796,8 @@ function sanitizePeerInfo(raw) {
     endpoints,
     seq,
     ...identityPubKey ? { identityPubKey } : {},
-    ...modeTag ? { modeTag } : {}
+    ...modeTag ? { modeTag } : {},
+    ...windowOpen !== undefined ? { windowOpen } : {}
   };
 }
 
@@ -21308,9 +21350,10 @@ ${pull.items.map((i) => formatInboxItemLine(i, s.peerId)).join(`
   if (action === "kick") {
     const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : undefined;
+    const force = body.force === true;
     if (!peerId)
-      return { ok: false, text: "\u7528\u6CD5\uFF1A`/abg kick <peerId\u6216\u6210\u5458\u77ED\u540D> [\u539F\u56E0]`" };
-    const res = p2pNode.kickPeer(peerId, { reason });
+      return { ok: false, text: "\u7528\u6CD5\uFF1A`/abg kick <peerId\u6216\u6210\u5458\u77ED\u540D> [--force] [\u539F\u56E0]`" };
+    const res = p2pNode.kickPeer(peerId, { reason, force });
     return { ok: res.ok, text: res.ok ? `\u2705 ${res.info}` : `\u274C ${res.info}` };
   }
   if (action === "unkick") {

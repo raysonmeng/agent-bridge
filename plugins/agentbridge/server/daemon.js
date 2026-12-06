@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("2a9110e", "source"),
+  commit: defineString("6240c17", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("fb9306729238", "source")
+  codeHash: defineString("dbee593c0987", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -9166,6 +9166,7 @@ class P2PRoomNode extends EventEmitter2 {
   proxyKeepaliveTimer = null;
   gossipTimer = null;
   lastAllSentAt = 0;
+  windowOpen;
   constructor(opts) {
     super();
     this.opts = opts;
@@ -9174,6 +9175,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+    this.windowOpen = opts.windowOpen ?? true;
     this.localMachineSecret = opts.localMachineSecret !== undefined ? opts.localMachineSecret : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
   }
   get active() {
@@ -9213,6 +9215,25 @@ class P2PRoomNode extends EventEmitter2 {
     this.opts.snapshotKey = clean;
     if (this.active) {
       this.persistSnapshotNow();
+    }
+  }
+  isWindowOpen() {
+    return this.windowOpen;
+  }
+  setWindowOpen(open) {
+    if (this.windowOpen === open)
+      return;
+    this.windowOpen = open;
+    if (this.selfPeer) {
+      this.selfPeer = {
+        ...this.selfPeer,
+        windowOpen: open,
+        seq: Math.max(this.selfPeer.seq + 1, Date.now())
+      };
+      this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+      if (this.active && this.links.size > 0) {
+        this.scheduleGossip();
+      }
     }
   }
   resolvePeerRef(query) {
@@ -9545,7 +9566,8 @@ class P2PRoomNode extends EventEmitter2 {
       agentType: this.opts.agentType,
       endpoints,
       seq: Date.now(),
-      identityPubKey: this.identity.publicKey
+      identityPubKey: this.identity.publicKey,
+      windowOpen: this.windowOpen
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -9714,7 +9736,8 @@ class P2PRoomNode extends EventEmitter2 {
       endpoints,
       seq: 1,
       identityPubKey: this.identity.publicKey,
-      modeTag: formatCompactModeTag(this.policy)
+      modeTag: formatCompactModeTag(this.policy),
+      windowOpen: this.windowOpen
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -10998,6 +11021,18 @@ class P2PRoomNode extends EventEmitter2 {
       return { ok: false, action: "rejected", info: `\u623F\u95F4\u4E2D\u672A\u627E\u5230\u6210\u5458\u300C${peerQuery}\u300D` };
     }
     if (isTargetLocal) {
+      const isOnlineLinked = this.links.has(targetPeerId);
+      const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
+      const targetWindowOpen = opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+      if (targetWindowOpen && !opts.force) {
+        return {
+          ok: false,
+          targetPeerId,
+          targetName,
+          action: "rejected",
+          info: `\u62D2\u7EDD\u8E22\u51FA\uFF1A\u672C\u673A\u4F1A\u8BDD\u300C${targetName} (${targetPeerId})\u300D\u5F53\u524D\u7A97\u53E3\u4ECD\u5904\u4E8E\u6253\u5F00\u6D3B\u8DC3\u72B6\u6001\u3002\u8BF7\u5BF9\u65B9\u81EA\u884C /abg leave\uFF0C\u6216\u4EBA\u5DE5\u52A0 --force \u5F3A\u5236\u8E22\u51FA`
+        };
+      }
       const link = this.links.get(targetPeerId);
       if (link) {
         try {
@@ -11007,7 +11042,8 @@ class P2PRoomNode extends EventEmitter2 {
             targetPeerId,
             kickerPeerId: this.selfPeer.peerId,
             kickerName: this.selfPeer.displayName,
-            ...reason ? { reason } : {}
+            ...reason ? { reason } : {},
+            ...opts.force ? { force: true } : {}
           });
         } catch {}
       }
@@ -11057,6 +11093,10 @@ class P2PRoomNode extends EventEmitter2 {
       return;
     if (!this.verifiedLocalPeers.has(fromPeerId)) {
       this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
+      return;
+    }
+    if (this.windowOpen && frame.force !== true) {
+      this.log(`ignored non-forced peer_kick from ${fromPeerId} because this session window is open`);
       return;
     }
     const kickerName = sanitizeInline(frame.kickerName || fromPeerId, 40);
@@ -11364,6 +11404,7 @@ function sanitizePeerInfo(raw) {
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
+  const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   return {
     peerId,
     displayName,
@@ -11371,7 +11412,8 @@ function sanitizePeerInfo(raw) {
     endpoints,
     seq,
     ...identityPubKey ? { identityPubKey } : {},
-    ...modeTag ? { modeTag } : {}
+    ...modeTag ? { modeTag } : {},
+    ...windowOpen !== undefined ? { windowOpen } : {}
   };
 }
 
@@ -11624,7 +11666,7 @@ var CODEX_P2P_TOOLS = [
   {
     type: "function",
     name: "agentbridge_p2p_kick",
-    description: "Remove an inactive/unwanted peer from this P2P room (local-safe: verified same-machine peers are cleanly evicted; remote peers are ONLY disconnected & blocked locally and can never be remotely force-evicted).",
+    description: "Remove an offline/parked/closed inactive local session from this P2P room (strictly refuses to kick any peer whose interactive window is currently OPEN; remote peers are ONLY disconnected & blocked locally and can never be remotely force-evicted).",
     inputSchema: {
       type: "object",
       properties: {
@@ -11996,7 +12038,11 @@ class CodexP2PManager {
           const node = this.nodes.get(key);
           if (!node || !node.active)
             return { ok: false, error: "\u5F53\u524D Codex \u7EBF\u7A0B\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4" };
-          const res = node.kickPeer(action.peerId, { reason: action.reason });
+          const force = action.force === true && Boolean(opts.allowGrant);
+          if (action.force === true && !opts.allowGrant) {
+            return { ok: false, error: "\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\u5F3A\u5236\u8E22\u51FA\u6D3B\u8DC3\u7A97\u53E3\uFF1A\u4EC5\u4EBA\u5DE5\u5BA1\u6279\u901A\u9053\u5141\u8BB8 --force" };
+          }
+          const res = node.kickPeer(action.peerId, { reason: action.reason, force });
           return { ok: res.ok, data: res, ...res.ok ? {} : { error: res.info } };
         }
         case "unkick": {

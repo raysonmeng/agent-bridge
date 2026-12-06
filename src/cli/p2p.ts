@@ -1107,8 +1107,15 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "kick") {
-    const peerId = rest[1]?.trim();
-    const reason = rest.slice(2).join(" ").trim() || undefined;
+    const rawArgs = rest.slice(1);
+    const hasForce = rawArgs.includes("--force") || rawArgs.includes("-f");
+    if (hasForce) {
+      console.error("⛔ 安全策略：强制踢出仍打开窗口的会话必须通过人工审批通道：`abg p2p-grant kick <peerId|短名> --force [原因]`");
+      process.exitCode = 1;
+      return;
+    }
+    const peerId = rawArgs[0]?.trim();
+    const reason = rawArgs.slice(1).join(" ").trim() || undefined;
     if (!peerId) {
       console.error("缺少目标成员：abg p2p kick <peerId|短名> [原因]");
       process.exitCode = 1;
@@ -1267,6 +1274,17 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
       return;
     }
     action = { action: "unpin_peer", peerId };
+  } else if (sub === "kick") {
+    const force = grantArgs.includes("--force") || grantArgs.includes("-f");
+    const filtered = grantArgs.filter((a) => a !== "--force" && a !== "-f");
+    const peerId = filtered[0]?.trim();
+    const reason = filtered.slice(1).join(" ").trim() || undefined;
+    if (!peerId) {
+      console.error("缺少 peerId：abg p2p-grant kick <peerId|短名> [--force] [原因]");
+      process.exitCode = 1;
+      return;
+    }
+    action = { action: "kick", peerId, ...(reason ? { reason } : {}), ...(force ? { force: true } : {}) };
   } else {
     console.error(`未知授权模式：${sub}（支持 observe | silent | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId> [--all | --mention-only]）`);
     process.exitCode = 1;
@@ -1280,11 +1298,12 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
     return;
   }
   if (!resp.ok) {
-    console.error(`❌ 授权变更失败：${resp.error ?? "未知错误"}`);
+    console.error(`❌ 操作失败：${resp.error ?? "未知错误"}`);
     process.exitCode = 1;
     return;
   }
-  console.log(`✅ 授权模式已更新：${(resp.data as { summary?: string })?.summary ?? sub}`);
+  const info = (resp.data as { info?: string; summary?: string })?.info ?? (resp.data as { summary?: string })?.summary;
+  console.log(sub === "kick" ? `✅ ${info ?? "已移出"}` : `✅ 授权模式已更新：${info ?? sub}`);
 }
 
 /**

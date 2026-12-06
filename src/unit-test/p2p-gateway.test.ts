@@ -2105,10 +2105,19 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(leader.active).toBe(true);
     expect(leader.currentRoomId).toBe("kick-room");
 
-    // 2. Leader kicks verified local idle peer by short name -> localIdle leaves cleanly & wipes its snapshot!
+    // 2. Leader tries to kick verified local peer whose window IS STILL OPEN -> MUST BE REJECTED without --force!
     const idleKickedEvents: any[] = [];
     localIdle.on("kicked", (ev) => idleKickedEvents.push(ev));
-    const kLocal = leader.kickPeer("IdleCodex", { reason: "长期不活跃" });
+    const kBlockedOpen = leader.kickPeer("IdleCodex", { reason: "误踢活窗口" });
+    expect(kBlockedOpen.ok).toBe(false);
+    expect(kBlockedOpen.action).toBe("rejected");
+    expect(kBlockedOpen.info).toContain("拒绝踢出");
+    expect(localIdle.active).toBe(true);
+
+    // 2b. Once the local peer's window closes (`windowOpen=false`, e.g. parked mailbox), kick succeeds cleanly & wipes snapshot!
+    localIdle.setWindowOpen(false);
+    await waitFor(() => leader.getStatus().peers.find((p) => p.peerId === rIdle.peerId)?.windowOpen === false);
+    const kLocal = leader.kickPeer("IdleCodex", { reason: "窗口已关闭" });
     expect(kLocal.ok).toBe(true);
     expect(kLocal.action).toBe("local_kicked");
     await waitFor(() => !localIdle.active && idleKickedEvents.length === 1);
@@ -2148,12 +2157,36 @@ describe("Restart persistence with exact authorization restoration", () => {
     gateways.push(gw);
     await gw.start();
 
+    const openCid = "33333333-4444-5555-6666-777777777777";
     const j1 = await gwControl(gw, "agy:gwk-1", { action: "join", options: { room: "gw-kick-room", name: "LeaderAgy" } }, { agentType: "agy" });
     const j2 = await gwControl(gw, "agy:gwk-2", { action: "join", options: { room: "gw-kick-room", name: "ZombieAgy" } }, { agentType: "agy" });
-    expect(j1.ok && j2.ok).toBe(true);
+    const j3 = await gwControl(
+      gw,
+      `agy:${openCid}`,
+      { action: "join", options: { room: "gw-kick-room", name: "OpenAgy" } },
+      {
+        agentType: "agy",
+        agyContext: { conversationId: openCid, lsAddress: "127.0.0.1:45555", csrfToken: "tok-open" },
+      },
+    );
+    expect(j1.ok && j2.ok && j3.ok).toBe(true);
     const zombiePeerId = (j2.data as any).peerId as string;
-    await waitFor(async () => ((await gwControl(gw, "agy:gwk-1", { action: "who" }, { agentType: "agy" })).data as any).peers.length === 2);
+    await waitFor(async () => ((await gwControl(gw, "agy:gwk-1", { action: "who" }, { agentType: "agy" })).data as any).peers.length === 3);
 
+    // 1. OpenAgy has an active open window (`agyContext !== null`) -> normal kick AND ungranted `--force` MUST be rejected!
+    const refuseOpen = await gwControl(gw, "agy:gwk-1", { action: "kick", peerId: "OpenAgy" }, { agentType: "agy" });
+    expect(refuseOpen.ok).toBe(false);
+    expect(refuseOpen.error).toContain("拒绝踢出");
+    const refuseUngrantedForce = await gwControl(
+      gw,
+      "agy:gwk-1",
+      { action: "kick", peerId: "OpenAgy", force: true },
+      { agentType: "agy" },
+    );
+    expect(refuseUngrantedForce.ok).toBe(false);
+    expect(refuseUngrantedForce.error).toContain("安全策略拒绝");
+
+    // 2. ZombieAgy has NO open window (`agyContext === null`) -> normal kick cleanly evicts it and wipes snapshot!
     const kicked = await gwControl(
       gw,
       "agy:gwk-1",
@@ -2164,11 +2197,21 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect((kicked.data as any).action).toBe("local_kicked");
     expect((kicked.data as any).targetPeerId).toBe(zombiePeerId);
 
-    // ZombieAgy snapshot is wiped and its session is removed from gateway!
+    // ZombieAgy snapshot is wiped and its session is removed from gateway; OpenAgy remains untouched!
     expect(loadRoomSnapshot("agy:gwk-2", { dir: snapshotDir })).toBeNull();
     const who1 = ((await gwControl(gw, "agy:gwk-1", { action: "who" }, { agentType: "agy" })).data as any).peers;
-    expect(who1.length).toBe(1);
+    expect(who1.length).toBe(2);
     const who2 = await gwControl(gw, "agy:gwk-2", { action: "who" }, { agentType: "agy" });
     expect((who2.data as any)?.active).toBeFalsy();
+
+    // 3. Human grant channel `--force` CAN evict OpenAgy when explicitly approved!
+    const forceKicked = await gwControl(
+      gw,
+      "agy:gwk-1",
+      { action: "kick", peerId: "OpenAgy", force: true, reason: "人工强制清理" },
+      { agentType: "agy", grantChannel: true },
+    );
+    expect(forceKicked.ok).toBe(true);
+    expect(loadRoomSnapshot(`agy:${openCid}`, { dir: snapshotDir })).toBeNull();
   });
 });

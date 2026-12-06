@@ -404,6 +404,12 @@ export class P2PGatewayServer {
           writeSessionToken(snap.snapshotKey, sess.sessionToken, this.runtimeRoot);
           if (snap.snapshotKey.startsWith("claude:")) {
             this.parkedMailboxes.add(snap.snapshotKey);
+            sess.node.setWindowOpen(false);
+          } else if (snap.agentType === "agy" && !sess.agyContext) {
+            // Restored Agy session without an attached live window context yet -> mark window closed until window refreshes
+            sess.node.setWindowOpen(false);
+          } else if (snap.agentType === "cli" && sess.streamListeners.size === 0 && sess.waiters.size === 0) {
+            sess.node.setWindowOpen(false);
           }
           restoredSessions.push(sess);
         }
@@ -597,6 +603,7 @@ export class P2PGatewayServer {
       });
       sess.agyContext = ctx;
       sess.agyDeliveryFailures = 0;
+      sess.node.setWindowOpen(true);
 
       // Flush any backlog received while Antigravity was offline strictly as a read-only summary
       // (no trusted instruction badges or execution hints) and disclose any dropped count.
@@ -680,6 +687,7 @@ export class P2PGatewayServer {
           if (sess.codexQueueFailures >= 3) {
             sess.codexQueueContext = null;
             sess.codexQueuePending.length = 0;
+            sess.node.setWindowOpen(false);
             return;
           }
         }
@@ -734,6 +742,7 @@ export class P2PGatewayServer {
             this.log(`[${sess.sessionKey}] agy delivery failed 3x (window restarted/closed); detaching stale agyContext and keeping room alive`);
             sess.agyContext = null;
             sess.agyQueue.length = 0;
+            sess.node.setWindowOpen(false);
             return;
           }
         }
@@ -936,6 +945,7 @@ export class P2PGatewayServer {
           return Response.json({ ok: false, error: "snapshot not found for mailbox parking" }, { status: 404 });
         }
         this.parkedMailboxes.add(snapshotKey);
+        sess.node.setWindowOpen(false);
         void sess.node.dialRestoredPeers(2_000).catch(() => {});
         this.log(`parked machine mailbox for ${snapshotKey} (room="${restored.roomId}", peer=${restored.peerId})`);
         return Response.json({ ok: true, roomId: restored.roomId, peerId: restored.peerId });
@@ -1537,10 +1547,53 @@ export class P2PGatewayServer {
               break;
             }
           }
-          const isExternalLocalProxy = this.proxyRoutes.has(`${roomId}\0${resolvedId}`);
+          const proxyEntry = this.proxyRoutes.get(`${roomId}\0${resolvedId}`);
+          const isExternalLocalProxy = Boolean(proxyEntry);
+          const isExternalPidAlive = (pid: number): boolean => {
+            if (!pid || pid <= 0) return false;
+            try {
+              process.kill(pid, 0);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          const isHostedSessionWindowOpen = (target: HostedSession): boolean => {
+            // Parked offline mailbox (closed Claude window) is explicitly NOT open!
+            if (this.parkedMailboxes.has(target.sessionKey)) return false;
+            // Live `/stream` listener or blocking `wait` means an interactive terminal is actively attached
+            if (target.streamListeners.size > 0 || target.waiters.size > 0) return true;
+            if (target.agentType === "agy") {
+              // Agy window is open iff an active LS/CSRF delivery context is attached
+              return target.agyContext !== null;
+            }
+            if (target.sessionKey.startsWith("codex-queue:") || target.sessionKey.startsWith("codex-desktop:")) {
+              return target.codexQueueContext !== null;
+            }
+            // Plain CLI session: open only if explicitly marked windowOpen & recently active (< 30 min)
+            return target.node.isWindowOpen() && Date.now() - target.node.getLastControlActivityAt() < 30 * 60 * 1000;
+          };
+          const targetWindowOpen: boolean | undefined = hostedTarget
+            ? isHostedSessionWindowOpen(hostedTarget)
+            : proxyEntry
+              ? proxyEntry.ownerPid > 0
+                ? isExternalPidAlive(proxyEntry.ownerPid)
+                : true
+              : undefined;
+
+          const forceRequested = body.force === true;
+          if (forceRequested && req.headers.get("x-abg-grant-channel") !== "p2p-grant") {
+            return Response.json(
+              { ok: false, error: "安全策略拒绝强制踢出活跃窗口：仅人工审批通道允许 `--force`（`abg p2p-grant kick <peerId> --force`）" },
+              { status: 403 },
+            );
+          }
+
           const res = node.kickPeer(resolvedId, {
             reason: body.reason,
             localOverride: Boolean(hostedTarget || isExternalLocalProxy),
+            targetWindowOpen,
+            force: forceRequested,
           });
           if (!res.ok) {
             return Response.json({ ok: false, data: res, error: res.info }, { status: 400 });

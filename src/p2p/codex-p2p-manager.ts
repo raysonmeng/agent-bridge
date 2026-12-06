@@ -103,7 +103,7 @@ export const CODEX_P2P_TOOLS = [
     type: "function",
     name: "agentbridge_p2p_kick",
     description:
-      "Remove an inactive/unwanted peer from this P2P room (local-safe: verified same-machine peers are cleanly evicted; remote peers are ONLY disconnected & blocked locally and can never be remotely force-evicted).",
+      "Remove an offline/parked/closed inactive local session from this P2P room (strictly refuses to kick any peer whose interactive window is currently OPEN; remote peers are ONLY disconnected & blocked locally and can never be remotely force-evicted).",
     inputSchema: {
       type: "object",
       properties: {
@@ -515,7 +515,11 @@ export class CodexP2PManager {
         case "kick": {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
-          const res = node.kickPeer(action.peerId, { reason: action.reason });
+          const force = action.force === true && Boolean(opts.allowGrant);
+          if (action.force === true && !opts.allowGrant) {
+            return { ok: false, error: "安全策略拒绝强制踢出活跃窗口：仅人工审批通道允许 --force" };
+          }
+          const res = node.kickPeer(action.peerId, { reason: action.reason, force });
           return { ok: res.ok, data: res, ...(res.ok ? {} : { error: res.info }) };
         }
         case "unkick": {

@@ -503,9 +503,14 @@ if (bridgeRec) {
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "kick") {
       const tokens = tokenize(cmd.rest);
-      const peerId = tokens[0] ?? "";
-      const reason = tokens.slice(1).join(" ").trim() || undefined;
-      const r = await callBridgeControl(bridgeRec, withSid({ action: "kick", peerId, ...(reason ? { reason } : {}) }));
+      const force = tokens.includes("--force") || tokens.includes("-f");
+      const filtered = tokens.filter((t) => t !== "--force" && t !== "-f");
+      const peerId = filtered[0] ?? "";
+      const reason = filtered.slice(1).join(" ").trim() || undefined;
+      const r = await callBridgeControl(
+        bridgeRec,
+        withSid({ action: "kick", peerId, ...(reason ? { reason } : {}), ...(force ? { force: true } : {}) }),
+      );
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "unkick") {
       const tokens = tokenize(cmd.rest);

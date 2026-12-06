@@ -482,8 +482,9 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
   if (action === "kick") {
     const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : undefined;
-    if (!peerId) return { ok: false, text: "用法：`/abg kick <peerId或成员短名> [原因]`" };
-    const res = p2pNode.kickPeer(peerId, { reason });
+    const force = body.force === true;
+    if (!peerId) return { ok: false, text: "用法：`/abg kick <peerId或成员短名> [--force] [原因]`" };
+    const res = p2pNode.kickPeer(peerId, { reason, force });
     return { ok: res.ok, text: res.ok ? `✅ ${res.info}` : `❌ ${res.info}` };
   }
   if (action === "unkick") {

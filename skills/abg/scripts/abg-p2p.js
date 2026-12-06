@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("2a9110e", "source"),
+    commit: defineString("6240c17", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("fb9306729238", "source")
+    codeHash: defineString("dbee593c0987", "source")
   });
 });
 
@@ -9479,6 +9479,7 @@ function sanitizePeerInfo(raw) {
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
+  const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   return {
     peerId,
     displayName,
@@ -9486,7 +9487,8 @@ function sanitizePeerInfo(raw) {
     endpoints,
     seq,
     ...identityPubKey ? { identityPubKey } : {},
-    ...modeTag ? { modeTag } : {}
+    ...modeTag ? { modeTag } : {},
+    ...windowOpen !== undefined ? { windowOpen } : {}
   };
 }
 var MAX_SEEN_IDS = 2048, SEEN_TTL_MS, MAX_OUTBOX = 50, MAX_AUTH_FAILS = 5, AUTH_LOCKOUT_MS2 = 60000, INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4, P2PRoomNode;
@@ -9540,6 +9542,7 @@ var init_p2p_room_node = __esm(() => {
     proxyKeepaliveTimer = null;
     gossipTimer = null;
     lastAllSentAt = 0;
+    windowOpen;
     constructor(opts) {
       super();
       this.opts = opts;
@@ -9548,6 +9551,7 @@ var init_p2p_room_node = __esm(() => {
       this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
       this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
       this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+      this.windowOpen = opts.windowOpen ?? true;
       this.localMachineSecret = opts.localMachineSecret !== undefined ? opts.localMachineSecret : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
     }
     get active() {
@@ -9587,6 +9591,25 @@ var init_p2p_room_node = __esm(() => {
       this.opts.snapshotKey = clean;
       if (this.active) {
         this.persistSnapshotNow();
+      }
+    }
+    isWindowOpen() {
+      return this.windowOpen;
+    }
+    setWindowOpen(open) {
+      if (this.windowOpen === open)
+        return;
+      this.windowOpen = open;
+      if (this.selfPeer) {
+        this.selfPeer = {
+          ...this.selfPeer,
+          windowOpen: open,
+          seq: Math.max(this.selfPeer.seq + 1, Date.now())
+        };
+        this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+        if (this.active && this.links.size > 0) {
+          this.scheduleGossip();
+        }
       }
     }
     resolvePeerRef(query) {
@@ -9919,7 +9942,8 @@ var init_p2p_room_node = __esm(() => {
         agentType: this.opts.agentType,
         endpoints,
         seq: Date.now(),
-        identityPubKey: this.identity.publicKey
+        identityPubKey: this.identity.publicKey,
+        windowOpen: this.windowOpen
       };
       this.knownPeers.clear();
       this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -10088,7 +10112,8 @@ var init_p2p_room_node = __esm(() => {
         endpoints,
         seq: 1,
         identityPubKey: this.identity.publicKey,
-        modeTag: formatCompactModeTag(this.policy)
+        modeTag: formatCompactModeTag(this.policy),
+        windowOpen: this.windowOpen
       };
       this.knownPeers.clear();
       this.knownPeers.set(peerId, this.selfPeer);
@@ -11372,6 +11397,18 @@ var init_p2p_room_node = __esm(() => {
         return { ok: false, action: "rejected", info: `\u623F\u95F4\u4E2D\u672A\u627E\u5230\u6210\u5458\u300C${peerQuery}\u300D` };
       }
       if (isTargetLocal) {
+        const isOnlineLinked = this.links.has(targetPeerId);
+        const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
+        const targetWindowOpen = opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+        if (targetWindowOpen && !opts.force) {
+          return {
+            ok: false,
+            targetPeerId,
+            targetName,
+            action: "rejected",
+            info: `\u62D2\u7EDD\u8E22\u51FA\uFF1A\u672C\u673A\u4F1A\u8BDD\u300C${targetName} (${targetPeerId})\u300D\u5F53\u524D\u7A97\u53E3\u4ECD\u5904\u4E8E\u6253\u5F00\u6D3B\u8DC3\u72B6\u6001\u3002\u8BF7\u5BF9\u65B9\u81EA\u884C /abg leave\uFF0C\u6216\u4EBA\u5DE5\u52A0 --force \u5F3A\u5236\u8E22\u51FA`
+          };
+        }
         const link = this.links.get(targetPeerId);
         if (link) {
           try {
@@ -11381,7 +11418,8 @@ var init_p2p_room_node = __esm(() => {
               targetPeerId,
               kickerPeerId: this.selfPeer.peerId,
               kickerName: this.selfPeer.displayName,
-              ...reason ? { reason } : {}
+              ...reason ? { reason } : {},
+              ...opts.force ? { force: true } : {}
             });
           } catch {}
         }
@@ -11431,6 +11469,10 @@ var init_p2p_room_node = __esm(() => {
         return;
       if (!this.verifiedLocalPeers.has(fromPeerId)) {
         this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
+        return;
+      }
+      if (this.windowOpen && frame.force !== true) {
+        this.log(`ignored non-forced peer_kick from ${fromPeerId} because this session window is open`);
         return;
       }
       const kickerName = sanitizeInline(frame.kickerName || fromPeerId, 40);
@@ -11982,6 +12024,11 @@ class P2PGatewayServer {
           writeSessionToken(snap.snapshotKey, sess.sessionToken, this.runtimeRoot);
           if (snap.snapshotKey.startsWith("claude:")) {
             this.parkedMailboxes.add(snap.snapshotKey);
+            sess.node.setWindowOpen(false);
+          } else if (snap.agentType === "agy" && !sess.agyContext) {
+            sess.node.setWindowOpen(false);
+          } else if (snap.agentType === "cli" && sess.streamListeners.size === 0 && sess.waiters.size === 0) {
+            sess.node.setWindowOpen(false);
           }
           restoredSessions.push(sess);
         }
@@ -12142,6 +12189,7 @@ class P2PGatewayServer {
       });
       sess.agyContext = ctx;
       sess.agyDeliveryFailures = 0;
+      sess.node.setWindowOpen(true);
       if (sess.pendingBacklog.length > 0 && sess.node.active) {
         const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
         const dropped = sess.droppedBacklogCount;
@@ -12217,6 +12265,7 @@ ${replyHint}`;
           if (sess.codexQueueFailures >= 3) {
             sess.codexQueueContext = null;
             sess.codexQueuePending.length = 0;
+            sess.node.setWindowOpen(false);
             return;
           }
         }
@@ -12263,6 +12312,7 @@ ${replyHint}`;
             this.log(`[${sess.sessionKey}] agy delivery failed 3x (window restarted/closed); detaching stale agyContext and keeping room alive`);
             sess.agyContext = null;
             sess.agyQueue.length = 0;
+            sess.node.setWindowOpen(false);
             return;
           }
         }
@@ -12426,6 +12476,7 @@ ${replyHint}`;
           return Response.json({ ok: false, error: "snapshot not found for mailbox parking" }, { status: 404 });
         }
         this.parkedMailboxes.add(snapshotKey);
+        sess.node.setWindowOpen(false);
         sess.node.dialRestoredPeers(2000).catch(() => {});
         this.log(`parked machine mailbox for ${snapshotKey} (room="${restored.roomId}", peer=${restored.peerId})`);
         return Response.json({ ok: true, roomId: restored.roomId, peerId: restored.peerId });
@@ -12958,10 +13009,41 @@ ${replyHint}`;
               break;
             }
           }
-          const isExternalLocalProxy = this.proxyRoutes.has(`${roomId}\x00${resolvedId}`);
+          const proxyEntry = this.proxyRoutes.get(`${roomId}\x00${resolvedId}`);
+          const isExternalLocalProxy = Boolean(proxyEntry);
+          const isExternalPidAlive = (pid) => {
+            if (!pid || pid <= 0)
+              return false;
+            try {
+              process.kill(pid, 0);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          const isHostedSessionWindowOpen = (target) => {
+            if (this.parkedMailboxes.has(target.sessionKey))
+              return false;
+            if (target.streamListeners.size > 0 || target.waiters.size > 0)
+              return true;
+            if (target.agentType === "agy") {
+              return target.agyContext !== null;
+            }
+            if (target.sessionKey.startsWith("codex-queue:") || target.sessionKey.startsWith("codex-desktop:")) {
+              return target.codexQueueContext !== null;
+            }
+            return target.node.isWindowOpen() && Date.now() - target.node.getLastControlActivityAt() < 30 * 60 * 1000;
+          };
+          const targetWindowOpen = hostedTarget ? isHostedSessionWindowOpen(hostedTarget) : proxyEntry ? proxyEntry.ownerPid > 0 ? isExternalPidAlive(proxyEntry.ownerPid) : true : undefined;
+          const forceRequested = body.force === true;
+          if (forceRequested && req.headers.get("x-abg-grant-channel") !== "p2p-grant") {
+            return Response.json({ ok: false, error: "\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\u5F3A\u5236\u8E22\u51FA\u6D3B\u8DC3\u7A97\u53E3\uFF1A\u4EC5\u4EBA\u5DE5\u5BA1\u6279\u901A\u9053\u5141\u8BB8 `--force`\uFF08`abg p2p-grant kick <peerId> --force`\uFF09" }, { status: 403 });
+          }
           const res = node.kickPeer(resolvedId, {
             reason: body.reason,
-            localOverride: Boolean(hostedTarget || isExternalLocalProxy)
+            localOverride: Boolean(hostedTarget || isExternalLocalProxy),
+            targetWindowOpen,
+            force: forceRequested
           });
           if (!res.ok) {
             return Response.json({ ok: false, data: res, error: res.info }, { status: 400 });
@@ -14170,8 +14252,15 @@ async function runP2P(rawArgs) {
     return;
   }
   if (sub === "kick") {
-    const peerId = rest[1]?.trim();
-    const reason = rest.slice(2).join(" ").trim() || undefined;
+    const rawArgs = rest.slice(1);
+    const hasForce = rawArgs.includes("--force") || rawArgs.includes("-f");
+    if (hasForce) {
+      console.error("\u26D4 \u5B89\u5168\u7B56\u7565\uFF1A\u5F3A\u5236\u8E22\u51FA\u4ECD\u6253\u5F00\u7A97\u53E3\u7684\u4F1A\u8BDD\u5FC5\u987B\u901A\u8FC7\u4EBA\u5DE5\u5BA1\u6279\u901A\u9053\uFF1A`abg p2p-grant kick <peerId|\u77ED\u540D> --force [\u539F\u56E0]`");
+      process.exitCode = 1;
+      return;
+    }
+    const peerId = rawArgs[0]?.trim();
+    const reason = rawArgs.slice(1).join(" ").trim() || undefined;
     if (!peerId) {
       console.error("\u7F3A\u5C11\u76EE\u6807\u6210\u5458\uFF1Aabg p2p kick <peerId|\u77ED\u540D> [\u539F\u56E0]");
       process.exitCode = 1;
@@ -14320,6 +14409,17 @@ async function runP2PGrant(rawArgs) {
       return;
     }
     action = { action: "unpin_peer", peerId };
+  } else if (sub === "kick") {
+    const force = grantArgs.includes("--force") || grantArgs.includes("-f");
+    const filtered = grantArgs.filter((a) => a !== "--force" && a !== "-f");
+    const peerId = filtered[0]?.trim();
+    const reason = filtered.slice(1).join(" ").trim() || undefined;
+    if (!peerId) {
+      console.error("\u7F3A\u5C11 peerId\uFF1Aabg p2p-grant kick <peerId|\u77ED\u540D> [--force] [\u539F\u56E0]");
+      process.exitCode = 1;
+      return;
+    }
+    action = { action: "kick", peerId, ...reason ? { reason } : {}, ...force ? { force: true } : {} };
   } else {
     console.error(`\u672A\u77E5\u6388\u6743\u6A21\u5F0F\uFF1A${sub}\uFF08\u652F\u6301 observe | silent | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId> [--all | --mention-only]\uFF09`);
     process.exitCode = 1;
@@ -14333,11 +14433,12 @@ async function runP2PGrant(rawArgs) {
     return;
   }
   if (!resp.ok) {
-    console.error(`\u274C \u6388\u6743\u53D8\u66F4\u5931\u8D25\uFF1A${resp.error ?? "\u672A\u77E5\u9519\u8BEF"}`);
+    console.error(`\u274C \u64CD\u4F5C\u5931\u8D25\uFF1A${resp.error ?? "\u672A\u77E5\u9519\u8BEF"}`);
     process.exitCode = 1;
     return;
   }
-  console.log(`\u2705 \u6388\u6743\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${resp.data?.summary ?? sub}`);
+  const info = resp.data?.info ?? resp.data?.summary;
+  console.log(sub === "kick" ? `\u2705 ${info ?? "\u5DF2\u79FB\u51FA"}` : `\u2705 \u6388\u6743\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${info ?? sub}`);
 }
 async function runSkill(args) {
   const sub = args[0];
