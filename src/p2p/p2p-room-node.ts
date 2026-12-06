@@ -159,6 +159,14 @@ export interface SendMessageResult {
   info: string;
 }
 
+export interface KickPeerResult {
+  ok: boolean;
+  targetPeerId?: string;
+  targetName?: string;
+  action: "local_kicked" | "remote_blocked" | "rejected";
+  info: string;
+}
+
 export interface InviteInfo {
   roomId: string;
   peerId: string;
@@ -307,6 +315,8 @@ export class P2PRoomNode extends EventEmitter {
   private readonly offlinePeers = new Set<string>();
   /** Per-peer offline outbox (max 50 msgs / 24h TTL per offline/reconnecting target peer, persisted in snapshot). */
   private readonly offlineOutboxByPeer = new Map<string, ChatPayload[]>();
+  /** Remote peerIds locally blocked by human/leader kick (cannot reconnect or deliver chat until unblocked). */
+  private readonly blockedPeers = new Set<string>();
   /** In-flight outbound dials keyed by target peerId to prevent duplicate dials. */
   private readonly dialingPeers = new Set<string>();
   /** LRU deduplication map: messageId -> timestamp. */
@@ -584,6 +594,7 @@ export class P2PRoomNode extends EventEmitter {
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer!.peerId),
       ...(this.offlinePeers.size > 0 ? { offlinePeerIds: [...this.offlinePeers] } : {}),
       ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
+      ...(this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {}),
       policy: {
         mode: snap.mode,
         wakeScope: snap.wakeScope,
@@ -831,6 +842,10 @@ export class P2PRoomNode extends EventEmitter {
         if (fresh.length > 0) this.offlineOutboxByPeer.set(pid, fresh);
       }
     }
+    this.blockedPeers.clear();
+    for (const pid of snap.blockedPeers ?? []) {
+      if (pid && pid !== snap.peerId) this.blockedPeers.add(pid);
+    }
 
     // Exact authorization & inbox restoration (including trust / full-trust & inbox capacity)
     this.policy.restoreState({
@@ -1005,6 +1020,7 @@ export class P2PRoomNode extends EventEmitter {
     this.knownPeers.set(peerId, this.selfPeer);
     this.offlinePeers.clear();
     this.offlineOutboxByPeer.clear();
+    this.blockedPeers.clear();
     this.policy.clearInbox();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -1158,6 +1174,7 @@ export class P2PRoomNode extends EventEmitter {
     this.knownPeers.clear();
     this.offlinePeers.clear();
     this.offlineOutboxByPeer.clear();
+    this.blockedPeers.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
@@ -1358,6 +1375,16 @@ export class P2PRoomNode extends EventEmitter {
           peer: this.selfPeer,
         });
         sess.close(1000, "probe_done");
+        return;
+      }
+
+      if (this.blockedPeers.has(peer.peerId)) {
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "blocked",
+          reason: "已被本节点移出/屏蔽，无法重新连接",
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
 
@@ -1977,7 +2004,7 @@ export class P2PRoomNode extends EventEmitter {
     let changed = false;
     for (const raw of peers) {
       const p = sanitizePeerInfo(raw);
-      if (!p || p.peerId === this.selfPeer.peerId) continue;
+      if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId)) continue;
       const existing = this.knownPeers.get(p.peerId);
       if (!existing || p.seq > existing.seq) {
         this.knownPeers.set(p.peerId, p);
@@ -2056,6 +2083,12 @@ export class P2PRoomNode extends EventEmitter {
       }
       return;
     }
+    if (frame.type === "peer_kick") {
+      if (frame.roomId === this.roomId) {
+        void this.handlePeerKickFrame(fromPeerId, frame);
+      }
+      return;
+    }
     if (frame.type === "chat") {
       this.handleInboundChat(fromPeerId, frame.payload);
     }
@@ -2067,6 +2100,7 @@ export class P2PRoomNode extends EventEmitter {
     if (typeof payload.messageId !== "string" || !payload.messageId) return;
     if (typeof payload.text !== "string" || payload.text.trim() === "") return;
     if (payload.originPeerId === this.selfPeer.peerId) return;
+    if (this.blockedPeers.has(payload.originPeerId) || this.blockedPeers.has(ingressPeerId)) return;
 
     // Deduplicate via bounded LRU
     if (!this.rememberMessageId(payload.messageId)) return;
@@ -2471,6 +2505,137 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   // ── Disconnect, Reconnect Grace (60s) & Heartbeat (15s/30s) ──────────────
+
+  /**
+   * Kick a peer from this room (strictly scoped to prevent remote abuse):
+   * - Same-machine verified local peer (`verifiedLocalPeers` or `localOverride`): sends `peer_kick`
+   *   so the target session cleanly exits the room (`leave()` + snapshot wipe), removes it locally,
+   *   and broadcasts a read-only room announcement.
+   * - Remote peer (different machine): NEVER tries to force-leave the remote machine; instead
+   *   disconnects it locally, adds it to `blockedPeers` (rejecting reconnects & relayed chats),
+   *   and cleans it from our roster.
+   */
+  kickPeer(
+    peerQuery: string,
+    opts: { reason?: string; localOverride?: boolean } = {},
+  ): KickPeerResult {
+    if (!this.active || !this.roomId || !this.selfPeer) {
+      return { ok: false, action: "rejected", info: "当前未加入任何房间" };
+    }
+    let targetPeerId: string;
+    try {
+      targetPeerId = this.resolvePeerRef(peerQuery);
+    } catch (err: any) {
+      return { ok: false, action: "rejected", info: err?.message ?? String(err) };
+    }
+    if (targetPeerId === this.selfPeer.peerId) {
+      return { ok: false, action: "rejected", info: "不能踢自己，退出请用 /abg leave" };
+    }
+    const targetPeer = this.knownPeers.get(targetPeerId);
+    const isTargetLocal = Boolean(opts.localOverride || this.verifiedLocalPeers.has(targetPeerId));
+    const targetName = targetPeer?.displayName ?? targetPeerId;
+    const reason = typeof opts.reason === "string" && opts.reason.trim() ? sanitizeInline(opts.reason, 120) : undefined;
+
+    if (!targetPeer && !opts.localOverride) {
+      return { ok: false, action: "rejected", info: `房间中未找到成员「${peerQuery}」` };
+    }
+
+    if (isTargetLocal) {
+      const link = this.links.get(targetPeerId);
+      if (link) {
+        try {
+          link.send({
+            type: "peer_kick",
+            roomId: this.roomId,
+            targetPeerId,
+            kickerPeerId: this.selfPeer.peerId,
+            kickerName: this.selfPeer.displayName,
+            ...(reason ? { reason } : {}),
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      this.handlePeerLeaving(targetPeerId);
+      this.broadcastSystemNotice(
+        `已将本机会话 ${targetName} (${targetPeerId}) 移出房间${reason ? `（原因：${reason}）` : ""}`,
+      );
+      return {
+        ok: true,
+        targetPeerId,
+        targetName,
+        action: "local_kicked",
+        info: `已将本机会话「${targetName} (${targetPeerId})」移出房间「${this.roomId}」${reason ? `（原因：${reason}）` : ""}`,
+      };
+    }
+
+    // Remote peer: local disconnect + blocklist ONLY (never attempt remote forced eviction!)
+    this.blockedPeers.add(targetPeerId);
+    this.handlePeerLeaving(targetPeerId);
+    this.persistSnapshotNow();
+    return {
+      ok: true,
+      targetPeerId,
+      targetName,
+      action: "remote_blocked",
+      info: `「${targetName} (${targetPeerId})」属于远程机器节点，已在本机断开并屏蔽（不会影响其远程端，防止跨机恶意踢人；如需恢复请用 /abg unkick ${targetPeerId}）`,
+    };
+  }
+
+  /** Remove a remote peerId from this node's local blocklist so it may reconnect. */
+  unkickPeer(peerId: string): { ok: boolean; info: string } {
+    if (!this.active || !this.roomId) {
+      return { ok: false, info: "当前未加入任何房间" };
+    }
+    const clean = String(peerId ?? "").trim();
+    if (!clean) return { ok: false, info: "缺少 peerId" };
+    const removed = this.blockedPeers.delete(clean);
+    if (removed) this.persistSnapshotNow();
+    return {
+      ok: true,
+      info: removed ? `已解除对「${clean}」的本机屏蔽` : `「${clean}」不在本机屏蔽列表中`,
+    };
+  }
+
+  getBlockedPeers(): string[] {
+    return [...this.blockedPeers];
+  }
+
+  private async handlePeerKickFrame(
+    fromPeerId: string,
+    frame: Extract<P2PFrame, { type: "peer_kick" }>,
+  ): Promise<void> {
+    if (!this.active || !this.selfPeer || !this.roomId) return;
+    if (frame.targetPeerId !== this.selfPeer.peerId) return;
+    // CRITICAL SECURITY BOUNDARY:
+    // ONLY accept `peer_kick` from a cryptographically verified SAME-MACHINE peer
+    // (`verifiedLocalPeers` proved via 0600 `/tmp/abg-p2p-<uid>/local-machine-secret` during direct handshake)!
+    // Remote machines can NEVER force-kick any local session — silently ignore & log!
+    if (!this.verifiedLocalPeers.has(fromPeerId)) {
+      this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
+      return;
+    }
+    const kickerName = sanitizeInline(frame.kickerName || fromPeerId, 40);
+    const reason = frame.reason ? sanitizeInline(frame.reason, 120) : undefined;
+    const roomId = this.roomId;
+    const noticeText = `你已被本机会话 ${kickerName} (${fromPeerId}) 移出房间「${roomId}」${reason ? `（原因：${reason}）` : ""}`;
+    this.log(`[P2P] Kicked by verified local peer ${fromPeerId}: ${noticeText}`);
+    const notice: SystemNoticeEvaluation = {
+      messageId: randomUUID(),
+      roomId,
+      originPeerId: fromPeerId,
+      originName: kickerName,
+      originAgentType: this.knownPeers.get(fromPeerId)?.agentType ?? "cli",
+      text: noticeText,
+      ts: Date.now(),
+      trusted: false,
+      shouldWake: this.policy.getMode() !== "silent",
+      renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(roomId, 64)}] ${kickerName} (${sanitizeInline(fromPeerId, 60)})：「${noticeText}」（你已退出该房间）`,
+    };
+    this.emit("systemNotice", notice);
+    this.emit("kicked", { roomId, byPeerId: fromPeerId, byName: kickerName, reason });
+    await this.leave().catch(() => {});
+  }
 
   private handlePeerLeaving(peerId: string): void {
     const link = this.links.get(peerId);

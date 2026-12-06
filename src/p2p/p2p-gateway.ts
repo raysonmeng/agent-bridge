@@ -1511,6 +1511,67 @@ export class P2PGatewayServer {
             data: { removed, peerId: body.peerId, summary: removed ? `已解除 ${body.peerId} 的公钥钉住` : `未找到 ${body.peerId} 的已钉公钥` },
           });
         }
+        case "kick": {
+          if (!node.active || !node.currentRoomId) {
+            return Response.json({ ok: false, error: "当前未加入任何房间" });
+          }
+          const rawPeer = typeof body.peerId === "string" ? body.peerId.trim() : "";
+          if (!rawPeer) return Response.json({ ok: false, error: "缺少要移出的 peerId 或成员短名" }, { status: 400 });
+          const roomId = node.currentRoomId;
+          let resolvedId: string;
+          try {
+            resolvedId = node.resolvePeerRef(rawPeer);
+          } catch (err: any) {
+            return Response.json({ ok: false, error: err?.message ?? String(err) }, { status: 400 });
+          }
+          // Check if target is a locally hosted session in THIS gateway (including offline/parked mailboxes!)
+          let hostedTarget: HostedSession | null = null;
+          for (const candidate of this.sessions.values()) {
+            if (
+              candidate.sessionKey !== sess.sessionKey &&
+              candidate.node.active &&
+              candidate.node.currentRoomId === roomId &&
+              candidate.node.currentPeerId === resolvedId
+            ) {
+              hostedTarget = candidate;
+              break;
+            }
+          }
+          const isExternalLocalProxy = this.proxyRoutes.has(`${roomId}\0${resolvedId}`);
+          const res = node.kickPeer(resolvedId, {
+            reason: body.reason,
+            localOverride: Boolean(hostedTarget || isExternalLocalProxy),
+          });
+          if (!res.ok) {
+            return Response.json({ ok: false, data: res, error: res.info }, { status: 400 });
+          }
+          // If target was a locally hosted session (e.g. Agy/Codex/CLI or parked Claude mailbox — even offline/unlinked),
+          // cleanly force it to leave and wipe its persisted snapshot so it never comes back as a zombie!
+          if (hostedTarget && res.action === "local_kicked") {
+            const targetKey = hostedTarget.sessionKey;
+            await hostedTarget.node.leave().catch(() => {});
+            removeSessionToken(targetKey, this.runtimeRoot);
+            this.parkedMailboxes.delete(targetKey);
+            this.sessions.delete(targetKey);
+            for (const closeFn of [...hostedTarget.streamCloseFns]) {
+              try {
+                closeFn();
+              } catch {
+                /* ignore */
+              }
+            }
+            hostedTarget.streamCloseFns.clear();
+            hostedTarget.streamListeners.clear();
+          }
+          return Response.json({ ok: true, data: res });
+        }
+        case "unkick": {
+          if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
+          const rawPeer = typeof body.peerId === "string" ? body.peerId.trim() : "";
+          if (!rawPeer) return Response.json({ ok: false, error: "缺少要解除屏蔽的 peerId" }, { status: 400 });
+          const res = node.unkickPeer(rawPeer);
+          return Response.json({ ok: res.ok, data: res, ...(res.ok ? {} : { error: res.info }) });
+        }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });
       }

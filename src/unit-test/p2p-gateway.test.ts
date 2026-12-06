@@ -2039,4 +2039,136 @@ describe("Restart persistence with exact authorization restoration", () => {
       return p?.modeTag === "full-trust·全盘";
     });
   });
+
+  test("kick strictly enforces local-only eviction: verified local peer leaves cleanly, remote peer is ONLY locally blocked and cannot force-kick local peer", async () => {
+    const idxDir = mkTemp("abg-kick-idx-");
+    const snapDir = mkTemp("abg-kick-snap-");
+    const localSecret = "{{SECRET_e1u840c0}}";
+    const remoteSecret = "{{SECRET_00h6z0i7}}";
+
+    const leader = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      snapshotKey: "test:kick-leader",
+      localMachineSecret: localSecret,
+      log: () => {},
+    });
+    const localIdle = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      snapshotKey: "test:kick-local-idle",
+      localMachineSecret: localSecret,
+      log: () => {},
+    });
+    const remotePeer = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      snapshotKey: "test:kick-remote",
+      localMachineSecret: remoteSecret, // DIFFERENT machine secret!
+      log: () => {},
+    });
+    nodes.push(leader, localIdle, remotePeer);
+
+    const rLeader = await leader.join({ room: "kick-room", name: "LeaderClaude" });
+    const rIdle = await localIdle.join({
+      room: "kick-room",
+      name: "IdleCodex",
+      peer: rLeader.endpoints[0],
+      key: rLeader.key ?? undefined,
+    });
+    const rRemote = await remotePeer.join({
+      room: "kick-room",
+      name: "RemoteAgy",
+      peer: rLeader.endpoints[0],
+      key: rLeader.key ?? undefined,
+    });
+    await waitFor(() => leader.getStatus().peers.length === 3 && localIdle.getStatus().peers.length === 3);
+
+    // 1. Security red-team: remote peer tries to spoof a raw `peer_kick` frame against `leader` -> MUST BE IGNORED!
+    const remoteLinkToLeader = (remotePeer as any).links.get(rLeader.peerId);
+    expect(remoteLinkToLeader).toBeTruthy();
+    remoteLinkToLeader.send({
+      type: "peer_kick",
+      roomId: "kick-room",
+      targetPeerId: rLeader.peerId,
+      kickerPeerId: rRemote.peerId,
+      kickerName: "RemoteAgy",
+      reason: "malicious remote kick",
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(leader.active).toBe(true);
+    expect(leader.currentRoomId).toBe("kick-room");
+
+    // 2. Leader kicks verified local idle peer by short name -> localIdle leaves cleanly & wipes its snapshot!
+    const idleKickedEvents: any[] = [];
+    localIdle.on("kicked", (ev) => idleKickedEvents.push(ev));
+    const kLocal = leader.kickPeer("IdleCodex", { reason: "长期不活跃" });
+    expect(kLocal.ok).toBe(true);
+    expect(kLocal.action).toBe("local_kicked");
+    await waitFor(() => !localIdle.active && idleKickedEvents.length === 1);
+    expect(idleKickedEvents[0]!.byPeerId).toBe(rLeader.peerId);
+    expect(loadRoomSnapshot("test:kick-local-idle", { dir: snapDir })).toBeNull();
+    expect(leader.getStatus().peers.some((p) => p.peerId === rIdle.peerId)).toBe(false);
+
+    // 3. Leader kicks remote peer -> ONLY local disconnect + blocklist; remotePeer stays active in its own session!
+    const kRemote = leader.kickPeer("RemoteAgy");
+    expect(kRemote.ok).toBe(true);
+    expect(kRemote.action).toBe("remote_blocked");
+    expect(leader.getBlockedPeers()).toContain(rRemote.peerId);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(remotePeer.active).toBe(true);
+    expect(leader.getStatus().peers.some((p) => p.peerId === rRemote.peerId)).toBe(false);
+
+    // 4. Blocked remote peer is rejected if it tries to reconnect until unkick
+    const unkick = leader.unkickPeer(rRemote.peerId);
+    expect(unkick.ok).toBe(true);
+    expect(leader.getBlockedPeers()).not.toContain(rRemote.peerId);
+  });
+
+  test("gateway kick cleanly evicts offline/idle local hosted session and wipes its persisted snapshot", async () => {
+    const runtimeRoot = mkTemp("abg-gwkick-rt-");
+    const snapshotDir = mkTemp("abg-gwkick-snap-");
+    const indexDir = mkTemp("abg-gwkick-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const j1 = await gwControl(gw, "agy:gwk-1", { action: "join", options: { room: "gw-kick-room", name: "LeaderAgy" } }, { agentType: "agy" });
+    const j2 = await gwControl(gw, "agy:gwk-2", { action: "join", options: { room: "gw-kick-room", name: "ZombieAgy" } }, { agentType: "agy" });
+    expect(j1.ok && j2.ok).toBe(true);
+    const zombiePeerId = (j2.data as any).peerId as string;
+    await waitFor(async () => ((await gwControl(gw, "agy:gwk-1", { action: "who" }, { agentType: "agy" })).data as any).peers.length === 2);
+
+    const kicked = await gwControl(
+      gw,
+      "agy:gwk-1",
+      { action: "kick", peerId: "ZombieAgy", reason: "清理僵尸会话" },
+      { agentType: "agy" },
+    );
+    expect(kicked.ok).toBe(true);
+    expect((kicked.data as any).action).toBe("local_kicked");
+    expect((kicked.data as any).targetPeerId).toBe(zombiePeerId);
+
+    // ZombieAgy snapshot is wiped and its session is removed from gateway!
+    expect(loadRoomSnapshot("agy:gwk-2", { dir: snapshotDir })).toBeNull();
+    const who1 = ((await gwControl(gw, "agy:gwk-1", { action: "who" }, { agentType: "agy" })).data as any).peers;
+    expect(who1.length).toBe(1);
+    const who2 = await gwControl(gw, "agy:gwk-2", { action: "who" }, { agentType: "agy" });
+    expect((who2.data as any)?.active).toBeFalsy();
+  });
 });

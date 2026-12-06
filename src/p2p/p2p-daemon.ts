@@ -45,6 +45,8 @@ export type P2PControlAction =
   | { action: "mode_receive"; receive: SafeReceiveModeAction }
   | { action: "mode_grant"; grant: "trust" | "untrust" | "full-trust"; peerId?: string; wakeScope?: WakeScope }
   | { action: "unpin_peer"; peerId: string }
+  | { action: "kick"; peerId: string; reason?: string }
+  | { action: "unkick"; peerId: string }
   | { action: "shutdown" };
 
 export interface P2PControlResponse {

@@ -479,6 +479,19 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     ];
     return { ok: true, text: lines.join("\n") };
   }
+  if (action === "kick") {
+    const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
+    const reason = typeof body.reason === "string" ? body.reason.trim() : undefined;
+    if (!peerId) return { ok: false, text: "用法：`/abg kick <peerId或成员短名> [原因]`" };
+    const res = p2pNode.kickPeer(peerId, { reason });
+    return { ok: res.ok, text: res.ok ? `✅ ${res.info}` : `❌ ${res.info}` };
+  }
+  if (action === "unkick") {
+    const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";
+    if (!peerId) return { ok: false, text: "用法：`/abg unkick <peerId>`" };
+    const res = p2pNode.unkickPeer(peerId);
+    return { ok: res.ok, text: res.ok ? `✅ ${res.info}` : `❌ ${res.info}` };
+  }
   if (action === "leave") {
     closeAllMonitorStreams();
     const res = await p2pNode.leave();
@@ -777,6 +790,14 @@ claude.setP2PRoomHandler({
   say: (options) => {
     applyPendingHumanModeGrant();
     return p2pNode.send(options);
+  },
+  kick: (peerId, reason) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.kickPeer(peerId, { reason });
+  },
+  unkick: (peerId) => {
+    applyPendingHumanModeGrant();
+    return p2pNode.unkickPeer(peerId);
   },
   setObserve: () => {
     p2pNode.commitPolicy((p) => p.setObserve());

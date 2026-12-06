@@ -110,6 +110,7 @@ export type P2PFrame =
         | "lock_mismatch"
         | "bad_key"
         | "identity_mismatch"
+        | "blocked"
         | "rate_limited"
         | "room_full"
         | "bad_frame";
@@ -128,6 +129,14 @@ export type P2PFrame =
       type: "peer_leaving";
       roomId: string;
       peerId: string;
+    }
+  | {
+      type: "peer_kick";
+      roomId: string;
+      targetPeerId: string;
+      kickerPeerId: string;
+      kickerName: string;
+      reason?: string;
     }
   | {
       type: "ping";

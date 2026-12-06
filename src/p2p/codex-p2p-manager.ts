@@ -99,6 +99,21 @@ export const CODEX_P2P_TOOLS = [
     description: "Leave this Codex thread's P2P room, close the listening port, and wipe the in-memory room key.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    type: "function",
+    name: "agentbridge_p2p_kick",
+    description:
+      "Remove an inactive/unwanted peer from this P2P room (local-safe: verified same-machine peers are cleanly evicted; remote peers are ONLY disconnected & blocked locally and can never be remotely force-evicted).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        peer_id: { type: "string", minLength: 1, maxLength: 128 },
+        reason: { type: "string", maxLength: 120 },
+      },
+      required: ["peer_id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const CODEX_P2P_TOOL_NAMES = new Set(CODEX_P2P_TOOLS.map((t) => t.name));
@@ -497,6 +512,18 @@ export class CodexP2PManager {
           else return { ok: false, error: "缺少 peerId 参数" };
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
+        case "kick": {
+          const node = this.nodes.get(key);
+          if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
+          const res = node.kickPeer(action.peerId, { reason: action.reason });
+          return { ok: res.ok, data: res, ...(res.ok ? {} : { error: res.info }) };
+        }
+        case "unkick": {
+          const node = this.nodes.get(key);
+          if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
+          const res = node.unkickPeer(action.peerId);
+          return { ok: res.ok, data: res, ...(res.ok ? {} : { error: res.info }) };
+        }
         default:
           return { ok: false, error: "不支持的 P2P 操作" };
       }
@@ -613,6 +640,13 @@ export class CodexP2PManager {
     }
     if (name === "agentbridge_p2p_leave") {
       const resp = await this.handleControl({ action: "leave" });
+      return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+    }
+    if (name === "agentbridge_p2p_kick") {
+      const peerId = typeof args.peer_id === "string" ? args.peer_id.trim() : "";
+      const reason = typeof args.reason === "string" ? args.reason.trim() : undefined;
+      if (!peerId) return wrap(false, "peer_id is required");
+      const resp = await this.handleControl({ action: "kick", peerId, ...(reason ? { reason } : {}) });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     return wrap(false, `Unknown P2P tool: ${name}`);

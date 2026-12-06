@@ -31,6 +31,7 @@ import type {
   InviteInfo,
   JoinRoomOptions,
   JoinRoomResult,
+  KickPeerResult,
   RoomStatusSnapshot,
   SendMessageOptions,
   SendMessageResult,
@@ -54,6 +55,8 @@ export interface P2PRoomToolHandler {
   inboxStats?(): { remaining: number; maxSize: number };
   setInboxMaxSize?(maxItems: number): { remaining: number; maxSize: number };
   say(options: SendMessageOptions): SendMessageResult;
+  kick?(peerId: string, reason?: string): KickPeerResult;
+  unkick?(peerId: string): { ok: boolean; info: string };
   setObserve(): { mode: string; summary: string };
   setReceiveMode?(action: SafeReceiveModeAction): { mode: string; summary: string };
 }
@@ -678,6 +681,19 @@ export class ClaudeAdapter extends EventEmitter {
           inputSchema: { type: "object" as const, properties: {}, required: [] },
         },
         {
+          name: "abg_room_kick",
+          description:
+            "Remove an inactive/unwanted peer from the room (strictly local-safe: verified same-machine peers are cleanly evicted from the room; remote-machine peers are ONLY disconnected & blocked locally and can NEVER be remotely force-evicted). Supports peerId or unique short name.",
+          inputSchema: {
+            type: "object" as const,
+            properties: {
+              peer_id: { type: "string", description: "Target peerId or unique short name (e.g. `codex`, `agy`, or full peerId)." },
+              reason: { type: "string", description: "Optional short reason shown in the room notice." },
+            },
+            required: ["peer_id"],
+          },
+        },
+        {
           name: "room_members",
           description:
             "List the current room's members (P2P session room if active, else fallback room bridge).",
@@ -756,6 +772,9 @@ export class ClaudeAdapter extends EventEmitter {
       }
       if (name === "abg_room_leave") {
         return this.handleP2PLeave();
+      }
+      if (name === "abg_room_kick") {
+        return this.handleP2PKick(args as Record<string, unknown>);
       }
 
       if (name === "room_say") {
@@ -1297,6 +1316,22 @@ export class ClaudeAdapter extends EventEmitter {
             : "当前未加入任何 P2P 房间。",
         },
       ],
+    };
+  }
+
+  private handleP2PKick(args: Record<string, unknown>) {
+    if (!this.p2pHandler?.kick) {
+      return { content: [{ type: "text" as const, text: "Error: P2P kick handler not initialized." }], isError: true };
+    }
+    const peerId = typeof args?.peer_id === "string" ? args.peer_id.trim() : "";
+    const reason = typeof args?.reason === "string" ? args.reason.trim() : undefined;
+    if (!peerId) {
+      return { content: [{ type: "text" as const, text: "Error: 'peer_id' is required." }], isError: true };
+    }
+    const res = this.p2pHandler.kick(peerId, reason);
+    return {
+      content: [{ type: "text" as const, text: res.ok ? `✅ ${res.info}` : `❌ ${res.info}` }],
+      ...(res.ok ? {} : { isError: true }),
     };
   }
 

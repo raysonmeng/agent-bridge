@@ -29,6 +29,8 @@ export interface P2PRoomSnapshot {
   offlinePeerIds?: string[];
   /** Per-peer offline outbox (held on sender when target machine itself is unreachable; flushed on target reconnect). */
   offlineOutboxByPeer?: Record<string, ChatPayload[]>;
+  /** Remote peerIds locally blocked on this node (cannot reconnect or deliver messages until unblocked). */
+  blockedPeers?: string[];
   policy: {
     mode: SessionAuthMode;
     wakeScope?: WakeScope;
@@ -147,6 +149,9 @@ function parseSnapshotRaw(
               .map(([k, v]) => [k, (v as ChatPayload[]).slice(-50)]),
           ),
         }
+      : {}),
+    ...(Array.isArray(raw.blockedPeers)
+      ? { blockedPeers: raw.blockedPeers.filter((x): x is string => typeof x === "string" && x.length > 0) }
       : {}),
     policy: {
       mode,

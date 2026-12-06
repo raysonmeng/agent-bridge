@@ -36,6 +36,8 @@ const HELP_CHEATSHEET = [
   "$abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
   "$abg mode [silent | observe [peerId,...]] [--all | --mention-only] # 只读模式 + 触发范围（全盘/仅被@）",
   "$abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 执行授权 + 触发范围（即时生效）",
+  "$abg kick <peerId|短名> [原因]                                    # 踢出本机会话（远程节点仅本机断开并屏蔽）",
+  "$abg unkick <peerId>                                             # 解除对远程节点的本机屏蔽",
   "$abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");
 
@@ -84,7 +86,7 @@ function parseCodexAbgPrompt(prompt) {
   if (!m) return null;
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
-  if (["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "leave"].includes(sub)) {
+  if (["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)) {
     return { sub, tokens: rest ? tokenize(rest) : [] };
   }
   const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
@@ -117,6 +119,10 @@ function parseCodexAbgPrompt(prompt) {
   }
   if (/^(?:谁在|成员|状态|当前状态)$/.test(fullRest)) {
     return { sub: "who", tokens: [] };
+  }
+  const kickZh = /^(?:踢[出掉]?|移出)\s+(.+)$/.exec(fullRest);
+  if (kickZh) {
+    return { sub: "kick", tokens: tokenize(kickZh[1].trim()) };
   }
   return null;
 }

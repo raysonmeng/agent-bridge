@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("16ca88f", "source"),
+  commit: defineString("2a9110e", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("f0cc6fa914d2", "source")
+  codeHash: defineString("fb9306729238", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -8656,6 +8656,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     ...raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer) ? {
       offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-50)]))
     } : {},
+    ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
@@ -9156,6 +9157,7 @@ class P2PRoomNode extends EventEmitter2 {
   reconnecting = new Map;
   offlinePeers = new Set;
   offlineOutboxByPeer = new Map;
+  blockedPeers = new Set;
   dialingPeers = new Set;
   seenMessages = new Map;
   outbox = [];
@@ -9359,6 +9361,7 @@ class P2PRoomNode extends EventEmitter2 {
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer.peerId),
       ...this.offlinePeers.size > 0 ? { offlinePeerIds: [...this.offlinePeers] } : {},
       ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
+      ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
       policy: {
         mode: snap.mode,
         wakeScope: snap.wakeScope,
@@ -9569,6 +9572,11 @@ class P2PRoomNode extends EventEmitter2 {
           this.offlineOutboxByPeer.set(pid, fresh);
       }
     }
+    this.blockedPeers.clear();
+    for (const pid of snap.blockedPeers ?? []) {
+      if (pid && pid !== snap.peerId)
+        this.blockedPeers.add(pid);
+    }
     this.policy.restoreState({
       mode: snap.policy.mode,
       wakeScope: snap.policy.wakeScope,
@@ -9712,6 +9720,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.knownPeers.set(peerId, this.selfPeer);
     this.offlinePeers.clear();
     this.offlineOutboxByPeer.clear();
+    this.blockedPeers.clear();
     this.policy.clearInbox();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -9839,6 +9848,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.knownPeers.clear();
     this.offlinePeers.clear();
     this.offlineOutboxByPeer.clear();
+    this.blockedPeers.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
@@ -10018,6 +10028,15 @@ class P2PRoomNode extends EventEmitter2 {
           peer: this.selfPeer
         });
         sess.close(1000, "probe_done");
+        return;
+      }
+      if (this.blockedPeers.has(peer.peerId)) {
+        this.sendInboundSession(sess, {
+          type: "auth_error",
+          code: "blocked",
+          reason: "\u5DF2\u88AB\u672C\u8282\u70B9\u79FB\u51FA/\u5C4F\u853D\uFF0C\u65E0\u6CD5\u91CD\u65B0\u8FDE\u63A5"
+        });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
       if (this.knownPeers.size >= MAX_PEERS_PER_ROOM && !this.knownPeers.has(peer.peerId)) {
@@ -10543,7 +10562,7 @@ class P2PRoomNode extends EventEmitter2 {
     let changed = false;
     for (const raw of peers) {
       const p = sanitizePeerInfo(raw);
-      if (!p || p.peerId === this.selfPeer.peerId)
+      if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId))
         continue;
       const existing = this.knownPeers.get(p.peerId);
       if (!existing || p.seq > existing.seq) {
@@ -10607,6 +10626,12 @@ class P2PRoomNode extends EventEmitter2 {
       }
       return;
     }
+    if (frame.type === "peer_kick") {
+      if (frame.roomId === this.roomId) {
+        this.handlePeerKickFrame(fromPeerId, frame);
+      }
+      return;
+    }
     if (frame.type === "chat") {
       this.handleInboundChat(fromPeerId, frame.payload);
     }
@@ -10621,6 +10646,8 @@ class P2PRoomNode extends EventEmitter2 {
     if (typeof payload.text !== "string" || payload.text.trim() === "")
       return;
     if (payload.originPeerId === this.selfPeer.peerId)
+      return;
+    if (this.blockedPeers.has(payload.originPeerId) || this.blockedPeers.has(ingressPeerId))
       return;
     if (!this.rememberMessageId(payload.messageId))
       return;
@@ -10949,6 +10976,109 @@ class P2PRoomNode extends EventEmitter2 {
     for (const payload of pending) {
       this.dispatchPayload(payload);
     }
+  }
+  kickPeer(peerQuery, opts = {}) {
+    if (!this.active || !this.roomId || !this.selfPeer) {
+      return { ok: false, action: "rejected", info: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" };
+    }
+    let targetPeerId;
+    try {
+      targetPeerId = this.resolvePeerRef(peerQuery);
+    } catch (err) {
+      return { ok: false, action: "rejected", info: err?.message ?? String(err) };
+    }
+    if (targetPeerId === this.selfPeer.peerId) {
+      return { ok: false, action: "rejected", info: "\u4E0D\u80FD\u8E22\u81EA\u5DF1\uFF0C\u9000\u51FA\u8BF7\u7528 /abg leave" };
+    }
+    const targetPeer = this.knownPeers.get(targetPeerId);
+    const isTargetLocal = Boolean(opts.localOverride || this.verifiedLocalPeers.has(targetPeerId));
+    const targetName = targetPeer?.displayName ?? targetPeerId;
+    const reason = typeof opts.reason === "string" && opts.reason.trim() ? sanitizeInline(opts.reason, 120) : undefined;
+    if (!targetPeer && !opts.localOverride) {
+      return { ok: false, action: "rejected", info: `\u623F\u95F4\u4E2D\u672A\u627E\u5230\u6210\u5458\u300C${peerQuery}\u300D` };
+    }
+    if (isTargetLocal) {
+      const link = this.links.get(targetPeerId);
+      if (link) {
+        try {
+          link.send({
+            type: "peer_kick",
+            roomId: this.roomId,
+            targetPeerId,
+            kickerPeerId: this.selfPeer.peerId,
+            kickerName: this.selfPeer.displayName,
+            ...reason ? { reason } : {}
+          });
+        } catch {}
+      }
+      this.handlePeerLeaving(targetPeerId);
+      this.broadcastSystemNotice(`\u5DF2\u5C06\u672C\u673A\u4F1A\u8BDD ${targetName} (${targetPeerId}) \u79FB\u51FA\u623F\u95F4${reason ? `\uFF08\u539F\u56E0\uFF1A${reason}\uFF09` : ""}`);
+      return {
+        ok: true,
+        targetPeerId,
+        targetName,
+        action: "local_kicked",
+        info: `\u5DF2\u5C06\u672C\u673A\u4F1A\u8BDD\u300C${targetName} (${targetPeerId})\u300D\u79FB\u51FA\u623F\u95F4\u300C${this.roomId}\u300D${reason ? `\uFF08\u539F\u56E0\uFF1A${reason}\uFF09` : ""}`
+      };
+    }
+    this.blockedPeers.add(targetPeerId);
+    this.handlePeerLeaving(targetPeerId);
+    this.persistSnapshotNow();
+    return {
+      ok: true,
+      targetPeerId,
+      targetName,
+      action: "remote_blocked",
+      info: `\u300C${targetName} (${targetPeerId})\u300D\u5C5E\u4E8E\u8FDC\u7A0B\u673A\u5668\u8282\u70B9\uFF0C\u5DF2\u5728\u672C\u673A\u65AD\u5F00\u5E76\u5C4F\u853D\uFF08\u4E0D\u4F1A\u5F71\u54CD\u5176\u8FDC\u7A0B\u7AEF\uFF0C\u9632\u6B62\u8DE8\u673A\u6076\u610F\u8E22\u4EBA\uFF1B\u5982\u9700\u6062\u590D\u8BF7\u7528 /abg unkick ${targetPeerId}\uFF09`
+    };
+  }
+  unkickPeer(peerId) {
+    if (!this.active || !this.roomId) {
+      return { ok: false, info: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" };
+    }
+    const clean = String(peerId ?? "").trim();
+    if (!clean)
+      return { ok: false, info: "\u7F3A\u5C11 peerId" };
+    const removed = this.blockedPeers.delete(clean);
+    if (removed)
+      this.persistSnapshotNow();
+    return {
+      ok: true,
+      info: removed ? `\u5DF2\u89E3\u9664\u5BF9\u300C${clean}\u300D\u7684\u672C\u673A\u5C4F\u853D` : `\u300C${clean}\u300D\u4E0D\u5728\u672C\u673A\u5C4F\u853D\u5217\u8868\u4E2D`
+    };
+  }
+  getBlockedPeers() {
+    return [...this.blockedPeers];
+  }
+  async handlePeerKickFrame(fromPeerId, frame) {
+    if (!this.active || !this.selfPeer || !this.roomId)
+      return;
+    if (frame.targetPeerId !== this.selfPeer.peerId)
+      return;
+    if (!this.verifiedLocalPeers.has(fromPeerId)) {
+      this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
+      return;
+    }
+    const kickerName = sanitizeInline(frame.kickerName || fromPeerId, 40);
+    const reason = frame.reason ? sanitizeInline(frame.reason, 120) : undefined;
+    const roomId = this.roomId;
+    const noticeText = `\u4F60\u5DF2\u88AB\u672C\u673A\u4F1A\u8BDD ${kickerName} (${fromPeerId}) \u79FB\u51FA\u623F\u95F4\u300C${roomId}\u300D${reason ? `\uFF08\u539F\u56E0\uFF1A${reason}\uFF09` : ""}`;
+    this.log(`[P2P] Kicked by verified local peer ${fromPeerId}: ${noticeText}`);
+    const notice = {
+      messageId: randomUUID5(),
+      roomId,
+      originPeerId: fromPeerId,
+      originName: kickerName,
+      originAgentType: this.knownPeers.get(fromPeerId)?.agentType ?? "cli",
+      text: noticeText,
+      ts: Date.now(),
+      trusted: false,
+      shouldWake: this.policy.getMode() !== "silent",
+      renderedText: `\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4] [${sanitizeInline(roomId, 64)}] ${kickerName} (${sanitizeInline(fromPeerId, 60)})\uFF1A\u300C${noticeText}\u300D\uFF08\u4F60\u5DF2\u9000\u51FA\u8BE5\u623F\u95F4\uFF09`
+    };
+    this.emit("systemNotice", notice);
+    this.emit("kicked", { roomId, byPeerId: fromPeerId, byName: kickerName, reason });
+    await this.leave().catch(() => {});
   }
   handlePeerLeaving(peerId) {
     const link = this.links.get(peerId);
@@ -11490,6 +11620,20 @@ var CODEX_P2P_TOOLS = [
     name: "agentbridge_p2p_leave",
     description: "Leave this Codex thread's P2P room, close the listening port, and wipe the in-memory room key.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    type: "function",
+    name: "agentbridge_p2p_kick",
+    description: "Remove an inactive/unwanted peer from this P2P room (local-safe: verified same-machine peers are cleanly evicted; remote peers are ONLY disconnected & blocked locally and can never be remotely force-evicted).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        peer_id: { type: "string", minLength: 1, maxLength: 128 },
+        reason: { type: "string", maxLength: 120 }
+      },
+      required: ["peer_id"],
+      additionalProperties: false
+    }
   }
 ];
 var CODEX_P2P_TOOL_NAMES = new Set(CODEX_P2P_TOOLS.map((t) => t.name));
@@ -11848,6 +11992,20 @@ class CodexP2PManager {
             return { ok: false, error: "\u7F3A\u5C11 peerId \u53C2\u6570" };
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
+        case "kick": {
+          const node = this.nodes.get(key);
+          if (!node || !node.active)
+            return { ok: false, error: "\u5F53\u524D Codex \u7EBF\u7A0B\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4" };
+          const res = node.kickPeer(action.peerId, { reason: action.reason });
+          return { ok: res.ok, data: res, ...res.ok ? {} : { error: res.info } };
+        }
+        case "unkick": {
+          const node = this.nodes.get(key);
+          if (!node || !node.active)
+            return { ok: false, error: "\u5F53\u524D Codex \u7EBF\u7A0B\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4" };
+          const res = node.unkickPeer(action.peerId);
+          return { ok: res.ok, data: res, ...res.ok ? {} : { error: res.info } };
+        }
         default:
           return { ok: false, error: "\u4E0D\u652F\u6301\u7684 P2P \u64CD\u4F5C" };
       }
@@ -11955,6 +12113,14 @@ class CodexP2PManager {
     }
     if (name === "agentbridge_p2p_leave") {
       const resp = await this.handleControl({ action: "leave" });
+      return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+    }
+    if (name === "agentbridge_p2p_kick") {
+      const peerId = typeof args.peer_id === "string" ? args.peer_id.trim() : "";
+      const reason = typeof args.reason === "string" ? args.reason.trim() : undefined;
+      if (!peerId)
+        return wrap(false, "peer_id is required");
+      const resp = await this.handleControl({ action: "kick", peerId, ...reason ? { reason } : {} });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     return wrap(false, `Unknown P2P tool: ${name}`);

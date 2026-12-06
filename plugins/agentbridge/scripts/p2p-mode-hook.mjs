@@ -29,6 +29,8 @@ const HELP_CHEATSHEET = [
   "/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
   "/abg mode [local-trust | silent | observe [peerId,...]] [--all | --mention-only] # 默认信任本机（仅@）/ 只读模式",
   "/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 跨机/全房执行授权（即时生效）",
+  "/abg kick <peerId|短名> [原因]                                    # 踢出本机会话（远程节点仅本机断开并屏蔽）",
+  "/abg unkick <peerId>                                             # 解除对远程节点的本机屏蔽",
   "/abg leave                                                       # 退出当前房间并清除快照",
 ].join("\n");
 
@@ -302,7 +304,7 @@ function parseAbgPrompt(prompt) {
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
   if (
-    ["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "leave"].includes(sub)
+    ["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
   ) {
     return { sub, rest };
   }
@@ -338,6 +340,10 @@ function parseAbgPrompt(prompt) {
   }
   if (/^(?:谁在|成员|状态|当前状态)$/.test(fullRest)) {
     return { sub: "who", rest: "" };
+  }
+  const kickZh = /^(?:踢[出掉]?|移出)\s+(.+)$/.exec(fullRest);
+  if (kickZh) {
+    return { sub: "kick", rest: kickZh[1].trim() };
   }
   return null;
 }
@@ -494,6 +500,17 @@ if (bridgeRec) {
       }
     } else if (cmd.sub === "leave") {
       const r = await callBridgeControl(bridgeRec, withSid({ action: "leave" }));
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "kick") {
+      const tokens = tokenize(cmd.rest);
+      const peerId = tokens[0] ?? "";
+      const reason = tokens.slice(1).join(" ").trim() || undefined;
+      const r = await callBridgeControl(bridgeRec, withSid({ action: "kick", peerId, ...(reason ? { reason } : {}) }));
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "unkick") {
+      const tokens = tokenize(cmd.rest);
+      const peerId = tokens[0] ?? "";
+      const r = await callBridgeControl(bridgeRec, withSid({ action: "unkick", peerId }));
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "mode") {
       const parsedMode = parseModeArgs(cmd.rest);

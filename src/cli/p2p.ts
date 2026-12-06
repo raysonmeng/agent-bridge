@@ -427,6 +427,8 @@ function printP2PUsage(): void {
   abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待单条新消息
   abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行，适配 Monitor）
   abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
+  abg p2p kick <peerId|短名> [原因]                     # 踢出本机会话（远程成员仅本机断开+屏蔽，无法跨机强踢）
+  abg p2p unkick <peerId>                              # 解除对远程成员的本机屏蔽
   abg p2p gateway [status | start | stop | install | uninstall]
   abg p2p leave
 
@@ -1101,6 +1103,55 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     // Contract #1: execution trust elevation is explicitly blocked on `abg p2p mode`
     console.error("⛔ 安全策略：执行授权提升必须通过独立人工审批命令执行：`abg p2p-grant trust <peerId>` 或 `abg p2p-grant full-trust`");
     process.exitCode = 1;
+    return;
+  }
+
+  if (sub === "kick") {
+    const peerId = rest[1]?.trim();
+    const reason = rest.slice(2).join(" ").trim() || undefined;
+    if (!peerId) {
+      console.error("缺少目标成员：abg p2p kick <peerId|短名> [原因]");
+      process.exitCode = 1;
+      return;
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "kick",
+      peerId,
+      ...(reason ? { reason } : {}),
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error ?? "移出失败"}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`✅ ${(resp.data as { info?: string })?.info ?? "已移出"}`);
+    return;
+  }
+
+  if (sub === "unkick") {
+    const peerId = rest[1]?.trim();
+    if (!peerId) {
+      console.error("缺少 peerId：abg p2p unkick <peerId>");
+      process.exitCode = 1;
+      return;
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "unkick", peerId });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error ?? "解除屏蔽失败"}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`✅ ${(resp.data as { info?: string })?.info ?? "已解除屏蔽"}`);
     return;
   }
 
