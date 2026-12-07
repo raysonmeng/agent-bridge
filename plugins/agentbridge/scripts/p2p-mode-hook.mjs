@@ -21,18 +21,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const HELP_CHEATSHEET = [
-  "/abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--local-trust | --silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房（默认 local-trust --mention-only）",
-  "/abg rooms                                                       # 查看本机活跃房间列表",
-  "/abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
-  "/abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
-  "/abg who | status                                                # 查看当前房间在线成员与模式（标注[本机]/[远程]）",
-  "/abg history [房间名] [条数]                                      # 查看来过房间的历史成员记录（关窗退出后仍可查，不占 32 人名额）",
-  "/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
-  "/abg mode [local-trust | silent | observe [peerId,...]] [--all | --mention-only] # 默认信任本机（仅@）/ 只读模式",
-  "/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 跨机/全房执行授权（即时生效）",
-  "/abg kick <peerId|短名> [原因]                                    # 踢出本机会话（远程节点仅本机断开并屏蔽）",
-  "/abg unkick <peerId>                                             # 解除对远程节点的本机屏蔽",
-  "/abg leave                                                       # 退出当前房间并清除快照",
+  "常用命令：",
+  "  /abg join <房名> [--name <昵称>]             # 建房/进房（本机已有房免 --key 直入；默认 local-trust 仅@）",
+  "  /abg who | status                            # 查看在线成员、[本机]/[远程]标识与模式",
+  "  /abg say @对方 <内容>                         # 定向 @ 发言（正文 @短名 自动识别；另支持 --all / --dm <短名>）",
+  "  /abg rooms                                   # 查看本机活跃房间列表",
+  "  /abg leave                                   # 退出当前房间并清除快照",
+  "快捷口令：/abg 全信任 | 信任本机 | 只读 | 免打扰 | 谁在 | 来过谁 | 踢出 <短名> | 退房",
+  "进阶管理：",
+  "  /abg invite                                  # 打印带局域网地址+密钥的跨机邀请卡",
+  "  /abg history [房名] [条数]                    # 查看来过房间的历史成员（关窗退房释放名额后仍可查）",
+  "  /abg inbox [top|bottom [N]] [--keep]         # 消息盒子（默认拉顶部最旧 1 条；另支持 peek/count/max <N>）",
+  "  /abg mode [local-trust|observe [id]|silent|trust <id>|untrust <id>|full-trust] [--all|--mention-only]",
+  "  /abg kick <短名|id> [--force] [原因]          # 踢出本机离线/僵尸会话（活窗口需加 --force；远程仅本机屏蔽）",
+  "  /abg unkick <peerId>                         # 解除对远程节点的本机屏蔽",
 ].join("\n");
 
 function resolveRuntimeRoot() {

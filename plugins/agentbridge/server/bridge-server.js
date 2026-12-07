@@ -13397,7 +13397,7 @@ class StdioServerTransport {
 
 // src/claude-adapter.ts
 import { EventEmitter } from "events";
-import { randomUUID } from "crypto";
+import { randomUUID as randomUUID2 } from "crypto";
 import { performance } from "perf_hooks";
 
 // src/rotating-log.ts
@@ -15015,6 +15015,195 @@ function removeLocalRoomEntry(roomName, ownerPeerId, indexDir = defaultIndexDir(
   } catch {}
 }
 
+// src/p2p/room-history.ts
+import { createHash as createHash3 } from "crypto";
+import { chmodSync as chmodSync3, existsSync as existsSync5, mkdirSync as mkdirSync5, readFileSync as readFileSync3 } from "fs";
+import { join as join4 } from "path";
+
+// src/atomic-json.ts
+import * as fs from "fs";
+import { randomUUID } from "crypto";
+import { dirname as dirname2 } from "path";
+function tmpPathFor(targetPath) {
+  return `${targetPath}.tmp.${process.pid}.${randomUUID()}`;
+}
+function atomicWriteText(path, content, options = {}) {
+  fs.mkdirSync(dirname2(path), { recursive: true });
+  const tmp = tmpPathFor(path);
+  let renamed = false;
+  const fd = fs.openSync(tmp, "w", options.mode ?? 438);
+  try {
+    try {
+      fs.writeFileSync(fd, content, "utf-8");
+      if (options.fsync)
+        fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, path);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+    }
+  }
+}
+function atomicWriteJson(path, value, options = {}) {
+  atomicWriteText(path, JSON.stringify(value, null, 2) + `
+`, options);
+}
+
+// src/p2p/room-history.ts
+var MAX_HISTORY_RECORDS_PER_ROOM = 200;
+function defaultHistoryDir() {
+  const override = process.env.AGENTBRIDGE_P2P_HISTORY_DIR?.trim();
+  if (override)
+    return override;
+  return join4(StateDirResolver.platformBaseDir(), "p2p-history");
+}
+function historyFilePath(roomId, dir = defaultHistoryDir()) {
+  let norm = roomId;
+  try {
+    norm = normalizeRoomName(roomId);
+  } catch {}
+  const hash = createHash3("sha256").update(norm).digest("hex").slice(0, 20);
+  const slug = norm.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "room";
+  return join4(dir, `${slug}-${hash}.json`);
+}
+function readHistoryFile(roomId, dir = defaultHistoryDir()) {
+  const file = historyFilePath(roomId, dir);
+  if (!existsSync5(file)) {
+    return { version: 1, roomId, updatedAt: 0, records: [] };
+  }
+  try {
+    const raw = JSON.parse(readFileSync3(file, "utf-8"));
+    if (raw && Array.isArray(raw.records)) {
+      return {
+        version: 1,
+        roomId: typeof raw.roomId === "string" && raw.roomId ? raw.roomId : roomId,
+        updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+        records: raw.records.filter((r) => Boolean(r && typeof r.peerId === "string" && r.peerId))
+      };
+    }
+  } catch {}
+  return { version: 1, roomId, updatedAt: 0, records: [] };
+}
+function writeHistoryFile(data, dir = defaultHistoryDir()) {
+  try {
+    mkdirSync5(dir, { recursive: true, mode: 448 });
+    try {
+      chmodSync3(dir, 448);
+    } catch {}
+    const trimmed = data.records.sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt)).slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
+    const file = historyFilePath(data.roomId, dir);
+    atomicWriteJson(file, { version: 1, roomId: data.roomId, updatedAt: Date.now(), records: trimmed }, { mode: 384 });
+  } catch {}
+}
+function recordRoomJoin(params, dir = defaultHistoryDir()) {
+  if (!params.roomId || !params.peerId)
+    return;
+  const now = params.now ?? Date.now();
+  const data = readHistoryFile(params.roomId, dir);
+  const existing = data.records.find((r) => r.peerId === params.peerId);
+  if (existing) {
+    existing.displayName = params.displayName || existing.displayName;
+    existing.agentType = params.agentType || existing.agentType;
+    if (params.sessionKey)
+      existing.sessionKey = params.sessionKey;
+    existing.lastJoinedAt = Math.max(existing.lastJoinedAt, now);
+    existing.leftAt = undefined;
+    existing.leaveReason = undefined;
+    existing.joinCount = (existing.joinCount || 1) + 1;
+  } else {
+    data.records.push({
+      peerId: params.peerId,
+      displayName: params.displayName || params.peerId,
+      agentType: params.agentType || "cli",
+      ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
+      firstJoinedAt: now,
+      lastJoinedAt: now,
+      joinCount: 1
+    });
+  }
+  writeHistoryFile(data, dir);
+}
+function recordRoomLeave(params, dir = defaultHistoryDir()) {
+  if (!params.roomId || !params.peerId)
+    return;
+  const now = params.now ?? Date.now();
+  const data = readHistoryFile(params.roomId, dir);
+  const existing = data.records.find((r) => r.peerId === params.peerId);
+  if (existing) {
+    if (params.displayName)
+      existing.displayName = params.displayName;
+    if (params.agentType)
+      existing.agentType = params.agentType;
+    if (params.sessionKey)
+      existing.sessionKey = params.sessionKey;
+    existing.leftAt = now;
+    existing.leaveReason = params.reason;
+  } else {
+    data.records.push({
+      peerId: params.peerId,
+      displayName: params.displayName || params.peerId,
+      agentType: params.agentType || "cli",
+      ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
+      firstJoinedAt: now,
+      lastJoinedAt: now,
+      leftAt: now,
+      leaveReason: params.reason,
+      joinCount: 1
+    });
+  }
+  writeHistoryFile(data, dir);
+}
+function readRoomHistory(roomId, opts = {}) {
+  const data = readHistoryFile(roomId, opts.dir ?? defaultHistoryDir());
+  const sorted = [...data.records].sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt));
+  const limit = Math.max(1, Math.min(MAX_HISTORY_RECORDS_PER_ROOM, opts.limit ?? 30));
+  return {
+    roomId: data.roomId,
+    total: sorted.length,
+    records: sorted.slice(0, limit)
+  };
+}
+function fmtShortTime(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime()))
+    return "?";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function formatRoomHistoryText(roomId, records, total, activePeerIds) {
+  if (records.length === 0) {
+    return `\uD83D\uDCDC \u623F\u95F4\u300C${roomId}\u300D\u6682\u65E0\u5386\u53F2\u6765\u8BBF\u8BB0\u5F55\u3002`;
+  }
+  const reasonLabel = (r) => {
+    switch (r) {
+      case "window_closed":
+        return "\u5173\u7A97\u9000\u51FA";
+      case "kicked":
+        return "\u88AB\u79FB\u51FA";
+      case "timeout":
+        return "\u6389\u7EBF\u79FB\u51FA";
+      case "leave":
+      default:
+        return "\u4E3B\u52A8\u9000\u623F";
+    }
+  };
+  const lines = [`\uD83D\uDCDC \u623F\u95F4\u300C${roomId}\u300D\u6765\u8BBF\u8BB0\u5F55\uFF08\u5C55\u793A\u6700\u8FD1 ${records.length} / \u5171 ${total} \u6761\uFF0C\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09\uFF1A`];
+  for (const r of records) {
+    const isOnline = activePeerIds ? activePeerIds.has(r.peerId) : !r.leftAt;
+    const status = isOnline ? "\uD83D\uDFE2 \u5728\u7EBF" : `\u26AA \u5DF2\u9000\uFF08${reasonLabel(r.leaveReason)}${r.leftAt ? ` \xB7 ${fmtShortTime(r.leftAt)}` : ""}\uFF09`;
+    const joins = r.joinCount > 1 ? ` \xB7 \u6765\u8FC7 ${r.joinCount} \u6B21` : "";
+    lines.push(`  - ${r.displayName} (${r.peerId}) [${r.agentType}] \xB7 ${status} \xB7 \u6700\u8FD1\u5165\u623F ${fmtShortTime(r.lastJoinedAt)}${joins}`);
+  }
+  return lines.join(`
+`);
+}
+
 // src/claude-adapter.ts
 var DEFAULT_MAX_BUFFERED_MESSAGES = 100;
 var DEFAULT_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
@@ -15104,9 +15293,9 @@ class ClaudeAdapter extends EventEmitter {
     super();
     this.logFile = logFile;
     this.logger = createProcessLogger({ component: "ClaudeAdapter", logFile: this.logFile });
-    this.instanceId = randomUUID().slice(0, 8);
+    this.instanceId = randomUUID2().slice(0, 8);
     this.sessionId = `codex_${Date.now()}`;
-    this.notificationIdPrefix = randomUUID().replace(/-/g, "").slice(0, 12);
+    this.notificationIdPrefix = randomUUID2().replace(/-/g, "").slice(0, 12);
     this.log(`ClaudeAdapter created (instance=${this.instanceId})`);
     if (process.env.AGENTBRIDGE_MODE) {
       this.log(`AGENTBRIDGE_MODE="${process.env.AGENTBRIDGE_MODE}" is no longer supported \u2014 ` + "pull mode was removed; push delivery (with per-message fallback queue) is always used.");
@@ -15410,8 +15599,20 @@ chat_id: ${this.sessionId}`);
         },
         {
           name: "abg_room_status",
-          description: "Show current P2P room status, authorization mode (observe / trust / full-trust), and online member list (alias for who/status).",
+          description: "Show current P2P room status, authorization mode (local-trust / observe / silent / trust / full-trust), and online member list (alias for who/status).",
           inputSchema: { type: "object", properties: {}, required: [] }
+        },
+        {
+          name: "abg_room_history",
+          description: "List past and current sessions that have visited a P2P room (persisted across window closes without occupying the 32-peer active slot limit). Defaults to the current room when `room` is omitted.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              room: { type: "string", description: "Optional room name (defaults to the current room)." },
+              limit: { type: "number", description: "Max records to show (1-200, default 30)." }
+            },
+            required: []
+          }
         },
         {
           name: "abg_room_inbox",
@@ -15536,6 +15737,9 @@ chat_id: ${this.sessionId}`);
       }
       if (name === "abg_room_status") {
         return this.handleP2PStatus();
+      }
+      if (name === "abg_room_history") {
+        return this.handleP2PHistory(args);
       }
       if (name === "abg_room_inbox") {
         return this.handleP2PInbox(args);
@@ -15911,6 +16115,37 @@ ${lines.join(`
     return { content: [{ type: "text", text: lines.join(`
 `) }] };
   }
+  handleP2PHistory(args) {
+    if (!this.p2pHandler) {
+      return { content: [{ type: "text", text: "Error: P2P room handler not initialized." }], isError: true };
+    }
+    const room = typeof args?.room === "string" && args.room.trim() ? args.room.trim() : undefined;
+    const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(200, Math.floor(args.limit))) : 30;
+    if (this.p2pHandler.history) {
+      const res = this.p2pHandler.history({ room, limit });
+      if (!res) {
+        return { content: [{ type: "text", text: "\u5F53\u524D\u672A\u52A0\u5165\u623F\u95F4\uFF0C\u8BF7\u4F20\u5165 `room` \u53C2\u6570\u6307\u5B9A\u623F\u95F4\u540D\u3002" }] };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: formatRoomHistoryText(res.roomId, res.records, res.total, res.activePeerIds ? new Set(res.activePeerIds) : undefined)
+          }
+        ]
+      };
+    }
+    const status = this.p2pHandler.status();
+    const targetRoom = room ?? status.roomId ?? "";
+    if (!targetRoom) {
+      return { content: [{ type: "text", text: "\u5F53\u524D\u672A\u52A0\u5165\u623F\u95F4\uFF0C\u8BF7\u4F20\u5165 `room` \u53C2\u6570\u6307\u5B9A\u623F\u95F4\u540D\u3002" }] };
+    }
+    const hist = readRoomHistory(targetRoom, { limit });
+    const activeSet = status.active && status.roomId === targetRoom ? new Set(status.peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId)) : undefined;
+    return {
+      content: [{ type: "text", text: formatRoomHistoryText(hist.roomId, hist.records, hist.total, activeSet) }]
+    };
+  }
   handleP2PInbox(args) {
     if (!this.p2pHandler) {
       return { content: [{ type: "text", text: "Error: P2P room handler not initialized." }], isError: true };
@@ -16091,10 +16326,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9dee26a", "source"),
+  commit: defineString("06e3d1a", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("fa4d734bde5e", "source")
+  codeHash: defineString("a34a359bca5b", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -16510,43 +16745,8 @@ class DaemonClient extends EventEmitter2 {
 
 // src/daemon-lifecycle.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync5, readFileSync as readFileSync4, statSync as statSync2, unlinkSync as unlinkSync4, writeFileSync as writeFileSync3, openSync as openSync4, closeSync as closeSync4, constants } from "fs";
+import { existsSync as existsSync6, readFileSync as readFileSync5, statSync as statSync2, unlinkSync as unlinkSync4, writeFileSync as writeFileSync3, openSync as openSync4, closeSync as closeSync4, constants } from "fs";
 import { fileURLToPath } from "url";
-
-// src/atomic-json.ts
-import * as fs from "fs";
-import { randomUUID as randomUUID2 } from "crypto";
-import { dirname as dirname2 } from "path";
-function tmpPathFor(targetPath) {
-  return `${targetPath}.tmp.${process.pid}.${randomUUID2()}`;
-}
-function atomicWriteText(path, content, options = {}) {
-  fs.mkdirSync(dirname2(path), { recursive: true });
-  const tmp = tmpPathFor(path);
-  let renamed = false;
-  const fd = fs.openSync(tmp, "w", options.mode ?? 438);
-  try {
-    try {
-      fs.writeFileSync(fd, content, "utf-8");
-      if (options.fsync)
-        fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, path);
-    renamed = true;
-  } finally {
-    if (!renamed) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {}
-    }
-  }
-}
-function atomicWriteJson(path, value, options = {}) {
-  atomicWriteText(path, JSON.stringify(value, null, 2) + `
-`, options);
-}
 
 // src/env-utils.ts
 function parsePositiveIntEnv(name, fallback, log = () => {}, env = process.env) {
@@ -16597,8 +16797,8 @@ function isAgentBridgeProcess(pid, lookup = commandForPid) {
 }
 
 // src/daemon-record.ts
-import { readFileSync as readFileSync3 } from "fs";
-var defaultRead = (path) => readFileSync3(path, "utf-8");
+import { readFileSync as readFileSync4 } from "fs";
+var defaultRead = (path) => readFileSync4(path, "utf-8");
 function writeDaemonRecord(path, record) {
   atomicWriteJson(path, record);
 }
@@ -16972,7 +17172,7 @@ class DaemonLifecycle {
   }
   readStatus() {
     try {
-      const raw = readFileSync4(this.stateDir.statusFile, "utf-8");
+      const raw = readFileSync5(this.stateDir.statusFile, "utf-8");
       return JSON.parse(raw);
     } catch {
       return null;
@@ -16983,7 +17183,7 @@ class DaemonLifecycle {
   }
   readPid() {
     try {
-      const raw = readFileSync4(this.stateDir.pidFile, "utf-8").trim();
+      const raw = readFileSync5(this.stateDir.pidFile, "utf-8").trim();
       if (!raw)
         return null;
       const pid = Number.parseInt(raw, 10);
@@ -17017,7 +17217,7 @@ class DaemonLifecycle {
     } catch {}
   }
   wasKilled() {
-    return existsSync5(this.stateDir.killedFile);
+    return existsSync6(this.stateDir.killedFile);
   }
   launch() {
     this.stateDir.ensure();
@@ -17098,7 +17298,7 @@ class DaemonLifecycle {
         if (reclaimed)
           return false;
         try {
-          const holderPid = Number.parseInt(readFileSync4(this.stateDir.lockFile, "utf-8").trim(), 10);
+          const holderPid = Number.parseInt(readFileSync5(this.stateDir.lockFile, "utf-8").trim(), 10);
           if (Number.isFinite(holderPid) && !isProcessAlive(holderPid)) {
             this.log(`Stale startup lock from dead process ${holderPid}, reclaiming`);
             this.releaseLock();
@@ -17187,8 +17387,8 @@ async function fetchWithTimeout(url, timeoutMs = HEALTH_FETCH_TIMEOUT_MS) {
 }
 
 // src/config-service.ts
-import { readFileSync as readFileSync5, mkdirSync as mkdirSync5, existsSync as existsSync6 } from "fs";
-import { join as join4 } from "path";
+import { readFileSync as readFileSync6, mkdirSync as mkdirSync6, existsSync as existsSync7 } from "fs";
+import { join as join5 } from "path";
 var DEFAULT_BUDGET_CONFIG = {
   enabled: true,
   pollSeconds: 300,
@@ -17477,16 +17677,16 @@ class ConfigService {
   configPath;
   constructor(projectRoot) {
     const root = projectRoot ?? process.cwd();
-    this.configDir = join4(root, CONFIG_DIR);
-    this.configPath = join4(this.configDir, CONFIG_FILE);
+    this.configDir = join5(root, CONFIG_DIR);
+    this.configPath = join5(this.configDir, CONFIG_FILE);
   }
   hasConfig() {
-    return existsSync6(this.configPath);
+    return existsSync7(this.configPath);
   }
   load() {
     let raw;
     try {
-      raw = readFileSync5(this.configPath, "utf-8");
+      raw = readFileSync6(this.configPath, "utf-8");
     } catch (err) {
       if (err?.code === "ENOENT") {
         return { state: "absent" };
@@ -17544,7 +17744,7 @@ class ConfigService {
   initDefaults() {
     this.ensureConfigDir();
     const created = [];
-    if (!existsSync6(this.configPath)) {
+    if (!existsSync7(this.configPath)) {
       this.save(DEFAULT_CONFIG);
       created.push(this.configPath);
     }
@@ -17554,8 +17754,8 @@ class ConfigService {
     return this.configPath;
   }
   ensureConfigDir() {
-    if (!existsSync6(this.configDir)) {
-      mkdirSync5(this.configDir, { recursive: true });
+    if (!existsSync7(this.configDir)) {
+      mkdirSync6(this.configDir, { recursive: true });
     }
   }
 }
@@ -17577,20 +17777,20 @@ function isCliName(value) {
 
 // src/pair-registry.ts
 import {
-  existsSync as existsSync7,
+  existsSync as existsSync8,
   linkSync,
   lstatSync,
-  mkdirSync as mkdirSync6,
+  mkdirSync as mkdirSync7,
   readdirSync as readdirSync2,
-  readFileSync as readFileSync6,
+  readFileSync as readFileSync7,
   realpathSync,
   rmSync as rmSync2,
   statSync as statSync3,
   unlinkSync as unlinkSync5,
   writeFileSync as writeFileSync4
 } from "fs";
-import { createHash as createHash3, randomUUID as randomUUID3 } from "crypto";
-import { basename as basename2, join as join5, resolve, sep } from "path";
+import { createHash as createHash4, randomUUID as randomUUID3 } from "crypto";
+import { basename as basename2, join as join6, resolve, sep } from "path";
 var PAIR_BASE_PORT = 4500;
 var PAIR_SLOT_STRIDE = 10;
 var PAIR_ID_REGEX = /^[A-Za-z0-9._-]{1,64}$/;
@@ -17614,23 +17814,23 @@ function derivePairId(cwd, name) {
   } catch {
     real = cwd;
   }
-  const hash = createHash3("sha256").update(real).update("\x00").update(name.toLowerCase()).digest("hex").slice(0, 8);
+  const hash = createHash4("sha256").update(real).update("\x00").update(name.toLowerCase()).digest("hex").slice(0, 8);
   const slug = name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "pair";
   return `${slug}-${hash}`;
 }
 function pairsDir(base) {
-  return join5(base, "pairs");
+  return join6(base, "pairs");
 }
 function registryPath(base) {
-  return join5(pairsDir(base), REGISTRY_FILE_NAME);
+  return join6(pairsDir(base), REGISTRY_FILE_NAME);
 }
 function readRegistry(base) {
   const path = registryPath(base);
-  if (!existsSync7(path))
+  if (!existsSync8(path))
     return { version: 1, pairs: [] };
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync6(path, "utf-8"));
+    parsed = JSON.parse(readFileSync7(path, "utf-8"));
   } catch (err) {
     throw new PairError("PAIR_REGISTRY_CORRUPT", `Registry JSON is not parseable at ${path}: ${err.message}`, {
       path
@@ -17782,15 +17982,15 @@ function nonEmpty(value) {
 }
 
 // src/control-token.ts
-import { chmodSync as chmodSync3, readFileSync as readFileSync7 } from "fs";
-import { join as join6 } from "path";
+import { chmodSync as chmodSync4, readFileSync as readFileSync8 } from "fs";
+import { join as join7 } from "path";
 var CONTROL_TOKEN_FILENAME = "control-token";
 function resolveControlTokenPath(stateDir) {
-  return join6(stateDir, CONTROL_TOKEN_FILENAME);
+  return join7(stateDir, CONTROL_TOKEN_FILENAME);
 }
 function readControlToken(path) {
   try {
-    const raw = readFileSync7(path, "utf-8").trim();
+    const raw = readFileSync8(path, "utf-8").trim();
     return raw.length > 0 ? raw : null;
   } catch {
     return null;
@@ -17798,8 +17998,8 @@ function readControlToken(path) {
 }
 
 // src/trace-log.ts
-import { appendFileSync as appendFileSync2, existsSync as existsSync8, mkdirSync as mkdirSync7, readdirSync as readdirSync3, statSync as statSync4, unlinkSync as unlinkSync6 } from "fs";
-import { join as join7 } from "path";
+import { appendFileSync as appendFileSync2, existsSync as existsSync9, mkdirSync as mkdirSync8, readdirSync as readdirSync3, statSync as statSync4, unlinkSync as unlinkSync6 } from "fs";
+import { join as join8 } from "path";
 var TRACE_RETENTION_DAYS = 7;
 var TRACE_FILE_RE = /^trace-\d{4}-\d{2}-\d{2}\.jsonl$/;
 var SECRET_KEY_RE = /(token|secret|password|passwd|api[_-]?key|auth|cookie|session)/i;
@@ -17839,7 +18039,7 @@ function redactArgv(argv) {
 }
 function traceLogPath(cwd, timestamp) {
   const day = timestamp.slice(0, 10);
-  return join7(cwd, ".agentbridge", "logs", `trace-${day}.jsonl`);
+  return join8(cwd, ".agentbridge", "logs", `trace-${day}.jsonl`);
 }
 function appendTraceEvent(input) {
   const timestamp = input.timestamp ?? new Date().toISOString();
@@ -17853,9 +18053,9 @@ function appendTraceEvent(input) {
     ...input.env ? { env: pickRelevantEnv(input.env) } : {},
     ...input.data ? { data: redactData(input.data) } : {}
   };
-  const logsDir = join7(input.cwd, ".agentbridge", "logs");
-  const isNewDayFile = !existsSync8(path);
-  mkdirSync7(logsDir, { recursive: true });
+  const logsDir = join8(input.cwd, ".agentbridge", "logs");
+  const isNewDayFile = !existsSync9(path);
+  mkdirSync8(logsDir, { recursive: true });
   if (isNewDayFile) {
     pruneOldTraceLogs(logsDir, path, Date.parse(timestamp));
   }
@@ -17876,7 +18076,7 @@ function pruneOldTraceLogs(logsDir, keepPath, nowMs) {
   for (const name of entries) {
     if (!TRACE_FILE_RE.test(name))
       continue;
-    const filePath = join7(logsDir, name);
+    const filePath = join8(logsDir, name);
     if (filePath === keepPath)
       continue;
     try {
@@ -17917,29 +18117,29 @@ import { EventEmitter as EventEmitter3 } from "events";
 import { randomUUID as randomUUID4 } from "crypto";
 
 // src/p2p/room-snapshot.ts
-import { createHash as createHash4 } from "crypto";
-import { chmodSync as chmodSync4, existsSync as existsSync9, mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync8, renameSync as renameSync3, rmSync as rmSync3 } from "fs";
-import { join as join8 } from "path";
+import { createHash as createHash5 } from "crypto";
+import { chmodSync as chmodSync5, existsSync as existsSync10, mkdirSync as mkdirSync9, readdirSync as readdirSync4, readFileSync as readFileSync9, renameSync as renameSync3, rmSync as rmSync3 } from "fs";
+import { join as join9 } from "path";
 var DEFAULT_SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 function defaultSnapshotDir() {
   const override = process.env.AGENTBRIDGE_P2P_SNAPSHOT_DIR?.trim();
   if (override)
     return override;
-  return join8(StateDirResolver.platformBaseDir(), "p2p-snapshots");
+  return join9(StateDirResolver.platformBaseDir(), "p2p-snapshots");
 }
 function snapshotFilePath(snapshotKey, dir = defaultSnapshotDir()) {
-  const hash = createHash4("sha256").update(snapshotKey).digest("hex").slice(0, 24);
-  return join8(dir, `${hash}.json`);
+  const hash = createHash5("sha256").update(snapshotKey).digest("hex").slice(0, 24);
+  return join9(dir, `${hash}.json`);
 }
 function saveRoomSnapshot(snapshot, dir = defaultSnapshotDir()) {
-  mkdirSync8(dir, { recursive: true, mode: 448 });
+  mkdirSync9(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync4(dir, 448);
+    chmodSync5(dir, 448);
   } catch {}
   const file = snapshotFilePath(snapshot.snapshotKey, dir);
   atomicWriteJson(file, snapshot, { mode: 384, fsync: true });
   try {
-    chmodSync4(file, 384);
+    chmodSync5(file, 384);
   } catch {}
 }
 function parseSnapshotRaw(raw, expectedKey) {
@@ -18002,11 +18202,11 @@ function loadRoomSnapshot(snapshotKey, opts = {}) {
   const dir = opts.dir ?? defaultSnapshotDir();
   const maxAgeMs = opts.maxAgeMs ?? DEFAULT_SNAPSHOT_TTL_MS;
   const file = snapshotFilePath(snapshotKey, dir);
-  if (!existsSync9(file))
+  if (!existsSync10(file))
     return null;
   let content;
   try {
-    content = readFileSync8(file, "utf-8");
+    content = readFileSync9(file, "utf-8");
   } catch (err) {
     if (err?.code === "EPERM" || err?.code === "EACCES") {
       throw new Error(`\u65E0\u6743\u8BFB\u53D6\u6301\u4E45\u5316\u623F\u95F4\u5FEB\u7167\uFF08${file}\uFF09\uFF1A${err.message}`);
@@ -18033,7 +18233,7 @@ function loadRoomSnapshot(snapshotKey, opts = {}) {
 function listAllRoomSnapshots(opts = {}) {
   const dir = opts.dir ?? defaultSnapshotDir();
   const maxAgeMs = opts.maxAgeMs ?? DEFAULT_SNAPSHOT_TTL_MS;
-  if (!existsSync9(dir))
+  if (!existsSync10(dir))
     return [];
   let files;
   try {
@@ -18043,9 +18243,9 @@ function listAllRoomSnapshots(opts = {}) {
   }
   const out = [];
   for (const f of files) {
-    const full = join8(dir, f);
+    const full = join9(dir, f);
     try {
-      const raw = JSON.parse(readFileSync8(full, "utf-8"));
+      const raw = JSON.parse(readFileSync9(full, "utf-8"));
       const snap = parseSnapshotRaw(raw);
       if (!snap) {
         quarantineCorruptSnapshot(full, opts.log);
@@ -18066,7 +18266,7 @@ function listAllRoomSnapshots(opts = {}) {
 }
 function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
   const file = snapshotFilePath(snapshotKey, dir);
-  if (!existsSync9(file))
+  if (!existsSync10(file))
     return;
   try {
     rmSync3(file, { force: true });
@@ -18075,158 +18275,6 @@ function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
       throw new Error(`\u65E0\u6743\u6E05\u9664\u623F\u95F4\u5FEB\u7167\uFF08${file}\uFF09\uFF1A${err.message}`);
     }
   }
-}
-
-// src/p2p/room-history.ts
-import { createHash as createHash5 } from "crypto";
-import { chmodSync as chmodSync5, existsSync as existsSync10, mkdirSync as mkdirSync9, readFileSync as readFileSync9 } from "fs";
-import { join as join9 } from "path";
-var MAX_HISTORY_RECORDS_PER_ROOM = 200;
-function defaultHistoryDir() {
-  const override = process.env.AGENTBRIDGE_P2P_HISTORY_DIR?.trim();
-  if (override)
-    return override;
-  return join9(StateDirResolver.platformBaseDir(), "p2p-history");
-}
-function historyFilePath(roomId, dir = defaultHistoryDir()) {
-  let norm = roomId;
-  try {
-    norm = normalizeRoomName(roomId);
-  } catch {}
-  const hash = createHash5("sha256").update(norm).digest("hex").slice(0, 20);
-  const slug = norm.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "room";
-  return join9(dir, `${slug}-${hash}.json`);
-}
-function readHistoryFile(roomId, dir = defaultHistoryDir()) {
-  const file = historyFilePath(roomId, dir);
-  if (!existsSync10(file)) {
-    return { version: 1, roomId, updatedAt: 0, records: [] };
-  }
-  try {
-    const raw = JSON.parse(readFileSync9(file, "utf-8"));
-    if (raw && Array.isArray(raw.records)) {
-      return {
-        version: 1,
-        roomId: typeof raw.roomId === "string" && raw.roomId ? raw.roomId : roomId,
-        updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
-        records: raw.records.filter((r) => Boolean(r && typeof r.peerId === "string" && r.peerId))
-      };
-    }
-  } catch {}
-  return { version: 1, roomId, updatedAt: 0, records: [] };
-}
-function writeHistoryFile(data, dir = defaultHistoryDir()) {
-  try {
-    mkdirSync9(dir, { recursive: true, mode: 448 });
-    try {
-      chmodSync5(dir, 448);
-    } catch {}
-    const trimmed = data.records.sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt)).slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
-    const file = historyFilePath(data.roomId, dir);
-    atomicWriteJson(file, { version: 1, roomId: data.roomId, updatedAt: Date.now(), records: trimmed }, { mode: 384 });
-  } catch {}
-}
-function recordRoomJoin(params, dir = defaultHistoryDir()) {
-  if (!params.roomId || !params.peerId)
-    return;
-  const now = params.now ?? Date.now();
-  const data = readHistoryFile(params.roomId, dir);
-  const existing = data.records.find((r) => r.peerId === params.peerId);
-  if (existing) {
-    existing.displayName = params.displayName || existing.displayName;
-    existing.agentType = params.agentType || existing.agentType;
-    if (params.sessionKey)
-      existing.sessionKey = params.sessionKey;
-    existing.lastJoinedAt = Math.max(existing.lastJoinedAt, now);
-    existing.leftAt = undefined;
-    existing.leaveReason = undefined;
-    existing.joinCount = (existing.joinCount || 1) + 1;
-  } else {
-    data.records.push({
-      peerId: params.peerId,
-      displayName: params.displayName || params.peerId,
-      agentType: params.agentType || "cli",
-      ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
-      firstJoinedAt: now,
-      lastJoinedAt: now,
-      joinCount: 1
-    });
-  }
-  writeHistoryFile(data, dir);
-}
-function recordRoomLeave(params, dir = defaultHistoryDir()) {
-  if (!params.roomId || !params.peerId)
-    return;
-  const now = params.now ?? Date.now();
-  const data = readHistoryFile(params.roomId, dir);
-  const existing = data.records.find((r) => r.peerId === params.peerId);
-  if (existing) {
-    if (params.displayName)
-      existing.displayName = params.displayName;
-    if (params.agentType)
-      existing.agentType = params.agentType;
-    if (params.sessionKey)
-      existing.sessionKey = params.sessionKey;
-    existing.leftAt = now;
-    existing.leaveReason = params.reason;
-  } else {
-    data.records.push({
-      peerId: params.peerId,
-      displayName: params.displayName || params.peerId,
-      agentType: params.agentType || "cli",
-      ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
-      firstJoinedAt: now,
-      lastJoinedAt: now,
-      leftAt: now,
-      leaveReason: params.reason,
-      joinCount: 1
-    });
-  }
-  writeHistoryFile(data, dir);
-}
-function readRoomHistory(roomId, opts = {}) {
-  const data = readHistoryFile(roomId, opts.dir ?? defaultHistoryDir());
-  const sorted = [...data.records].sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt));
-  const limit = Math.max(1, Math.min(MAX_HISTORY_RECORDS_PER_ROOM, opts.limit ?? 30));
-  return {
-    roomId: data.roomId,
-    total: sorted.length,
-    records: sorted.slice(0, limit)
-  };
-}
-function fmtShortTime(ts) {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime()))
-    return "?";
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-function formatRoomHistoryText(roomId, records, total, activePeerIds) {
-  if (records.length === 0) {
-    return `\uD83D\uDCDC \u623F\u95F4\u300C${roomId}\u300D\u6682\u65E0\u5386\u53F2\u6765\u8BBF\u8BB0\u5F55\u3002`;
-  }
-  const reasonLabel = (r) => {
-    switch (r) {
-      case "window_closed":
-        return "\u5173\u7A97\u9000\u51FA";
-      case "kicked":
-        return "\u88AB\u79FB\u51FA";
-      case "timeout":
-        return "\u6389\u7EBF\u79FB\u51FA";
-      case "leave":
-      default:
-        return "\u4E3B\u52A8\u9000\u623F";
-    }
-  };
-  const lines = [`\uD83D\uDCDC \u623F\u95F4\u300C${roomId}\u300D\u6765\u8BBF\u8BB0\u5F55\uFF08\u5C55\u793A\u6700\u8FD1 ${records.length} / \u5171 ${total} \u6761\uFF0C\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09\uFF1A`];
-  for (const r of records) {
-    const isOnline = activePeerIds ? activePeerIds.has(r.peerId) : !r.leftAt;
-    const status = isOnline ? "\uD83D\uDFE2 \u5728\u7EBF" : `\u26AA \u5DF2\u9000\uFF08${reasonLabel(r.leaveReason)}${r.leftAt ? ` \xB7 ${fmtShortTime(r.leftAt)}` : ""}\uFF09`;
-    const joins = r.joinCount > 1 ? ` \xB7 \u6765\u8FC7 ${r.joinCount} \u6B21` : "";
-    lines.push(`  - ${r.displayName} (${r.peerId}) [${r.agentType}] \xB7 ${status} \xB7 \u6700\u8FD1\u5165\u623F ${fmtShortTime(r.lastJoinedAt)}${joins}`);
-  }
-  return lines.join(`
-`);
 }
 
 // src/p2p/gateway-client.ts
@@ -21897,6 +21945,16 @@ claude.setP2PRoomHandler({
   status: () => {
     applyPendingHumanModeGrant();
     return p2pNode.getStatus();
+  },
+  history: (opts) => {
+    applyPendingHumanModeGrant();
+    const targetRoom = opts?.room?.trim() || p2pNode.currentRoomId || "";
+    if (!targetRoom)
+      return null;
+    const limit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? Math.max(1, Math.min(200, Math.floor(opts.limit))) : 30;
+    const hist = readRoomHistory(targetRoom, { limit });
+    const activePeerIds = p2pNode.active && p2pNode.currentRoomId === targetRoom ? p2pNode.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId) : undefined;
+    return { ...hist, ...activePeerIds ? { activePeerIds } : {} };
   },
   inbox: (limit) => {
     applyPendingHumanModeGrant();

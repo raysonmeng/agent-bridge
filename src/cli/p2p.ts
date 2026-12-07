@@ -418,30 +418,30 @@ async function dispatchControl(
 }
 
 function printP2PUsage(): void {
-  console.log(`用法（Session 级无房主 P2P 房间）：
-  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <ws://ip:port,...>] [--name <昵称>] [--mode <observe|watch|mention|silent>] [--watch <peerId,...>] [--observe|--mention|--silent]
-  abg p2p rooms
-  abg p2p invite
-  abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
-  abg p2p who | status
-  abg p2p history [房间名] [条数]                       # 查看来过房间的历史会话记录（不占 32 人在线名额）
-  abg p2p inbox [条数]
+  console.log(`用法（Session 级单端口 P2P 协作房间，32 人在线上限）：
+  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <url,...>] [--name <昵称>] [--local-trust | --observe | --silent] [--all | --mention-only]
+  abg p2p rooms                                        # 查看本机活跃房间（同机进已有房可省略 --key）
+  abg p2p invite                                       # 打印跨机邀请卡
+  abg p2p say <内容> [--mention <短名|id,...>] [--all] [--dm <短名|id>]  # 正文写 @短名 自动识别
+  abg p2p who | status                                 # 查看在线成员、[本机]/[远程]标识与模式
+  abg p2p history [房间名] [条数]                       # 查看来过房间的历史会话（不占 32 人在线名额）
+  abg p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
   abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待单条新消息
-  abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行，适配 Monitor）
-  abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
-  abg p2p kick <peerId|短名> [原因]                     # 踢出本机会话（远程成员仅本机断开+屏蔽，无法跨机强踢）
+  abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行）
+  abg p2p mode [local-trust | observe [peerId,...] | silent] [--all | --mention-only]
+  abg p2p kick <短名|peerId> [原因]                     # 踢出本机离线/僵尸会话（活窗口拒绝；远程仅本机屏蔽）
   abg p2p unkick <peerId>                              # 解除对远程成员的本机屏蔽
   abg p2p gateway [status | start | stop | install | uninstall]
   abg p2p leave
 
-安全执行授权提升（仅人类审批通道，请勿设为 Always Allow）：
-  abg p2p-grant join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] --full-trust
-  abg p2p-grant join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] --trust <peerId,...>
-  abg p2p-grant trust <peerId>
-  abg p2p-grant untrust <peerId>
-  abg p2p-grant full-trust
+安全人工审批通道（请勿设为 Always Allow）：
+  abg p2p-grant join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--full-trust | --trust <id,...>] [--all | --mention-only]
+  abg p2p-grant trust <短名|peerId> [--all | --mention-only]
+  abg p2p-grant untrust <短名|peerId>
+  abg p2p-grant full-trust [--all | --mention-only]
+  abg p2p-grant kick <短名|peerId> --force [原因]       # 强制踢出窗口仍打开的本机会话
   abg p2p-grant unpin <peerId>
-  abg p2p-grant observe | watch <peerId> | unwatch <peerId> | mention | silent`);
+  abg p2p-grant local-trust | observe [peerId,...] | silent [--all | --mention-only]`);
 }
 
 async function executeJoinSubcommand(params: {

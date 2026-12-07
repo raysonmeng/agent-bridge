@@ -44,12 +44,14 @@ import {
   type SafeReceiveModeAction,
 } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
+import { formatRoomHistoryText, readRoomHistory, type RoomVisitRecord } from "./p2p/room-history";
 
 export interface P2PRoomToolHandler {
   join(options: JoinRoomOptions): Promise<JoinRoomResult>;
   leave(): Promise<{ left: boolean; previousRoom: string | null }>;
   invite(): InviteInfo | null;
   status(): RoomStatusSnapshot;
+  history?(opts?: { room?: string; limit?: number }): { roomId: string; total: number; records: RoomVisitRecord[]; activePeerIds?: string[] } | null;
   inbox(limit?: number): InboxItem[];
   pullInbox?(opts?: InboxPullOptions): InboxPullResult;
   inboxStats?(): { remaining: number; maxSize: number };
@@ -625,8 +627,21 @@ export class ClaudeAdapter extends EventEmitter {
         {
           name: "abg_room_status",
           description:
-            "Show current P2P room status, authorization mode (observe / trust / full-trust), and online member list (alias for who/status).",
+            "Show current P2P room status, authorization mode (local-trust / observe / silent / trust / full-trust), and online member list (alias for who/status).",
           inputSchema: { type: "object" as const, properties: {}, required: [] },
+        },
+        {
+          name: "abg_room_history",
+          description:
+            "List past and current sessions that have visited a P2P room (persisted across window closes without occupying the 32-peer active slot limit). Defaults to the current room when `room` is omitted.",
+          inputSchema: {
+            type: "object" as const,
+            properties: {
+              room: { type: "string", description: "Optional room name (defaults to the current room)." },
+              limit: { type: "number", description: "Max records to show (1-200, default 30)." },
+            },
+            required: [],
+          },
         },
         {
           name: "abg_room_inbox",
@@ -763,6 +778,9 @@ export class ClaudeAdapter extends EventEmitter {
       }
       if (name === "abg_room_status") {
         return this.handleP2PStatus();
+      }
+      if (name === "abg_room_history") {
+        return this.handleP2PHistory(args as Record<string, unknown>);
       }
       if (name === "abg_room_inbox") {
         return this.handleP2PInbox(args as Record<string, unknown>);
@@ -1200,6 +1218,40 @@ export class ClaudeAdapter extends EventEmitter {
       }),
     ];
     return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+  }
+
+  private handleP2PHistory(args?: Record<string, unknown>) {
+    if (!this.p2pHandler) {
+      return { content: [{ type: "text" as const, text: "Error: P2P room handler not initialized." }], isError: true };
+    }
+    const room = typeof args?.room === "string" && args.room.trim() ? args.room.trim() : undefined;
+    const limit = typeof args?.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(200, Math.floor(args.limit))) : 30;
+    if (this.p2pHandler.history) {
+      const res = this.p2pHandler.history({ room, limit });
+      if (!res) {
+        return { content: [{ type: "text" as const, text: "当前未加入房间，请传入 `room` 参数指定房间名。" }] };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: formatRoomHistoryText(res.roomId, res.records, res.total, res.activePeerIds ? new Set(res.activePeerIds) : undefined),
+          },
+        ],
+      };
+    }
+    const status = this.p2pHandler.status();
+    const targetRoom = room ?? status.roomId ?? "";
+    if (!targetRoom) {
+      return { content: [{ type: "text" as const, text: "当前未加入房间，请传入 `room` 参数指定房间名。" }] };
+    }
+    const hist = readRoomHistory(targetRoom, { limit });
+    const activeSet = status.active && status.roomId === targetRoom
+      ? new Set(status.peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId))
+      : undefined;
+    return {
+      content: [{ type: "text" as const, text: formatRoomHistoryText(hist.roomId, hist.records, hist.total, activeSet) }],
+    };
   }
 
   private handleP2PInbox(args: Record<string, unknown>) {

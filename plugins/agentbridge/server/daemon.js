@@ -30,10 +30,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9dee26a", "source"),
+  commit: defineString("06e3d1a", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("fa4d734bde5e", "source")
+  codeHash: defineString("a34a359bca5b", "source")
 });
 function daemonStatusBuildInfo() {
   return { ...BUILD_INFO };
@@ -11824,6 +11824,19 @@ var CODEX_P2P_TOOLS = [
   },
   {
     type: "function",
+    name: "agentbridge_p2p_history",
+    description: "List past and current sessions that have visited a P2P room (persisted across window closes without occupying the 32-peer active slot limit). Defaults to the current room when `room` is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        room: { type: "string", minLength: 1, maxLength: 64 },
+        limit: { type: "number", minimum: 1, maximum: 200 }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    type: "function",
     name: "agentbridge_p2p_inbox",
     description: "Read/pop messages from this Codex thread's bounded deque P2P inbox (default: pops 1 oldest message from top; supports side='top'|'bottom', limit, keep=true, count_only=true, set_max_size=10..1000).",
     inputSchema: {
@@ -12248,6 +12261,16 @@ class CodexP2PManager {
           const res = node.unkickPeer(action.peerId);
           return { ok: res.ok, data: res, ...res.ok ? {} : { error: res.info } };
         }
+        case "history": {
+          const node = this.nodes.get(key);
+          const targetRoom = action.room?.trim() || node?.currentRoomId || "";
+          if (!targetRoom)
+            return { ok: false, error: "\u5F53\u524D\u672A\u52A0\u5165\u623F\u95F4\uFF0C\u8BF7\u4F20\u5165 room \u53C2\u6570\u6307\u5B9A\u623F\u95F4\u540D" };
+          const limit = typeof action.limit === "number" && Number.isFinite(action.limit) ? Math.max(1, Math.min(200, Math.floor(action.limit))) : 30;
+          const hist = readRoomHistory(targetRoom, { limit });
+          const activePeerIds = node?.active && node.currentRoomId === targetRoom ? node.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId) : [];
+          return { ok: true, data: { ...hist, activePeerIds } };
+        }
         default:
           return { ok: false, error: "\u4E0D\u652F\u6301\u7684 P2P \u64CD\u4F5C" };
       }
@@ -12299,6 +12322,12 @@ class CodexP2PManager {
     }
     if (name === "agentbridge_p2p_status") {
       const resp = await this.handleControl({ action: "status" });
+      return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+    }
+    if (name === "agentbridge_p2p_history") {
+      const room = typeof args.room === "string" && args.room.trim() ? args.room.trim() : undefined;
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+      const resp = await this.handleControl({ action: "history", ...room ? { room } : {}, ...limit ? { limit } : {} });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_inbox") {

@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("9dee26a", "source"),
+    commit: defineString("06e3d1a", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("fa4d734bde5e", "source")
+    codeHash: defineString("a34a359bca5b", "source")
   });
 });
 
@@ -13883,30 +13883,30 @@ async function dispatchControl(pairFlag, sessionFlag, action, opts = {}) {
   });
 }
 function printP2PUsage() {
-  console.log(`\u7528\u6CD5\uFF08Session \u7EA7\u65E0\u623F\u4E3B P2P \u623F\u95F4\uFF09\uFF1A
-  abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <ws://ip:port,...>] [--name <\u6635\u79F0>] [--mode <observe|watch|mention|silent>] [--watch <peerId,...>] [--observe|--mention|--silent]
-  abg p2p rooms
-  abg p2p invite
-  abg p2p say <\u5185\u5BB9> [--mention <peerId,...>] [--all] [--dm <peerId>]
-  abg p2p who | status
-  abg p2p history [\u623F\u95F4\u540D] [\u6761\u6570]                       # \u67E5\u770B\u6765\u8FC7\u623F\u95F4\u7684\u5386\u53F2\u4F1A\u8BDD\u8BB0\u5F55\uFF08\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09
-  abg p2p inbox [\u6761\u6570]
+  console.log(`\u7528\u6CD5\uFF08Session \u7EA7\u5355\u7AEF\u53E3 P2P \u534F\u4F5C\u623F\u95F4\uFF0C32 \u4EBA\u5728\u7EBF\u4E0A\u9650\uFF09\uFF1A
+  abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <url,...>] [--name <\u6635\u79F0>] [--local-trust | --observe | --silent] [--all | --mention-only]
+  abg p2p rooms                                        # \u67E5\u770B\u672C\u673A\u6D3B\u8DC3\u623F\u95F4\uFF08\u540C\u673A\u8FDB\u5DF2\u6709\u623F\u53EF\u7701\u7565 --key\uFF09
+  abg p2p invite                                       # \u6253\u5370\u8DE8\u673A\u9080\u8BF7\u5361
+  abg p2p say <\u5185\u5BB9> [--mention <\u77ED\u540D|id,...>] [--all] [--dm <\u77ED\u540D|id>]  # \u6B63\u6587\u5199 @\u77ED\u540D \u81EA\u52A8\u8BC6\u522B
+  abg p2p who | status                                 # \u67E5\u770B\u5728\u7EBF\u6210\u5458\u3001[\u672C\u673A]/[\u8FDC\u7A0B]\u6807\u8BC6\u4E0E\u6A21\u5F0F
+  abg p2p history [\u623F\u95F4\u540D] [\u6761\u6570]                       # \u67E5\u770B\u6765\u8FC7\u623F\u95F4\u7684\u5386\u53F2\u4F1A\u8BDD\uFF08\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09
+  abg p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
   abg p2p wait [--timeout <\u79D2>] [--since <messageId>]  # \u96F6\u8F6E\u8BE2\u963B\u585E\u7B49\u5F85\u5355\u6761\u65B0\u6D88\u606F
-  abg p2p listen [--since <messageId>]                 # \u6301\u7EED\u6D41\u5F0F\u76D1\u542C\u623F\u95F4\u5524\u9192\u6D88\u606F\uFF08\u6BCF\u6761\u8F93\u51FA\u4E00\u884C\uFF0C\u9002\u914D Monitor\uFF09
-  abg p2p mode [observe | watch <peerId> | unwatch <peerId> | mention | silent]
-  abg p2p kick <peerId|\u77ED\u540D> [\u539F\u56E0]                     # \u8E22\u51FA\u672C\u673A\u4F1A\u8BDD\uFF08\u8FDC\u7A0B\u6210\u5458\u4EC5\u672C\u673A\u65AD\u5F00+\u5C4F\u853D\uFF0C\u65E0\u6CD5\u8DE8\u673A\u5F3A\u8E22\uFF09
+  abg p2p listen [--since <messageId>]                 # \u6301\u7EED\u6D41\u5F0F\u76D1\u542C\u623F\u95F4\u5524\u9192\u6D88\u606F\uFF08\u6BCF\u6761\u8F93\u51FA\u4E00\u884C\uFF09
+  abg p2p mode [local-trust | observe [peerId,...] | silent] [--all | --mention-only]
+  abg p2p kick <\u77ED\u540D|peerId> [\u539F\u56E0]                     # \u8E22\u51FA\u672C\u673A\u79BB\u7EBF/\u50F5\u5C38\u4F1A\u8BDD\uFF08\u6D3B\u7A97\u53E3\u62D2\u7EDD\uFF1B\u8FDC\u7A0B\u4EC5\u672C\u673A\u5C4F\u853D\uFF09
   abg p2p unkick <peerId>                              # \u89E3\u9664\u5BF9\u8FDC\u7A0B\u6210\u5458\u7684\u672C\u673A\u5C4F\u853D
   abg p2p gateway [status | start | stop | install | uninstall]
   abg p2p leave
 
-\u5B89\u5168\u6267\u884C\u6388\u6743\u63D0\u5347\uFF08\u4EC5\u4EBA\u7C7B\u5BA1\u6279\u901A\u9053\uFF0C\u8BF7\u52FF\u8BBE\u4E3A Always Allow\uFF09\uFF1A
-  abg p2p-grant join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --public] [--peer <url,...>] [--name <\u6635\u79F0>] --full-trust
-  abg p2p-grant join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --public] [--peer <url,...>] [--name <\u6635\u79F0>] --trust <peerId,...>
-  abg p2p-grant trust <peerId>
-  abg p2p-grant untrust <peerId>
-  abg p2p-grant full-trust
+\u5B89\u5168\u4EBA\u5DE5\u5BA1\u6279\u901A\u9053\uFF08\u8BF7\u52FF\u8BBE\u4E3A Always Allow\uFF09\uFF1A
+  abg p2p-grant join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --public] [--peer <url,...>] [--name <\u6635\u79F0>] [--full-trust | --trust <id,...>] [--all | --mention-only]
+  abg p2p-grant trust <\u77ED\u540D|peerId> [--all | --mention-only]
+  abg p2p-grant untrust <\u77ED\u540D|peerId>
+  abg p2p-grant full-trust [--all | --mention-only]
+  abg p2p-grant kick <\u77ED\u540D|peerId> --force [\u539F\u56E0]       # \u5F3A\u5236\u8E22\u51FA\u7A97\u53E3\u4ECD\u6253\u5F00\u7684\u672C\u673A\u4F1A\u8BDD
   abg p2p-grant unpin <peerId>
-  abg p2p-grant observe | watch <peerId> | unwatch <peerId> | mention | silent`);
+  abg p2p-grant local-trust | observe [peerId,...] | silent [--all | --mention-only]`);
 }
 async function executeJoinSubcommand(params) {
   let parsed;

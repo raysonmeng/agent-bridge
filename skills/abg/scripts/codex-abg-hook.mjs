@@ -28,18 +28,21 @@ const RUN_WITH_BUN = join(__dirname, "run-with-bun.mjs");
 const ABG_P2P_JS = join(__dirname, "abg-p2p.js");
 
 const HELP_CHEATSHEET = [
-  "$abg join <房间名> [--key <密钥> | --public] [--peer <url,...>] [--name <昵称>] [--silent | --observe | --full-trust | --trust <id,...>] [--all | --mention-only]  # 建房/进房",
-  "$abg rooms                                                       # 查看本机活跃房间列表",
-  "$abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
-  "$abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
-  "$abg who | status                                                # 查看当前房间在线成员与模式",
-  "$abg history [房间名] [条数]                                      # 查看来过房间的历史成员记录（不占 32 人名额）",
-  "$abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
-  "$abg mode [silent | observe [peerId,...]] [--all | --mention-only] # 只读模式 + 触发范围（全盘/仅被@）",
-  "$abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 执行授权 + 触发范围（即时生效）",
-  "$abg kick <peerId|短名> [原因]                                    # 踢出本机会话（远程节点仅本机断开并屏蔽）",
-  "$abg unkick <peerId>                                             # 解除对远程节点的本机屏蔽",
-  "$abg leave                                                       # 退出当前房间并清除快照",
+  "常用命令：",
+  "  $abg join <房名> [--name <昵称>]             # 建房/进房（本机已有房免 --key 直入；默认 local-trust 仅@）",
+  "  $abg who | status                            # 查看在线成员、[本机]/[远程]标识与模式",
+  "  $abg say @对方 <内容>                         # 定向 @ 发言（正文 @短名 自动识别；另支持 --all / --dm <短名>）",
+  "  $abg rooms                                   # 查看本机活跃房间列表",
+  "  $abg leave                                   # 退出当前房间并清除快照",
+  "快捷口令：$abg 全信任 | 信任本机 | 只读 | 免打扰 | 谁在 | 来过谁 | 踢出 <短名> | 退房",
+  "进阶管理：",
+  "  $abg invite                                  # 打印带局域网地址+密钥的跨机邀请卡",
+  "  $abg history [房名] [条数]                    # 查看来过房间的历史成员（关窗退房释放名额后仍可查）",
+  "  $abg inbox [top|bottom [N]] [--keep]         # 消息盒子（默认拉顶部最旧 1 条；另支持 peek/count/max <N>）",
+  "  $abg mode [local-trust|observe [id]|silent|trust <id>|untrust <id>|full-trust] [--all|--mention-only]",
+  "  $abg kick <短名|id> [--force] [原因]          # 踢出本机离线/僵尸会话（活窗口需加 --force；远程仅本机屏蔽）",
+  "  $abg unkick <peerId>                         # 解除对远程节点的本机屏蔽",
+  "  $abg gateway [status|start|stop|install|uninstall] # 管理本机 18765 单端口常驻网关",
 ].join("\n");
 
 function resolveRuntimeRoot() {
@@ -87,7 +90,7 @@ function parseCodexAbgPrompt(prompt) {
   if (!m) return null;
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
-  if (["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)) {
+  if (["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "gateway", "leave"].includes(sub)) {
     return { sub, tokens: rest ? tokenize(rest) : [] };
   }
   const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();

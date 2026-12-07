@@ -847,6 +847,18 @@ claude.setP2PRoomHandler({
     applyPendingHumanModeGrant();
     return p2pNode.getStatus();
   },
+  history: (opts) => {
+    applyPendingHumanModeGrant();
+    const targetRoom = opts?.room?.trim() || p2pNode.currentRoomId || "";
+    if (!targetRoom) return null;
+    const limit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? Math.max(1, Math.min(200, Math.floor(opts.limit))) : 30;
+    const hist = readRoomHistory(targetRoom, { limit });
+    const activePeerIds =
+      p2pNode.active && p2pNode.currentRoomId === targetRoom
+        ? p2pNode.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId)
+        : undefined;
+    return { ...hist, ...(activePeerIds ? { activePeerIds } : {}) };
+  },
   inbox: (limit) => {
     applyPendingHumanModeGrant();
     return p2pNode.getInbox(limit);

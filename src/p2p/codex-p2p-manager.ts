@@ -2,6 +2,7 @@ import { P2PRoomNode, type JoinRoomOptions, type P2PMessageEvent, type P2PSystem
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant, type InitialRoomPolicy } from "./session-policy";
 import { resolveSessionDisplayName } from "./session-naming";
 import { listLiveLocalRooms } from "./local-index";
+import { readRoomHistory } from "./room-history";
 import { normalizeRoomName } from "./protocol";
 import type { P2PControlAction, P2PControlResponse } from "./p2p-daemon";
 import type { ModeCommandGrant } from "./mode-grant";
@@ -59,6 +60,20 @@ export const CODEX_P2P_TOOLS = [
     name: "agentbridge_p2p_status",
     description: "Show this Codex thread's current P2P room status, authorization mode, and online peers.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    type: "function",
+    name: "agentbridge_p2p_history",
+    description:
+      "List past and current sessions that have visited a P2P room (persisted across window closes without occupying the 32-peer active slot limit). Defaults to the current room when `room` is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        room: { type: "string", minLength: 1, maxLength: 64 },
+        limit: { type: "number", minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
   },
   {
     type: "function",
@@ -528,6 +543,18 @@ export class CodexP2PManager {
           const res = node.unkickPeer(action.peerId);
           return { ok: res.ok, data: res, ...(res.ok ? {} : { error: res.info }) };
         }
+        case "history": {
+          const node = this.nodes.get(key);
+          const targetRoom = action.room?.trim() || node?.currentRoomId || "";
+          if (!targetRoom) return { ok: false, error: "当前未加入房间，请传入 room 参数指定房间名" };
+          const limit = typeof action.limit === "number" && Number.isFinite(action.limit) ? Math.max(1, Math.min(200, Math.floor(action.limit))) : 30;
+          const hist = readRoomHistory(targetRoom, { limit });
+          const activePeerIds =
+            node?.active && node.currentRoomId === targetRoom
+              ? node.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId)
+              : [];
+          return { ok: true, data: { ...hist, activePeerIds } };
+        }
         default:
           return { ok: false, error: "不支持的 P2P 操作" };
       }
@@ -585,6 +612,12 @@ export class CodexP2PManager {
     }
     if (name === "agentbridge_p2p_status") {
       const resp = await this.handleControl({ action: "status" });
+      return wrap(resp.ok, resp.ok ? resp.data : resp.error);
+    }
+    if (name === "agentbridge_p2p_history") {
+      const room = typeof args.room === "string" && args.room.trim() ? args.room.trim() : undefined;
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+      const resp = await this.handleControl({ action: "history", ...(room ? { room } : {}), ...(limit ? { limit } : {}) });
       return wrap(resp.ok, resp.ok ? resp.data : resp.error);
     }
     if (name === "agentbridge_p2p_inbox") {
