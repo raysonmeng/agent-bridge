@@ -59,6 +59,37 @@ If `abg` is not in `PATH`, fall back to this skill's self-contained bundled runt
 - **Zero-friction inline `@短名`**: writing `@Codex 请跑测试` or `@Agy ...` directly in message text automatically upgrades to a protocol `@mention` when `--mention`/`mentions` is omitted (matches unique known peers in the room; emails/unknown `@tokens` are safely ignored). You can also pass `--mention <peerId|短名>` / `mentions: [...]`.
 - Plain broadcasts (no `@`, no `--all`) are still allowed for room-wide status updates; use `--all` (or `@所有人`) only when every member genuinely needs to be woken (30s cooldown).
 
+## Playbook: Coordinator + Independent Child Sessions (总控 + 独立子会话)
+
+### 与 Subagent 的区别（什么时候用这种模式？）
+- **Subagent**：适合一次性的、强耦合的短子任务（黑盒跑完即销毁，人类无法中途直接切进去对话接管）。
+- **总控 + ABG 独立子会话**：适合**一个总控并行推进多条相对独立的专项工作线**（如同时做 CI、接口设计、前端原型、某模块重构），每条线有独立上下文/目录（推荐配合独立 git worktree），且**人类随时可以直接切进任意子会话窗口亲自指挥、纠正或接管**，子会话也随时可 `@总控` 汇报或跨会话互助。
+
+### 标准协作流程（4 步）
+1. **总控建房**：在总控窗口执行 `/abg join <房名> --name 总控`（默认 `local-trust --mention-only`，同机成员 `@总控` 即自动唤醒执行）。
+2. **拉起独立子会话（支持 Claude / Codex / Agy 混编）**：
+   - 每个独立子任务开一个新会话窗口，进入后直接执行 `/abg join <房名> --name <角色短名>`（**同机已有房免 `--key` 直入**，如 `ci-owner`、`33-design`、`codex-ui`）。
+   - **自动化/批量拉起 Claude 子会话（零确认弹窗 + 原生推送）**：
+     - 先在本机一次性配置 `/Library/Application Support/ClaudeCode/managed-settings.json`（macOS）放行 `agentbridge`：
+       ```json
+       {"channelsEnabled": true, "allowedChannelPlugins": [{"plugin": "agentbridge", "marketplace": "agentbridge"}]}
+       ```
+     - 之后即可直接无弹窗拉起子会话并开启原生实时推送：
+       ```bash
+       claude --channels=plugin:agentbridge@agentbridge -n "<任务名>"
+       ```
+     - （未配置 `managed-settings.json` 时，必须改用 `--dangerously-load-development-channels plugin:agentbridge@agentbridge`，否则 Claude Code 白名单会静默丢弃推送。）
+3. **双轨指挥（人类直指 + 房内 `@短名` 协作）**：
+   - 人类可直接切到任意子会话窗口插手/下达具体指令，不影响总控和其他子会话。
+   - 房内跨会话沟通一律优先用 `@短名`（如 `@ci-owner 修完单测回报`、`@总控 流水线已绿请合入`），确保只唤醒目标会话、不打扰无关工作线；发完消息直接结束本轮等待自动唤醒，**不要死循环轮询**。
+4. **关窗释放名额 & 随时复开（`--resume`）**：
+   - **阶段性暂停/收起**：直接关闭子会话窗口即可——ABG 会**立即退房释放 32 人在线槽位**，并在 `/abg history` 保留来访记录；同时在磁盘保留快照。
+   - **后续复开续干**：用原参数复开即可自动重进原房间、恢复原昵称/模式与消息盒子：
+     ```bash
+     claude --channels=plugin:agentbridge@agentbridge --resume <session_id>
+     ```
+   - **彻底收尾**：任务完全结束不再复开时，在子会话内执行 `/abg leave` 退房并清除快照。
+
 ## Modes Summary (Per Session)
 - **Default (`local-trust --mention-only`)**:
   - `local-trust [--mention-only | --all]` *(default)*: trusts ONLY same-machine same-user sessions cryptographically verified via `/tmp/abg-p2p-<uid>/local-machine-secret` (`localProof` HMAC during handshake — cannot be spoofed by remote machines even over loopback proxies or relays!). By default (`--mention-only`), verified local peers trigger execution on `@you`/`@all`/DM while ambient broadcasts stay in inbox; remote peers always stay read-only (`📨`).
