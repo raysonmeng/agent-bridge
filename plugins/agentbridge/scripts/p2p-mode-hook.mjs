@@ -26,6 +26,7 @@ const HELP_CHEATSHEET = [
   "/abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "/abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
   "/abg who | status                                                # 查看当前房间在线成员与模式（标注[本机]/[远程]）",
+  "/abg history [房间名] [条数]                                      # 查看来过房间的历史成员记录（关窗退出后仍可查，不占 32 人名额）",
   "/abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
   "/abg mode [local-trust | silent | observe [peerId,...]] [--all | --mention-only] # 默认信任本机（仅@）/ 只读模式",
   "/abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 跨机/全房执行授权（即时生效）",
@@ -304,7 +305,7 @@ function parseAbgPrompt(prompt) {
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
   if (
-    ["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
+    ["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
   ) {
     return { sub, rest };
   }
@@ -340,6 +341,9 @@ function parseAbgPrompt(prompt) {
   }
   if (/^(?:谁在|成员|状态|当前状态)$/.test(fullRest)) {
     return { sub: "who", rest: "" };
+  }
+  if (/^(?:历史|来过谁|来访记录|历史成员)$/.test(fullRest)) {
+    return { sub: "history", rest: "" };
   }
   const kickZh = /^(?:踢[出掉]?|移出)\s+(.+)$/.exec(fullRest);
   if (kickZh) {
@@ -482,6 +486,19 @@ if (bridgeRec) {
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "who" || cmd.sub === "status") {
       const r = await callBridgeControl(bridgeRec, withSid({ action: "status" }));
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "history") {
+      const tokens = tokenize(cmd.rest);
+      let room;
+      let limit;
+      for (const t of tokens) {
+        if (/^\d+$/.test(t)) limit = Number.parseInt(t, 10);
+        else if (!room) room = t;
+      }
+      const r = await callBridgeControl(
+        bridgeRec,
+        withSid({ action: "history", ...(room ? { room } : {}), ...(limit ? { limit } : {}) }),
+      );
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "invite") {
       const r = await callBridgeControl(bridgeRec, withSid({ action: "invite" }));

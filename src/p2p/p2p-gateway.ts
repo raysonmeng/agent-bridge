@@ -16,6 +16,7 @@ import {
   type GatewayProxyRegistration,
 } from "./port-router";
 import { listAllRoomSnapshots, defaultSnapshotDir } from "./room-snapshot";
+import { readRoomHistory } from "./room-history";
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant, type InboxItem } from "./session-policy";
 import { p2pRuntimeRoot } from "./mode-grant";
 import type { P2PControlAction } from "./p2p-daemon";
@@ -371,17 +372,16 @@ export class P2PGatewayServer {
       return 0;
     }
 
-    // Auto-host agy / cli / standalone codex-queue / codex-desktop snapshots, AND any
-    // persistent Claude snapshot (`claude:*`) whose window is currently closed so this machine's
-    // 18765 gateway acts as an always-on offline mailbox for it! (When the Claude window reopens,
-    // it calls `/gateway/mailbox/reclaim` to take back live ownership and receive all parked messages.)
+    // Auto-host agy / cli / standalone codex-queue / codex-desktop snapshots on gateway startup.
+    // Closed Claude windows (`claude:*`) intentionally leave the room on window close so they
+    // NEVER occupy 32-peer room slots while closed; their snapshots stay on disk ONLY so
+    // `claude --resume <id>` can automatically rejoin the room when reopened!
     const hostable = snapshots.filter(
       (s) =>
         s.agentType === "agy" ||
         s.agentType === "cli" ||
         s.snapshotKey.startsWith("codex-queue:") ||
-        s.snapshotKey.startsWith("codex-desktop:") ||
-        s.snapshotKey.startsWith("claude:"),
+        s.snapshotKey.startsWith("codex-desktop:"),
     );
     if (hostable.length === 0) {
       onPhase1Ready?.();
@@ -1624,6 +1624,16 @@ export class P2PGatewayServer {
           if (!rawPeer) return Response.json({ ok: false, error: "缺少要解除屏蔽的 peerId" }, { status: 400 });
           const res = node.unkickPeer(rawPeer);
           return Response.json({ ok: res.ok, data: res, ...(res.ok ? {} : { error: res.info }) });
+        }
+        case "history": {
+          const targetRoom = (typeof body.room === "string" && body.room.trim()) || node.currentRoomId || "";
+          if (!targetRoom) return Response.json({ ok: false, error: "当前未加入房间，请指定房间名：abg p2p history <房间名>" }, { status: 400 });
+          const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(200, Math.floor(body.limit))) : 30;
+          const hist = readRoomHistory(targetRoom, { limit });
+          const activePeerIds = node.active && node.currentRoomId === targetRoom
+            ? node.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId)
+            : [];
+          return Response.json({ ok: true, data: { ...hist, activePeerIds } });
         }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });

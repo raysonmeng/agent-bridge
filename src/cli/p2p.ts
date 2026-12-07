@@ -25,6 +25,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { clearRoomSnapshot, loadRoomSnapshot } from "../p2p/room-snapshot";
+import { formatRoomHistoryText, readRoomHistory, type RoomVisitRecord } from "../p2p/room-history";
 import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
 import { fetchDaemonStatus } from "../daemon-status";
 import { localChatIdentity, localChatUrl } from "../local-chat-client";
@@ -423,6 +424,7 @@ function printP2PUsage(): void {
   abg p2p invite
   abg p2p say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
+  abg p2p history [房间名] [条数]                       # 查看来过房间的历史会话记录（不占 32 人在线名额）
   abg p2p inbox [条数]
   abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待单条新消息
   abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行，适配 Monitor）
@@ -1159,6 +1161,49 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
     console.log(`✅ ${(resp.data as { info?: string })?.info ?? "已解除屏蔽"}`);
+    return;
+  }
+
+  if (sub === "history") {
+    const args = rest.slice(1);
+    let roomArg: string | undefined;
+    let limit = 30;
+    for (const a of args) {
+      if (/^\d+$/.test(a)) {
+        limit = Math.max(1, Math.min(200, Number.parseInt(a, 10)));
+      } else if (!roomArg) {
+        roomArg = a;
+      }
+    }
+    if (roomArg) {
+      const hist = readRoomHistory(roomArg, { limit });
+      if (jsonOutput) {
+        console.log(JSON.stringify({ ok: true, data: hist }));
+        return;
+      }
+      console.log(formatRoomHistoryText(hist.roomId, hist.records, hist.total));
+      return;
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "history", limit });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok || !resp.data) {
+      console.error(`❌ ${resp.error ?? "当前未加入房间，请指定房间名：abg p2p history <房间名> [条数]"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const data = resp.data as { roomId: string; total: number; records: RoomVisitRecord[]; activePeerIds?: string[] };
+    console.log(
+      formatRoomHistoryText(
+        data.roomId,
+        data.records,
+        data.total,
+        Array.isArray(data.activePeerIds) ? new Set(data.activePeerIds) : undefined,
+      ),
+    );
     return;
   }
 

@@ -2214,4 +2214,79 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(forceKicked.ok).toBe(true);
     expect(loadRoomSnapshot(`agy:${openCid}`, { dir: snapshotDir })).toBeNull();
   });
+
+  test("leaveForResume frees 32-peer room slot immediately on window close, preserves snapshot for --resume auto-rejoin, and records persistent visit history", async () => {
+    const idxDir = mkTemp("abg-hist-idx-");
+    const snapDir = mkTemp("abg-hist-snap-");
+    const histDir = mkTemp("abg-hist-dir-");
+
+    const host = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      log: () => {},
+    });
+    const worker = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      snapshotKey: "claude:resume-worker-1",
+      log: () => {},
+    });
+    nodes.push(host, worker);
+
+    const rHost = await host.join({ room: "hist-room", name: "HostLeader" });
+    const rWorker = await worker.join({
+      room: "hist-room",
+      name: "SubWorker",
+      peer: rHost.endpoints[0],
+      key: rHost.key ?? undefined,
+    });
+    await waitFor(() => host.getStatus().peers.length === 2);
+
+    // 1. SubWorker window closes -> leaveForResume() immediately frees its slot on Host,
+    //    keeps snapshot on disk for `--resume`, and records `window_closed` in room history!
+    const left = await worker.leaveForResume();
+    expect(left.left).toBe(true);
+    expect(worker.active).toBe(false);
+    await waitFor(() => host.getStatus().peers.length === 1);
+
+    // Snapshot is STILL on disk so `--resume` can auto-rejoin later
+    const savedSnap = loadRoomSnapshot("claude:resume-worker-1", { dir: snapDir });
+    expect(savedSnap).not.toBeNull();
+    expect(savedSnap?.roomId).toBe("hist-room");
+
+    // Room visit history remembers SubWorker even though it no longer occupies a slot!
+    const hist1 = host.getRoomHistory(20);
+    expect(hist1).not.toBeNull();
+    const rec1 = hist1!.records.find((r) => r.peerId === rWorker.peerId);
+    expect(rec1).toBeDefined();
+    expect(rec1!.displayName).toBe("SubWorker");
+    expect(rec1!.leftAt).toBeGreaterThan(0);
+
+    // 2. Later `--resume` restores SubWorker cleanly back into `hist-room` with same peerId & increments joinCount!
+    const resumed = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      snapshotKey: "claude:resume-worker-1",
+      log: () => {},
+    });
+    nodes.push(resumed);
+    const restored = await resumed.restore({ timeoutMs: 2_000 });
+    expect(restored?.roomId).toBe("hist-room");
+    expect(restored?.peerId).toBe(rWorker.peerId);
+    await waitFor(() => host.getStatus().peers.length === 2);
+
+    const hist2 = host.getRoomHistory(20);
+    const rec2 = hist2!.records.find((r) => r.peerId === rWorker.peerId);
+    expect(rec2!.joinCount).toBeGreaterThanOrEqual(2);
+    expect(rec2!.leftAt).toBeUndefined();
+  });
 });

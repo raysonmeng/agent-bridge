@@ -33,6 +33,7 @@ const HELP_CHEATSHEET = [
   "$abg invite                                                      # 打印带局域网地址+密钥的邀请卡",
   "$abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>] # 发言 / @某人 / @所有人 / 私信",
   "$abg who | status                                                # 查看当前房间在线成员与模式",
+  "$abg history [房间名] [条数]                                      # 查看来过房间的历史成员记录（不占 32 人名额）",
   "$abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N> # 双端消息盒子（不传参默认拉顶部最旧 1 条；默认上限 100）",
   "$abg mode [silent | observe [peerId,...]] [--all | --mention-only] # 只读模式 + 触发范围（全盘/仅被@）",
   "$abg mode [trust <id> | untrust <id> | full-trust] [--all | --mention-only] # 执行授权 + 触发范围（即时生效）",
@@ -86,7 +87,7 @@ function parseCodexAbgPrompt(prompt) {
   if (!m) return null;
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
-  if (["help", "rooms", "list", "who", "status", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)) {
+  if (["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)) {
     return { sub, tokens: rest ? tokenize(rest) : [] };
   }
   const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
@@ -119,6 +120,9 @@ function parseCodexAbgPrompt(prompt) {
   }
   if (/^(?:谁在|成员|状态|当前状态)$/.test(fullRest)) {
     return { sub: "who", tokens: [] };
+  }
+  if (/^(?:历史|来过谁|来访记录|历史成员)$/.test(fullRest)) {
+    return { sub: "history", tokens: [] };
   }
   const kickZh = /^(?:踢[出掉]?|移出)\s+(.+)$/.exec(fullRest);
   if (kickZh) {

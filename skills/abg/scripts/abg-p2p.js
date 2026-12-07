@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("26f8931", "source"),
+    commit: defineString("9dee26a", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("3dd1abfb0411", "source")
+    codeHash: defineString("fa4d734bde5e", "source")
   });
 });
 
@@ -9485,6 +9485,163 @@ var init_room_snapshot = __esm(() => {
   DEFAULT_SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 });
 
+// src/p2p/room-history.ts
+import { createHash as createHash5 } from "crypto";
+import { chmodSync as chmodSync7, existsSync as existsSync24, mkdirSync as mkdirSync15, readFileSync as readFileSync22 } from "fs";
+import { join as join27 } from "path";
+function defaultHistoryDir() {
+  const override = process.env.AGENTBRIDGE_P2P_HISTORY_DIR?.trim();
+  if (override)
+    return override;
+  return join27(StateDirResolver.platformBaseDir(), "p2p-history");
+}
+function historyFilePath(roomId, dir = defaultHistoryDir()) {
+  let norm = roomId;
+  try {
+    norm = normalizeRoomName(roomId);
+  } catch {}
+  const hash = createHash5("sha256").update(norm).digest("hex").slice(0, 20);
+  const slug = norm.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "room";
+  return join27(dir, `${slug}-${hash}.json`);
+}
+function readHistoryFile(roomId, dir = defaultHistoryDir()) {
+  const file = historyFilePath(roomId, dir);
+  if (!existsSync24(file)) {
+    return { version: 1, roomId, updatedAt: 0, records: [] };
+  }
+  try {
+    const raw = JSON.parse(readFileSync22(file, "utf-8"));
+    if (raw && Array.isArray(raw.records)) {
+      return {
+        version: 1,
+        roomId: typeof raw.roomId === "string" && raw.roomId ? raw.roomId : roomId,
+        updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+        records: raw.records.filter((r) => Boolean(r && typeof r.peerId === "string" && r.peerId))
+      };
+    }
+  } catch {}
+  return { version: 1, roomId, updatedAt: 0, records: [] };
+}
+function writeHistoryFile(data, dir = defaultHistoryDir()) {
+  try {
+    mkdirSync15(dir, { recursive: true, mode: 448 });
+    try {
+      chmodSync7(dir, 448);
+    } catch {}
+    const trimmed = data.records.sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt)).slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
+    const file = historyFilePath(data.roomId, dir);
+    atomicWriteJson(file, { version: 1, roomId: data.roomId, updatedAt: Date.now(), records: trimmed }, { mode: 384 });
+  } catch {}
+}
+function recordRoomJoin(params, dir = defaultHistoryDir()) {
+  if (!params.roomId || !params.peerId)
+    return;
+  const now = params.now ?? Date.now();
+  const data = readHistoryFile(params.roomId, dir);
+  const existing = data.records.find((r) => r.peerId === params.peerId);
+  if (existing) {
+    existing.displayName = params.displayName || existing.displayName;
+    existing.agentType = params.agentType || existing.agentType;
+    if (params.sessionKey)
+      existing.sessionKey = params.sessionKey;
+    existing.lastJoinedAt = Math.max(existing.lastJoinedAt, now);
+    existing.leftAt = undefined;
+    existing.leaveReason = undefined;
+    existing.joinCount = (existing.joinCount || 1) + 1;
+  } else {
+    data.records.push({
+      peerId: params.peerId,
+      displayName: params.displayName || params.peerId,
+      agentType: params.agentType || "cli",
+      ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
+      firstJoinedAt: now,
+      lastJoinedAt: now,
+      joinCount: 1
+    });
+  }
+  writeHistoryFile(data, dir);
+}
+function recordRoomLeave(params, dir = defaultHistoryDir()) {
+  if (!params.roomId || !params.peerId)
+    return;
+  const now = params.now ?? Date.now();
+  const data = readHistoryFile(params.roomId, dir);
+  const existing = data.records.find((r) => r.peerId === params.peerId);
+  if (existing) {
+    if (params.displayName)
+      existing.displayName = params.displayName;
+    if (params.agentType)
+      existing.agentType = params.agentType;
+    if (params.sessionKey)
+      existing.sessionKey = params.sessionKey;
+    existing.leftAt = now;
+    existing.leaveReason = params.reason;
+  } else {
+    data.records.push({
+      peerId: params.peerId,
+      displayName: params.displayName || params.peerId,
+      agentType: params.agentType || "cli",
+      ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
+      firstJoinedAt: now,
+      lastJoinedAt: now,
+      leftAt: now,
+      leaveReason: params.reason,
+      joinCount: 1
+    });
+  }
+  writeHistoryFile(data, dir);
+}
+function readRoomHistory(roomId, opts = {}) {
+  const data = readHistoryFile(roomId, opts.dir ?? defaultHistoryDir());
+  const sorted = [...data.records].sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt));
+  const limit = Math.max(1, Math.min(MAX_HISTORY_RECORDS_PER_ROOM, opts.limit ?? 30));
+  return {
+    roomId: data.roomId,
+    total: sorted.length,
+    records: sorted.slice(0, limit)
+  };
+}
+function fmtShortTime(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime()))
+    return "?";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function formatRoomHistoryText(roomId, records, total, activePeerIds) {
+  if (records.length === 0) {
+    return `\uD83D\uDCDC \u623F\u95F4\u300C${roomId}\u300D\u6682\u65E0\u5386\u53F2\u6765\u8BBF\u8BB0\u5F55\u3002`;
+  }
+  const reasonLabel = (r) => {
+    switch (r) {
+      case "window_closed":
+        return "\u5173\u7A97\u9000\u51FA";
+      case "kicked":
+        return "\u88AB\u79FB\u51FA";
+      case "timeout":
+        return "\u6389\u7EBF\u79FB\u51FA";
+      case "leave":
+      default:
+        return "\u4E3B\u52A8\u9000\u623F";
+    }
+  };
+  const lines = [`\uD83D\uDCDC \u623F\u95F4\u300C${roomId}\u300D\u6765\u8BBF\u8BB0\u5F55\uFF08\u5C55\u793A\u6700\u8FD1 ${records.length} / \u5171 ${total} \u6761\uFF0C\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09\uFF1A`];
+  for (const r of records) {
+    const isOnline = activePeerIds ? activePeerIds.has(r.peerId) : !r.leftAt;
+    const status = isOnline ? "\uD83D\uDFE2 \u5728\u7EBF" : `\u26AA \u5DF2\u9000\uFF08${reasonLabel(r.leaveReason)}${r.leftAt ? ` \xB7 ${fmtShortTime(r.leftAt)}` : ""}\uFF09`;
+    const joins = r.joinCount > 1 ? ` \xB7 \u6765\u8FC7 ${r.joinCount} \u6B21` : "";
+    lines.push(`  - ${r.displayName} (${r.peerId}) [${r.agentType}] \xB7 ${status} \xB7 \u6700\u8FD1\u5165\u623F ${fmtShortTime(r.lastJoinedAt)}${joins}`);
+  }
+  return lines.join(`
+`);
+}
+var MAX_HISTORY_RECORDS_PER_ROOM = 200;
+var init_room_history = __esm(() => {
+  init_atomic_json();
+  init_state_dir();
+  init_protocol();
+});
+
 // src/p2p/p2p-room-node.ts
 import { EventEmitter as EventEmitter2 } from "events";
 import { randomUUID as randomUUID4 } from "crypto";
@@ -9522,6 +9679,7 @@ var init_p2p_room_node = __esm(() => {
   init_session_policy();
   init_local_index();
   init_room_snapshot();
+  init_room_history();
   init_gateway_client();
   init_mode_grant();
   SEEN_TTL_MS = 20 * 60 * 1000;
@@ -9729,7 +9887,16 @@ var init_p2p_room_node = __esm(() => {
       return this.enqueueOp(() => this.joinInternal(options));
     }
     async leave() {
-      return this.enqueueOp(() => this.leaveInternal({ explicit: true }));
+      return this.enqueueOp(() => this.leaveInternal({ explicit: true, leaveReason: "leave" }));
+    }
+    async leaveForResume() {
+      return this.enqueueOp(async () => {
+        const rid = this.roomId;
+        if (!this.active || !rid)
+          return { left: false, previousRoom: null };
+        this.persistSnapshotNow();
+        return this.leaveInternal({ explicit: true, preserveSnapshot: true, leaveReason: "window_closed" });
+      });
     }
     async suspend() {
       return this.enqueueOp(async () => {
@@ -10021,6 +10188,13 @@ var init_p2p_room_node = __esm(() => {
       }
       this.startHeartbeat();
       this.persistSnapshotNow();
+      recordRoomJoin({
+        roomId: snap.roomId,
+        peerId: snap.peerId,
+        displayName: snap.displayName,
+        agentType: this.opts.agentType,
+        sessionKey: this.opts.snapshotKey
+      }, this.opts.historyDir);
       const peers = this.listKnownPeers();
       const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
       this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
@@ -10160,6 +10334,13 @@ var init_p2p_room_node = __esm(() => {
       }
       this.startHeartbeat();
       this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
+      recordRoomJoin({
+        roomId,
+        peerId,
+        displayName,
+        agentType: this.opts.agentType,
+        sessionKey: this.opts.snapshotKey
+      }, this.opts.historyDir);
       if (joiningExisting && this.links.size > 0) {
         const modeTag = formatCompactModeTag(this.policy);
         this.broadcastSystemNotice(`\u52A0\u5165\u4E86\u623F\u95F4\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${modeTag}`);
@@ -10190,6 +10371,7 @@ var init_p2p_room_node = __esm(() => {
     async leaveInternal(opts = { explicit: true }) {
       const previousRoom = this.roomId;
       const selfId = this.selfPeer?.peerId ?? null;
+      const selfName = this.selfPeer?.displayName;
       this.roomEpoch++;
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
@@ -10257,7 +10439,17 @@ var init_p2p_room_node = __esm(() => {
           ]);
         } catch {}
       }
-      if (opts.explicit && this.opts.snapshotKey) {
+      if (opts.explicit && previousRoom && selfId) {
+        recordRoomLeave({
+          roomId: previousRoom,
+          peerId: selfId,
+          displayName: selfName,
+          agentType: this.opts.agentType,
+          sessionKey: this.opts.snapshotKey,
+          reason: opts.leaveReason ?? "leave"
+        }, this.opts.historyDir);
+      }
+      if (opts.explicit && !opts.preserveSnapshot && this.opts.snapshotKey) {
         clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
       }
       this.roomId = null;
@@ -10463,11 +10655,12 @@ var init_p2p_room_node = __esm(() => {
           sess.close(CLOSE_CODE_AUTH_FAILED);
           return;
         }
-        if (this.knownPeers.size >= MAX_PEERS_PER_ROOM && !this.knownPeers.has(peer.peerId)) {
+        const activePeerCount = this.links.size + 1;
+        if (activePeerCount >= MAX_PEERS_PER_ROOM && !this.links.has(peer.peerId)) {
           this.sendInboundSession(sess, {
             type: "auth_error",
             code: "room_full",
-            reason: `\u623F\u95F4\u4EBA\u6570\u5DF2\u8FBE\u4E0A\u9650 (${MAX_PEERS_PER_ROOM})`
+            reason: `\u623F\u95F4\u5728\u7EBF\u4EBA\u6570\u5DF2\u8FBE\u4E0A\u9650 (${MAX_PEERS_PER_ROOM})`
           });
           sess.close(CLOSE_CODE_AUTH_FAILED);
           return;
@@ -10620,7 +10813,7 @@ var init_p2p_room_node = __esm(() => {
         this.sendInboundSession(sess, {
           type: "welcome",
           roomId: this.roomId,
-          peers: this.listKnownPeers()
+          peers: this.listLivePeersForGossip()
         });
         this.flushPeerOfflineOutbox(peer.peerId, link);
         this.scheduleGossip();
@@ -10972,6 +11165,14 @@ var init_p2p_room_node = __esm(() => {
       this.links.set(peer.peerId, link);
       this.knownPeers.set(peer.peerId, peer);
       this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
+      if (this.roomId) {
+        recordRoomJoin({
+          roomId: this.roomId,
+          peerId: peer.peerId,
+          displayName: peer.displayName,
+          agentType: peer.agentType
+        }, this.opts.historyDir);
+      }
       if (!wasKnown && !wasReconnecting && !wasOffline) {
         this.emit("peerJoined", peer);
       } else if (wasReconnecting || wasOffline) {
@@ -11008,6 +11209,18 @@ var init_p2p_room_node = __esm(() => {
         this.dialingPeers.delete(peer.peerId);
       });
     }
+    listLivePeersForGossip() {
+      const out = [];
+      if (this.selfPeer)
+        out.push(this.selfPeer);
+      for (const [peerId] of this.links) {
+        const p = this.knownPeers.get(peerId);
+        if (p && p.peerId !== this.selfPeer?.peerId && !this.offlinePeers.has(peerId)) {
+          out.push(p);
+        }
+      }
+      return out;
+    }
     scheduleGossip() {
       if (this.gossipTimer || !this.roomId)
         return;
@@ -11018,7 +11231,7 @@ var init_p2p_room_node = __esm(() => {
         const frame = {
           type: "peer_list",
           roomId: this.roomId,
-          peers: this.listKnownPeers()
+          peers: this.listLivePeersForGossip()
         };
         for (const link of this.links.values()) {
           link.send(frame);
@@ -11448,7 +11661,7 @@ var init_p2p_room_node = __esm(() => {
             });
           } catch {}
         }
-        this.handlePeerLeaving(targetPeerId);
+        this.handlePeerLeaving(targetPeerId, "kicked");
         this.broadcastSystemNotice(`\u5DF2\u5C06\u672C\u673A\u4F1A\u8BDD ${targetName} (${targetPeerId}) \u79FB\u51FA\u623F\u95F4${reason ? `\uFF08\u539F\u56E0\uFF1A${reason}\uFF09` : ""}`);
         return {
           ok: true,
@@ -11459,7 +11672,7 @@ var init_p2p_room_node = __esm(() => {
         };
       }
       this.blockedPeers.add(targetPeerId);
-      this.handlePeerLeaving(targetPeerId);
+      this.handlePeerLeaving(targetPeerId, "kicked");
       this.persistSnapshotNow();
       return {
         ok: true,
@@ -11521,7 +11734,7 @@ var init_p2p_room_node = __esm(() => {
       this.emit("kicked", { roomId, byPeerId: fromPeerId, byName: kickerName, reason });
       await this.leave().catch(() => {});
     }
-    handlePeerLeaving(peerId) {
+    handlePeerLeaving(peerId, leaveReason = "leave") {
       const link = this.links.get(peerId);
       if (link) {
         this.links.delete(peerId);
@@ -11540,6 +11753,15 @@ var init_p2p_room_node = __esm(() => {
       this.offlinePeers.delete(peerId);
       this.offlineOutboxByPeer.delete(peerId);
       this.policy.revokeTrust(peerId);
+      if (peer && this.roomId) {
+        recordRoomLeave({
+          roomId: this.roomId,
+          peerId,
+          displayName: peer.displayName,
+          agentType: peer.agentType,
+          reason: leaveReason
+        }, this.opts.historyDir);
+      }
       if (this.advertisedLoopbackUrl && this.opts.enableLocalIndex !== false && this.roomId) {
         this.registerLocalIndex(this.advertisedLoopbackUrl);
       }
@@ -11582,6 +11804,15 @@ var init_p2p_room_node = __esm(() => {
       if (remaining <= 0) {
         this.reconnecting.delete(entry.peer.peerId);
         this.offlinePeers.add(entry.peer.peerId);
+        if (this.roomId) {
+          recordRoomLeave({
+            roomId: this.roomId,
+            peerId: entry.peer.peerId,
+            displayName: entry.peer.displayName,
+            agentType: entry.peer.agentType,
+            reason: "timeout"
+          }, this.opts.historyDir);
+        }
         if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
           this.outbox.length = 0;
         }
@@ -11712,6 +11943,11 @@ var init_p2p_room_node = __esm(() => {
         policy: this.policy.snapshot()
       };
     }
+    getRoomHistory(limit = 30) {
+      if (!this.active || !this.roomId)
+        return null;
+      return readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit });
+    }
     getInbox(limit = 20) {
       return this.policy.getInbox(limit);
     }
@@ -11802,22 +12038,22 @@ __export(exports_p2p_gateway, {
   runP2PGateway: () => runP2PGateway,
   writeSessionToken: () => writeSessionToken
 });
-import { createHash as createHash5, randomBytes as randomBytes4 } from "crypto";
-import { chmodSync as chmodSync7, existsSync as existsSync24, mkdirSync as mkdirSync15, readFileSync as readFileSync22, rmSync as rmSync7 } from "fs";
-import { dirname as dirname7, join as join27 } from "path";
+import { createHash as createHash6, randomBytes as randomBytes4 } from "crypto";
+import { chmodSync as chmodSync8, existsSync as existsSync25, mkdirSync as mkdirSync16, readFileSync as readFileSync23, rmSync as rmSync7 } from "fs";
+import { dirname as dirname7, join as join28 } from "path";
 function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()) {
-  return join27(runtimeRoot, "session-tokens");
+  return join28(runtimeRoot, "session-tokens");
 }
 function sessionTokenFilePath(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
-  const hash = createHash5("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join27(sessionTokensDir(runtimeRoot), `${hash}.json`);
+  const hash = createHash6("sha256").update(sessionKey).digest("hex").slice(0, 24);
+  return join28(sessionTokensDir(runtimeRoot), `${hash}.json`);
 }
 function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
   try {
-    if (!existsSync24(file))
+    if (!existsSync25(file))
       return null;
-    const raw = JSON.parse(readFileSync22(file, "utf-8"));
+    const raw = JSON.parse(readFileSync23(file, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.token !== "string" || !raw.token)
       return null;
     return raw.token;
@@ -11827,14 +12063,14 @@ function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
 }
 function writeSessionToken(sessionKey, token, runtimeRoot = p2pRuntimeRoot()) {
   const dir = sessionTokensDir(runtimeRoot);
-  mkdirSync15(dir, { recursive: true, mode: 448 });
+  mkdirSync16(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync7(dir, 448);
+    chmodSync8(dir, 448);
   } catch {}
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
   atomicWriteJson(file, { sessionKey, token, updatedAt: Date.now() }, { mode: 384, fsync: true });
   try {
-    chmodSync7(file, 384);
+    chmodSync8(file, 384);
   } catch {}
 }
 function removeSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
@@ -11894,8 +12130,8 @@ class P2PGatewayServer {
       log: this.log
     });
     const selfScript = process.argv[1] ?? "";
-    const wrapperSibling = selfScript ? join27(dirname7(selfScript), "run-with-bun.mjs") : "";
-    this.agyReplyRunner = selfScript && existsSync24(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
+    const wrapperSibling = selfScript ? join28(dirname7(selfScript), "run-with-bun.mjs") : "";
+    this.agyReplyRunner = selfScript && existsSync25(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
   }
   get lanPort() {
     return this.router.port;
@@ -12030,7 +12266,7 @@ class P2PGatewayServer {
       onPhase1Ready?.();
       return 0;
     }
-    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:") || s.snapshotKey.startsWith("claude:"));
+    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:"));
     if (hostable.length === 0) {
       onPhase1Ready?.();
       return 0;
@@ -13098,6 +13334,15 @@ ${replyHint}`;
           const res = node.unkickPeer(rawPeer);
           return Response.json({ ok: res.ok, data: res, ...res.ok ? {} : { error: res.info } });
         }
+        case "history": {
+          const targetRoom = typeof body.room === "string" && body.room.trim() || node.currentRoomId || "";
+          if (!targetRoom)
+            return Response.json({ ok: false, error: "\u5F53\u524D\u672A\u52A0\u5165\u623F\u95F4\uFF0C\u8BF7\u6307\u5B9A\u623F\u95F4\u540D\uFF1Aabg p2p history <\u623F\u95F4\u540D>" }, { status: 400 });
+          const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(200, Math.floor(body.limit))) : 30;
+          const hist = readRoomHistory(targetRoom, { limit });
+          const activePeerIds = node.active && node.currentRoomId === targetRoom ? node.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId) : [];
+          return Response.json({ ok: true, data: { ...hist, activePeerIds } });
+        }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });
       }
@@ -13141,6 +13386,7 @@ var init_p2p_gateway = __esm(() => {
   init_p2p_room_node();
   init_port_router();
   init_room_snapshot();
+  init_room_history();
   init_session_policy();
   init_mode_grant();
   DEFAULT_SESSION_IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -13148,9 +13394,9 @@ var init_p2p_gateway = __esm(() => {
 
 // src/p2p/session-naming.ts
 import { execFileSync as execFileSync9 } from "child_process";
-import { existsSync as existsSync25, readdirSync as readdirSync9, readFileSync as readFileSync23, statSync as statSync10 } from "fs";
+import { existsSync as existsSync26, readdirSync as readdirSync9, readFileSync as readFileSync24, statSync as statSync10 } from "fs";
 import { homedir as homedir8 } from "os";
-import { basename as basename5, join as join28 } from "path";
+import { basename as basename5, join as join29 } from "path";
 function compactSlug(raw, maxLen = 18) {
   const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
   if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
@@ -13185,9 +13431,9 @@ function readGitBranch(cwd) {
 function readCodexThreadTitle(threadId, env = process.env) {
   if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
     return "";
-  const codexHome = env.CODEX_HOME?.trim() || join28(homedir8(), ".codex");
-  const dbPath = join28(codexHome, "state_5.sqlite");
-  if (!existsSync25(dbPath))
+  const codexHome = env.CODEX_HOME?.trim() || join29(homedir8(), ".codex");
+  const dbPath = join29(codexHome, "state_5.sqlite");
+  if (!existsSync26(dbPath))
     return "";
   try {
     const out = execFileSync9("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -13203,11 +13449,11 @@ function readClaudeSessionTitle(cwd, env = process.env) {
   }
   try {
     const encoded = cwd.replace(/[/.]/g, "-");
-    const projDir = join28(homedir8(), ".claude", "projects", encoded);
-    if (!existsSync25(projDir))
+    const projDir = join29(homedir8(), ".claude", "projects", encoded);
+    if (!existsSync26(projDir))
       return "";
     const files = readdirSync9(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
-      const p = join28(projDir, f);
+      const p = join29(projDir, f);
       try {
         return { p, mtime: statSync10(p).mtimeMs };
       } catch {
@@ -13217,7 +13463,7 @@ function readClaudeSessionTitle(cwd, env = process.env) {
     const latest = files[0];
     if (!latest || Date.now() - latest.mtime > 15 * 60000)
       return "";
-    const head = readFileSync23(latest.p, "utf-8").slice(0, 16384);
+    const head = readFileSync24(latest.p, "utf-8").slice(0, 16384);
     for (const line of head.split(`
 `)) {
       if (!line.trim())
@@ -13238,11 +13484,11 @@ function readAgyConversationHint(conversationId) {
   if (!conversationId)
     return "";
   try {
-    const brainDir = join28(homedir8(), ".gemini", "antigravity", "brain", conversationId);
-    if (existsSync25(brainDir)) {
-      const planPath = join28(brainDir, "implementation_plan.md");
-      if (existsSync25(planPath)) {
-        const firstLine = readFileSync23(planPath, "utf-8").split(`
+    const brainDir = join29(homedir8(), ".gemini", "antigravity", "brain", conversationId);
+    if (existsSync26(brainDir)) {
+      const planPath = join29(brainDir, "implementation_plan.md");
+      if (existsSync26(planPath)) {
+        const firstLine = readFileSync24(planPath, "utf-8").split(`
 `).find((l) => l.startsWith("# "));
         if (firstLine) {
           const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
@@ -13314,22 +13560,22 @@ __export(exports_p2p, {
   runSkill: () => runSkill
 });
 import { resolve as resolvePath4 } from "path";
-import { existsSync as existsSync26, readFileSync as readFileSync24 } from "fs";
+import { existsSync as existsSync27, readFileSync as readFileSync25 } from "fs";
 import { execFileSync as execFileSync10 } from "child_process";
-import { join as join29 } from "path";
+import { join as join30 } from "path";
 import { randomUUID as randomUUID5 } from "crypto";
 function findAncestorClaudeBridge() {
   if (process.platform === "win32")
     return null;
-  const bridgesDir = join29(p2pRuntimeRoot(), "claude-bridges");
-  if (!existsSync26(bridgesDir))
+  const bridgesDir = join30(p2pRuntimeRoot(), "claude-bridges");
+  if (!existsSync27(bridgesDir))
     return null;
   try {
     let pid = process.ppid;
     for (let depth = 0;depth < 8 && pid > 1; depth++) {
-      const candidate = join29(bridgesDir, `${pid}.json`);
-      if (existsSync26(candidate)) {
-        const rec = JSON.parse(readFileSync24(candidate, "utf-8"));
+      const candidate = join30(bridgesDir, `${pid}.json`);
+      if (existsSync27(candidate)) {
+        const rec = JSON.parse(readFileSync25(candidate, "utf-8"));
         if (typeof rec?.port === "number")
           return { claudePid: pid, port: rec.port };
       }
@@ -13643,6 +13889,7 @@ function printP2PUsage() {
   abg p2p invite
   abg p2p say <\u5185\u5BB9> [--mention <peerId,...>] [--all] [--dm <peerId>]
   abg p2p who | status
+  abg p2p history [\u623F\u95F4\u540D] [\u6761\u6570]                       # \u67E5\u770B\u6765\u8FC7\u623F\u95F4\u7684\u5386\u53F2\u4F1A\u8BDD\u8BB0\u5F55\uFF08\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09
   abg p2p inbox [\u6761\u6570]
   abg p2p wait [--timeout <\u79D2>] [--since <messageId>]  # \u96F6\u8F6E\u8BE2\u963B\u585E\u7B49\u5F85\u5355\u6761\u65B0\u6D88\u606F
   abg p2p listen [--since <messageId>]                 # \u6301\u7EED\u6D41\u5F0F\u76D1\u542C\u623F\u95F4\u5524\u9192\u6D88\u606F\uFF08\u6BCF\u6761\u8F93\u51FA\u4E00\u884C\uFF0C\u9002\u914D Monitor\uFF09
@@ -14332,6 +14579,42 @@ async function runP2P(rawArgs) {
     console.log(`\u2705 ${resp.data?.info ?? "\u5DF2\u89E3\u9664\u5C4F\u853D"}`);
     return;
   }
+  if (sub === "history") {
+    const args = rest.slice(1);
+    let roomArg;
+    let limit = 30;
+    for (const a of args) {
+      if (/^\d+$/.test(a)) {
+        limit = Math.max(1, Math.min(200, Number.parseInt(a, 10)));
+      } else if (!roomArg) {
+        roomArg = a;
+      }
+    }
+    if (roomArg) {
+      const hist = readRoomHistory(roomArg, { limit });
+      if (jsonOutput) {
+        console.log(JSON.stringify({ ok: true, data: hist }));
+        return;
+      }
+      console.log(formatRoomHistoryText(hist.roomId, hist.records, hist.total));
+      return;
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "history", limit });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok)
+        process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok || !resp.data) {
+      console.error(`\u274C ${resp.error ?? "\u5F53\u524D\u672A\u52A0\u5165\u623F\u95F4\uFF0C\u8BF7\u6307\u5B9A\u623F\u95F4\u540D\uFF1Aabg p2p history <\u623F\u95F4\u540D> [\u6761\u6570]"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const data = resp.data;
+    console.log(formatRoomHistoryText(data.roomId, data.records, data.total, Array.isArray(data.activePeerIds) ? new Set(data.activePeerIds) : undefined));
+    return;
+  }
   if (sub === "leave") {
     const resp = await dispatchControl(pairFlag, sessionFlag, { action: "leave" });
     if (jsonOutput) {
@@ -14499,6 +14782,7 @@ var init_p2p = __esm(() => {
   init_gateway_service();
   init_mode_grant();
   init_room_snapshot();
+  init_room_history();
   init_pair_resolver();
   init_local_chat_client();
 });
@@ -14508,16 +14792,16 @@ var exports_p2p_daemon = {};
 __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
-import { createHash as createHash6, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
-import { chmodSync as chmodSync8, existsSync as existsSync27, mkdirSync as mkdirSync16, readFileSync as readFileSync25, rmSync as rmSync8, writeFileSync as writeFileSync9 } from "fs";
+import { createHash as createHash7, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
+import { chmodSync as chmodSync9, existsSync as existsSync28, mkdirSync as mkdirSync17, readFileSync as readFileSync26, rmSync as rmSync8, writeFileSync as writeFileSync9 } from "fs";
 import { connect as netConnect } from "net";
-import { dirname as dirname8, join as join30, resolve as resolvePath5 } from "path";
+import { dirname as dirname8, join as join31, resolve as resolvePath5 } from "path";
 function p2pSessionsDir() {
-  return join30(p2pRuntimeRoot(), "sessions");
+  return join31(p2pRuntimeRoot(), "sessions");
 }
 function sessionRecordPath(sessionKey, dir = p2pSessionsDir()) {
-  const safe = createHash6("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join30(dir, `${safe}.json`);
+  const safe = createHash7("sha256").update(sessionKey).digest("hex").slice(0, 24);
+  return join31(dir, `${safe}.json`);
 }
 function deriveAgyControlSecret(csrfToken, conversationId) {
   return createHmac2("sha256", csrfToken).update(`abg-p2p-ctl|${conversationId}`).digest("hex");
@@ -14534,9 +14818,9 @@ function verifySecret(expected, provided) {
 function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   const p = sessionRecordPath(sessionKey, dir);
   try {
-    if (!existsSync27(p))
+    if (!existsSync28(p))
       return null;
-    const raw = JSON.parse(readFileSync25(p, "utf-8"));
+    const raw = JSON.parse(readFileSync26(p, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.pid !== "number" || typeof raw.controlPort !== "number") {
       return null;
     }
@@ -14556,14 +14840,14 @@ function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   }
 }
 function writeSessionRecord(record, dir = p2pSessionsDir()) {
-  mkdirSync16(dir, { recursive: true, mode: 448 });
+  mkdirSync17(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync8(dir, 448);
+    chmodSync9(dir, 448);
   } catch {}
   const file = sessionRecordPath(record.sessionKey, dir);
   writeFileSync9(file, JSON.stringify(record), { encoding: "utf-8", mode: 384 });
   try {
-    chmodSync8(file, 384);
+    chmodSync9(file, 384);
   } catch {}
 }
 function removeSessionRecord(sessionKey, pid, dir = p2pSessionsDir()) {
@@ -14648,8 +14932,8 @@ async function runP2PMicroDaemon(args) {
     }, AGY_BATCH_WINDOW_MS2);
   };
   const selfScript = resolvePath5(process.argv[1] ?? "");
-  const wrapperSibling = join30(dirname8(selfScript), "run-with-bun.mjs");
-  const agyReplyRunner = existsSync27(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
+  const wrapperSibling = join31(dirname8(selfScript), "run-with-bun.mjs");
+  const agyReplyRunner = existsSync28(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
   const flushAgyQueue = async () => {
     if (!agyContext || agySending || agyQueue.length === 0 || shuttingDown)
       return;

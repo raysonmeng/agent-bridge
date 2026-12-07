@@ -47,6 +47,7 @@ export type P2PControlAction =
   | { action: "unpin_peer"; peerId: string }
   | { action: "kick"; peerId: string; reason?: string; force?: boolean }
   | { action: "unkick"; peerId: string }
+  | { action: "history"; room?: string; limit?: number }
   | { action: "shutdown" };
 
 export interface P2PControlResponse {

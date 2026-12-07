@@ -62,6 +62,13 @@ import {
   saveRoomSnapshot,
   type P2PRoomSnapshot,
 } from "./room-snapshot";
+import {
+  readRoomHistory,
+  recordRoomJoin,
+  recordRoomLeave,
+  type RoomVisitLeaveReason,
+  type RoomVisitRecord,
+} from "./room-history";
 import type { GatewayInboundSocket, P2PPortRouter } from "./port-router";
 import {
   listGatewayRooms,
@@ -95,6 +102,8 @@ export interface P2PRoomNodeOptions {
   /** Optional session persistence key; when set, room state survives restarts and is wiped on explicit leave(). */
   snapshotKey?: string;
   snapshotDir?: string;
+  /** Optional room visit history directory (defaults to PlatformBaseDir/p2p-history). */
+  historyDir?: string;
   /** Optional override for the per-machine secret used for `localProof` verification (for unit testing remote machines). */
   localMachineSecret?: string;
   /** Initial window-open liveness flag advertised to peers (default true for live host windows, false for parked/offline mailboxes). */
@@ -550,7 +559,24 @@ export class P2PRoomNode extends EventEmitter {
    * so this session does NOT silently re-enter the room on next startup.
    */
   async leave(): Promise<{ left: boolean; previousRoom: string | null }> {
-    return this.enqueueOp(() => this.leaveInternal({ explicit: true }));
+    return this.enqueueOp(() => this.leaveInternal({ explicit: true, leaveReason: "leave" }));
+  }
+
+  /**
+   * Window-close clean exit (Option B):
+   * - Broadcasts `peer_leaving` immediately so the 32-peer room slot is freed right away
+   *   (NO zombie slot, NO gateway mailbox parking occupying a slot while closed).
+   * - Preserves the persisted snapshot on disk so `--resume` automatically rejoins the room
+   *   with the exact same identity, authorization mode, and inbox!
+   * - Records `window_closed` in the room's persistent visit history so anyone can query `/abg history`.
+   */
+  async leaveForResume(): Promise<{ left: boolean; previousRoom: string | null }> {
+    return this.enqueueOp(async () => {
+      const rid = this.roomId;
+      if (!this.active || !rid) return { left: false, previousRoom: null };
+      this.persistSnapshotNow();
+      return this.leaveInternal({ explicit: true, preserveSnapshot: true, leaveReason: "window_closed" });
+    });
   }
 
   /**
@@ -898,6 +924,16 @@ export class P2PRoomNode extends EventEmitter {
 
     this.startHeartbeat();
     this.persistSnapshotNow();
+    recordRoomJoin(
+      {
+        roomId: snap.roomId,
+        peerId: snap.peerId,
+        displayName: snap.displayName,
+        agentType: this.opts.agentType,
+        sessionKey: this.opts.snapshotKey,
+      },
+      this.opts.historyDir,
+    );
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
@@ -1067,6 +1103,16 @@ export class P2PRoomNode extends EventEmitter {
     this.startHeartbeat();
     // Ensure initial policy (including trust/full-trust) is durably persisted to disk before reporting join success
     this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
+    recordRoomJoin(
+      {
+        roomId,
+        peerId,
+        displayName,
+        agentType: this.opts.agentType,
+        sessionKey: this.opts.snapshotKey,
+      },
+      this.opts.historyDir,
+    );
     // Announce presence + current mode to existing room members when joining an existing room
     // (never runs on `restore()` so gateway restarts stay silent and don't spam the room).
     if (joiningExisting && this.links.size > 0) {
@@ -1098,9 +1144,12 @@ export class P2PRoomNode extends EventEmitter {
     };
   }
 
-  private async leaveInternal(opts: { explicit: boolean } = { explicit: true }): Promise<{ left: boolean; previousRoom: string | null }> {
+  private async leaveInternal(
+    opts: { explicit: boolean; preserveSnapshot?: boolean; leaveReason?: RoomVisitLeaveReason } = { explicit: true },
+  ): Promise<{ left: boolean; previousRoom: string | null }> {
     const previousRoom = this.roomId;
     const selfId = this.selfPeer?.peerId ?? null;
+    const selfName = this.selfPeer?.displayName;
     this.roomEpoch++;
 
     if (this.pingTimer) {
@@ -1186,7 +1235,21 @@ export class P2PRoomNode extends EventEmitter {
       }
     }
 
-    if (opts.explicit && this.opts.snapshotKey) {
+    if (opts.explicit && previousRoom && selfId) {
+      recordRoomLeave(
+        {
+          roomId: previousRoom,
+          peerId: selfId,
+          displayName: selfName,
+          agentType: this.opts.agentType,
+          sessionKey: this.opts.snapshotKey,
+          reason: opts.leaveReason ?? "leave",
+        },
+        this.opts.historyDir,
+      );
+    }
+
+    if (opts.explicit && !opts.preserveSnapshot && this.opts.snapshotKey) {
       clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
     }
 
@@ -1415,11 +1478,12 @@ export class P2PRoomNode extends EventEmitter {
         return;
       }
 
-      if (this.knownPeers.size >= MAX_PEERS_PER_ROOM && !this.knownPeers.has(peer.peerId)) {
+      const activePeerCount = this.links.size + 1;
+      if (activePeerCount >= MAX_PEERS_PER_ROOM && !this.links.has(peer.peerId)) {
         this.sendInboundSession(sess, {
           type: "auth_error",
           code: "room_full",
-          reason: `房间人数已达上限 (${MAX_PEERS_PER_ROOM})`,
+          reason: `房间在线人数已达上限 (${MAX_PEERS_PER_ROOM})`,
         });
         sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
@@ -1599,7 +1663,7 @@ export class P2PRoomNode extends EventEmitter {
       this.sendInboundSession(sess, {
         type: "welcome",
         roomId: this.roomId,
-        peers: this.listKnownPeers(),
+        peers: this.listLivePeersForGossip(),
       });
       // Flush per-peer offline outbox AFTER sending `welcome` so the returning client
       // has transitioned from `await_welcome` to `authed` before processing flushed chats!
@@ -2016,6 +2080,17 @@ export class P2PRoomNode extends EventEmitter {
     this.links.set(peer.peerId, link);
     this.knownPeers.set(peer.peerId, peer);
     this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
+    if (this.roomId) {
+      recordRoomJoin(
+        {
+          roomId: this.roomId,
+          peerId: peer.peerId,
+          displayName: peer.displayName,
+          agentType: peer.agentType,
+        },
+        this.opts.historyDir,
+      );
+    }
 
     if (!wasKnown && !wasReconnecting && !wasOffline) {
       this.emit("peerJoined", peer);
@@ -2067,6 +2142,19 @@ export class P2PRoomNode extends EventEmitter {
       });
   }
 
+  /** List only actively connected peers (plus self) for gossip/welcome so dead ghost peers never spread across the mesh. */
+  private listLivePeersForGossip(): PeerInfo[] {
+    const out: PeerInfo[] = [];
+    if (this.selfPeer) out.push(this.selfPeer);
+    for (const [peerId] of this.links) {
+      const p = this.knownPeers.get(peerId);
+      if (p && p.peerId !== this.selfPeer?.peerId && !this.offlinePeers.has(peerId)) {
+        out.push(p);
+      }
+    }
+    return out;
+  }
+
   private scheduleGossip(): void {
     if (this.gossipTimer || !this.roomId) return;
     this.gossipTimer = setTimeout(() => {
@@ -2075,7 +2163,7 @@ export class P2PRoomNode extends EventEmitter {
       const frame: P2PFrame = {
         type: "peer_list",
         roomId: this.roomId,
-        peers: this.listKnownPeers(),
+        peers: this.listLivePeersForGossip(),
       };
       for (const link of this.links.values()) {
         link.send(frame);
@@ -2604,7 +2692,7 @@ export class P2PRoomNode extends EventEmitter {
           /* ignore */
         }
       }
-      this.handlePeerLeaving(targetPeerId);
+      this.handlePeerLeaving(targetPeerId, "kicked");
       this.broadcastSystemNotice(
         `已将本机会话 ${targetName} (${targetPeerId}) 移出房间${reason ? `（原因：${reason}）` : ""}`,
       );
@@ -2619,7 +2707,7 @@ export class P2PRoomNode extends EventEmitter {
 
     // Remote peer: local disconnect + blocklist ONLY (never attempt remote forced eviction!)
     this.blockedPeers.add(targetPeerId);
-    this.handlePeerLeaving(targetPeerId);
+    this.handlePeerLeaving(targetPeerId, "kicked");
     this.persistSnapshotNow();
     return {
       ok: true,
@@ -2691,7 +2779,7 @@ export class P2PRoomNode extends EventEmitter {
     await this.leave().catch(() => {});
   }
 
-  private handlePeerLeaving(peerId: string): void {
+  private handlePeerLeaving(peerId: string, leaveReason: RoomVisitLeaveReason = "leave"): void {
     const link = this.links.get(peerId);
     if (link) {
       this.links.delete(peerId);
@@ -2711,6 +2799,18 @@ export class P2PRoomNode extends EventEmitter {
     this.offlinePeers.delete(peerId);
     this.offlineOutboxByPeer.delete(peerId);
     this.policy.revokeTrust(peerId);
+    if (peer && this.roomId) {
+      recordRoomLeave(
+        {
+          roomId: this.roomId,
+          peerId,
+          displayName: peer.displayName,
+          agentType: peer.agentType,
+          reason: leaveReason,
+        },
+        this.opts.historyDir,
+      );
+    }
 
     // Contract #6: If another local peer left, refresh local index so new local sessions can still discover this room
     if (this.advertisedLoopbackUrl && this.opts.enableLocalIndex !== false && this.roomId) {
@@ -2761,6 +2861,18 @@ export class P2PRoomNode extends EventEmitter {
       // per-peer offline outbox until the peer returns (or explicitly `/abg leave`s).
       this.reconnecting.delete(entry.peer.peerId);
       this.offlinePeers.add(entry.peer.peerId);
+      if (this.roomId) {
+        recordRoomLeave(
+          {
+            roomId: this.roomId,
+            peerId: entry.peer.peerId,
+            displayName: entry.peer.displayName,
+            agentType: entry.peer.agentType,
+            reason: "timeout",
+          },
+          this.opts.historyDir,
+        );
+      }
       if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
         this.outbox.length = 0;
       }
@@ -2908,6 +3020,11 @@ export class P2PRoomNode extends EventEmitter {
       peers,
       policy: this.policy.snapshot(),
     };
+  }
+
+  getRoomHistory(limit = 30): { roomId: string; total: number; records: RoomVisitRecord[] } | null {
+    if (!this.active || !this.roomId) return null;
+    return readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit });
   }
 
   getInbox(limit = 20): InboxItem[] {

@@ -16,6 +16,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 /abg invite                                                                       # 打印带局域网地址+密钥的邀请卡
 /abg say <内容> [--mention <peerId,...>] [--all] [--dm <peerId>]                  # 发言 / @某人 / @所有人 / 私信
 /abg who                                                                          # 查看当前房间在线成员与模式
+/abg history [房间名] [条数]                                                       # 查看来过房间的历史成员记录（关窗退出后释放 32 人名额，仍可追溯；--resume 自动重进）
 /abg inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>                 # 双端消息盒子（不传参默认拉顶部最旧 1 条并带发送时间；默认上限 100）
 /abg wait [--timeout <秒>] [--since <messageId>]                                  # 零轮询阻塞等待新消息（仅 T-Desk / 无唤醒通道时使用）
 /abg listen [--since <messageId>]                                                 # 持续流式监听房间唤醒消息（每条输出一行）

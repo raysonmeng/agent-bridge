@@ -31,6 +31,7 @@ import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } fr
 import { listLiveLocalRooms } from "./p2p/local-index";
 import { resolveSessionDisplayName } from "./p2p/session-naming";
 import { parkGatewayMailbox, reclaimGatewayMailbox } from "./p2p/gateway-client";
+import { formatRoomHistoryText, readRoomHistory } from "./p2p/room-history";
 
 const originalEnv = { ...process.env };
 const localSessionId = randomUUID();
@@ -549,6 +550,20 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
     if (!peerId) return { ok: false, text: "用法：`/abg unkick <peerId>`" };
     const res = p2pNode.unkickPeer(peerId);
     return { ok: res.ok, text: res.ok ? `✅ ${res.info}` : `❌ ${res.info}` };
+  }
+  if (action === "history") {
+    const targetRoom =
+      (typeof body.room === "string" && body.room.trim()) || p2pNode.currentRoomId || "";
+    if (!targetRoom) {
+      return { ok: false, text: "当前未加入房间，请指定房间名：`/abg history <房间名> [条数]`" };
+    }
+    const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.max(1, Math.min(200, Math.floor(body.limit))) : 30;
+    const hist = readRoomHistory(targetRoom, { limit });
+    const activePeerIds =
+      p2pNode.active && p2pNode.currentRoomId === targetRoom
+        ? new Set(p2pNode.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId))
+        : undefined;
+    return { ok: true, text: formatRoomHistoryText(hist.roomId, hist.records, hist.total, activePeerIds) };
   }
   if (action === "leave") {
     closeAllMonitorStreams();
@@ -1417,23 +1432,28 @@ function shutdown(reason: string) {
     /* ignore */
   }
   monitorStreamServer = null;
-  // Contract #3: when bound to an explicit Claude session ID, suspend (preserve snapshot & auth)
-  // AND hand off the route to this machine's always-on 18765 gateway as a machine-level offline
-  // mailbox so remote peers can deliver directly to THIS machine while the Claude window is closed!
+  // Window close (Option B): cleanly broadcast `peer_leaving` immediately so the 32-peer room slot
+  // is freed right away (NEVER parking closed Claude windows in the gateway as zombie slots!),
+  // while preserving the session snapshot on disk so `claude --resume <id>` automatically rejoins
+  // the room with the exact same identity, authorization mode, and inbox!
+  // (Set `AGENTBRIDGE_P2P_PARK_ON_CLOSE=1` only if explicit offline mailbox parking is desired.)
   const activeRoomBeforeShutdown = p2pNode.currentRoomId;
   const activePeerBeforeShutdown = p2pNode.currentPeerId;
   const snapKey = claudeSnapshotKey;
+  const parkOnClose = process.env.AGENTBRIDGE_P2P_PARK_ON_CLOSE === "1";
   const p2pShutdown = snapKey
-    ? p2pNode.suspend().then(async (res) => {
-        if (res.suspended && activeRoomBeforeShutdown && activePeerBeforeShutdown) {
-          await parkGatewayMailbox({
-            snapshotKey: snapKey,
-            roomId: activeRoomBeforeShutdown,
-            peerId: activePeerBeforeShutdown,
-            agentType: "claude",
-          });
-        }
-      })
+    ? parkOnClose
+      ? p2pNode.suspend().then(async (res) => {
+          if (res.suspended && activeRoomBeforeShutdown && activePeerBeforeShutdown) {
+            await parkGatewayMailbox({
+              snapshotKey: snapKey,
+              roomId: activeRoomBeforeShutdown,
+              peerId: activePeerBeforeShutdown,
+              agentType: "claude",
+            });
+          }
+        })
+      : p2pNode.leaveForResume()
     : p2pNode.leave();
   void Promise.allSettled([
     Promise.race([p2pShutdown, new Promise<void>((r) => setTimeout(r, 1_500))]),
