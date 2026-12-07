@@ -16326,10 +16326,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("06e3d1a", "source"),
+  commit: defineString("171b264", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("a34a359bca5b", "source")
+  codeHash: defineString("812b044fad08", "source")
 });
 function sameRuntimeContract(a, b) {
   if (!a || !b)
@@ -21435,6 +21435,23 @@ async function bindAndRestoreClaudeSession(sessionId) {
 if (boundClaudeSessionId) {
   bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
+var autoJoinRoom = process.env.AGENTBRIDGE_AUTO_JOIN_ROOM?.trim() || "";
+if (autoJoinRoom) {
+  const autoJoinName = process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() || process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() || resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() });
+  (async () => {
+    if (boundClaudeSessionId) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    if (p2pNode.active)
+      return;
+    try {
+      const res = await p2pNode.join({ room: autoJoinRoom, name: autoJoinName });
+      log(`[P2P] Auto-joined room "${res.roomId}" as ${res.displayName} (${res.peerId})`);
+    } catch (err) {
+      log(`[P2P] Auto-join room "${autoJoinRoom}" failed: ${String(err)}`);
+    }
+  })();
+}
 function applyPendingHumanModeGrant() {
   const grant = consumeHumanModeGrant(process.cwd());
   if (!grant)
@@ -21526,7 +21543,12 @@ async function handleHookControlAction(body) {
   }
   if (action === "status" || action === "who") {
     applyPendingHumanModeGrant();
-    return { ok: true, text: formatQuickStatusText() };
+    const s = p2pNode.getStatus();
+    return {
+      ok: true,
+      text: formatQuickStatusText(),
+      ...s.active && s.roomId ? { roomId: s.roomId, peerId: s.peerId, displayName: s.displayName } : {}
+    };
   }
   if (action === "rooms") {
     const rooms = await listLiveLocalRooms();

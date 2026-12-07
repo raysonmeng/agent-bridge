@@ -320,6 +320,30 @@ if (boundClaudeSessionId) {
   void bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 
+// Optional zero-friction auto-join when spawned as a child session (e.g. via any terminal/orchestrator
+// setting `AGENTBRIDGE_AUTO_JOIN_ROOM=<parent's room>` and optional `AGENTBRIDGE_AUTO_JOIN_NAME=<nickname>`):
+// joins the target room automatically on startup (default `local-trust --mention-only`, same-machine keyless join)
+// unless a `--resume` snapshot already restored an active room!
+const autoJoinRoom = process.env.AGENTBRIDGE_AUTO_JOIN_ROOM?.trim() || "";
+if (autoJoinRoom) {
+  const autoJoinName =
+    process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() ||
+    process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() ||
+    resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() });
+  void (async () => {
+    if (boundClaudeSessionId) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    if (p2pNode.active) return;
+    try {
+      const res = await p2pNode.join({ room: autoJoinRoom, name: autoJoinName });
+      log(`[P2P] Auto-joined room "${res.roomId}" as ${res.displayName} (${res.peerId})`);
+    } catch (err) {
+      log(`[P2P] Auto-join room "${autoJoinRoom}" failed: ${String(err)}`);
+    }
+  })();
+}
+
 function applyPendingHumanModeGrant(): void {
   const grant = consumeHumanModeGrant(process.cwd());
   if (!grant) return;
@@ -411,7 +435,12 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<{
   }
   if (action === "status" || action === "who") {
     applyPendingHumanModeGrant();
-    return { ok: true, text: formatQuickStatusText() };
+    const s = p2pNode.getStatus();
+    return {
+      ok: true,
+      text: formatQuickStatusText(),
+      ...(s.active && s.roomId ? { roomId: s.roomId, peerId: s.peerId, displayName: s.displayName } : {}),
+    };
   }
   if (action === "rooms") {
     const rooms = await listLiveLocalRooms();

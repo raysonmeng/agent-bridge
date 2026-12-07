@@ -38,7 +38,7 @@ import { randomUUID } from "node:crypto";
  * `cli:<cwd>` would silently modify a completely different session/room (the real bug seen
  * in `agent-workspace` vs `xhr-kpi`)!
  */
-function findAncestorClaudeBridge(): { claudePid: number; port: number } | null {
+function findAncestorClaudeBridge(): { claudePid: number; port: number; secret?: string } | null {
   if (process.platform === "win32") return null;
   const bridgesDir = join(p2pRuntimeRoot(), "claude-bridges");
   if (!existsSync(bridgesDir)) return null;
@@ -47,8 +47,10 @@ function findAncestorClaudeBridge(): { claudePid: number; port: number } | null 
     for (let depth = 0; depth < 8 && pid > 1; depth++) {
       const candidate = join(bridgesDir, `${pid}.json`);
       if (existsSync(candidate)) {
-        const rec = JSON.parse(readFileSync(candidate, "utf-8")) as { claudePid?: number; port?: number };
-        if (typeof rec?.port === "number") return { claudePid: pid, port: rec.port };
+        const rec = JSON.parse(readFileSync(candidate, "utf-8")) as { claudePid?: number; port?: number; secret?: string };
+        if (typeof rec?.port === "number") {
+          return { claudePid: pid, port: rec.port, ...(typeof rec.secret === "string" ? { secret: rec.secret } : {}) };
+        }
       }
       const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
         encoding: "utf-8",
@@ -424,6 +426,7 @@ function printP2PUsage(): void {
   abg p2p invite                                       # 打印跨机邀请卡
   abg p2p say <内容> [--mention <短名|id,...>] [--all] [--dm <短名|id>]  # 正文写 @短名 自动识别
   abg p2p who | status                                 # 查看在线成员、[本机]/[远程]标识与模式
+  abg p2p current-room                                 # 只读输出当前会话所在房间名（适配脚本/父开子继承房间）
   abg p2p history [房间名] [条数]                       # 查看来过房间的历史会话（不占 32 人在线名额）
   abg p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
   abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待单条新消息
@@ -573,6 +576,57 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
 
   if (!sub || sub === "--help" || sub === "-h") {
     printP2PUsage();
+    return;
+  }
+
+  if (sub === "current-room") {
+    // Read-only helper safe to invoke from ANY host (including Claude Code Bash tool, Codex, Agy, or shell scripts):
+    // prints the active roomId of the calling session (empty output & exit 0 when not in a room).
+    let roomId: string | null = null;
+    let peerId: string | null = null;
+    if (!sessionFlag && !pairFlag) {
+      const claudeBridge = findAncestorClaudeBridge();
+      if (claudeBridge?.secret) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${claudeBridge.port}/control`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-ABG-Stream-Secret": claudeBridge.secret,
+            },
+            body: JSON.stringify({ action: "status" }),
+            signal: AbortSignal.timeout(1_500),
+          });
+          if (res.ok) {
+            const body = (await res.json()) as { ok?: boolean; roomId?: string; peerId?: string; text?: string };
+            if (typeof body.roomId === "string" && body.roomId) {
+              roomId = body.roomId;
+              peerId = typeof body.peerId === "string" ? body.peerId : null;
+            } else if (typeof body.text === "string") {
+              const m = /^📡\s*房间：([^\s（(]+)/m.exec(body.text);
+              if (m?.[1]) roomId = m[1].trim();
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        if (jsonOutput) {
+          console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+        } else if (roomId) {
+          console.log(roomId);
+        }
+        return;
+      }
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const data = resp.ok && resp.data ? (resp.data as RoomStatusSnapshot) : null;
+    roomId = data?.active && data.roomId ? data.roomId : null;
+    peerId = data?.active && data.peerId ? data.peerId : null;
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+    } else if (roomId) {
+      console.log(roomId);
+    }
     return;
   }
 
@@ -1243,6 +1297,57 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
       "用法：abg p2p-grant join <房间名> [--key <密钥>|--public] [--peer <url>] [--name <昵称>] --full-trust|--trust <peerId,...>\n" +
         "      abg p2p-grant observe | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId>",
     );
+    return;
+  }
+
+  if (sub === "current-room") {
+    // Read-only helper safe to invoke from ANY host (including Claude Code Bash tool, Codex, Agy, or shell scripts):
+    // prints the active roomId of the calling session (empty output & exit 0 when not in a room).
+    let roomId: string | null = null;
+    let peerId: string | null = null;
+    if (!sessionFlag && !pairFlag) {
+      const claudeBridge = findAncestorClaudeBridge();
+      if (claudeBridge?.secret) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${claudeBridge.port}/control`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-ABG-Stream-Secret": claudeBridge.secret,
+            },
+            body: JSON.stringify({ action: "status" }),
+            signal: AbortSignal.timeout(1_500),
+          });
+          if (res.ok) {
+            const body = (await res.json()) as { ok?: boolean; roomId?: string; peerId?: string; text?: string };
+            if (typeof body.roomId === "string" && body.roomId) {
+              roomId = body.roomId;
+              peerId = typeof body.peerId === "string" ? body.peerId : null;
+            } else if (typeof body.text === "string") {
+              const m = /^📡\s*房间：([^\s（(]+)/m.exec(body.text);
+              if (m?.[1]) roomId = m[1].trim();
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        if (jsonOutput) {
+          console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+        } else if (roomId) {
+          console.log(roomId);
+        }
+        return;
+      }
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const data = resp.ok && resp.data ? (resp.data as RoomStatusSnapshot) : null;
+    roomId = data?.active && data.roomId ? data.roomId : null;
+    peerId = data?.active && data.peerId ? data.peerId : null;
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+    } else if (roomId) {
+      console.log(roomId);
+    }
     return;
   }
 

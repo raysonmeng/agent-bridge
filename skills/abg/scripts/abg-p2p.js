@@ -1805,10 +1805,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("06e3d1a", "source"),
+    commit: defineString("171b264", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("a34a359bca5b", "source")
+    codeHash: defineString("812b044fad08", "source")
   });
 });
 
@@ -13576,8 +13576,9 @@ function findAncestorClaudeBridge() {
       const candidate = join30(bridgesDir, `${pid}.json`);
       if (existsSync27(candidate)) {
         const rec = JSON.parse(readFileSync25(candidate, "utf-8"));
-        if (typeof rec?.port === "number")
-          return { claudePid: pid, port: rec.port };
+        if (typeof rec?.port === "number") {
+          return { claudePid: pid, port: rec.port, ...typeof rec.secret === "string" ? { secret: rec.secret } : {} };
+        }
       }
       const out = execFileSync10("ps", ["-o", "ppid=", "-p", String(pid)], {
         encoding: "utf-8",
@@ -13889,6 +13890,7 @@ function printP2PUsage() {
   abg p2p invite                                       # \u6253\u5370\u8DE8\u673A\u9080\u8BF7\u5361
   abg p2p say <\u5185\u5BB9> [--mention <\u77ED\u540D|id,...>] [--all] [--dm <\u77ED\u540D|id>]  # \u6B63\u6587\u5199 @\u77ED\u540D \u81EA\u52A8\u8BC6\u522B
   abg p2p who | status                                 # \u67E5\u770B\u5728\u7EBF\u6210\u5458\u3001[\u672C\u673A]/[\u8FDC\u7A0B]\u6807\u8BC6\u4E0E\u6A21\u5F0F
+  abg p2p current-room                                 # \u53EA\u8BFB\u8F93\u51FA\u5F53\u524D\u4F1A\u8BDD\u6240\u5728\u623F\u95F4\u540D\uFF08\u9002\u914D\u811A\u672C/\u7236\u5F00\u5B50\u7EE7\u627F\u623F\u95F4\uFF09
   abg p2p history [\u623F\u95F4\u540D] [\u6761\u6570]                       # \u67E5\u770B\u6765\u8FC7\u623F\u95F4\u7684\u5386\u53F2\u4F1A\u8BDD\uFF08\u4E0D\u5360 32 \u4EBA\u5728\u7EBF\u540D\u989D\uFF09
   abg p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
   abg p2p wait [--timeout <\u79D2>] [--since <messageId>]  # \u96F6\u8F6E\u8BE2\u963B\u585E\u7B49\u5F85\u5355\u6761\u65B0\u6D88\u606F
@@ -14009,6 +14011,53 @@ async function runP2P(rawArgs) {
   const sub = rest[0];
   if (!sub || sub === "--help" || sub === "-h") {
     printP2PUsage();
+    return;
+  }
+  if (sub === "current-room") {
+    let roomId = null;
+    let peerId = null;
+    if (!sessionFlag && !pairFlag) {
+      const claudeBridge = findAncestorClaudeBridge();
+      if (claudeBridge?.secret) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${claudeBridge.port}/control`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-ABG-Stream-Secret": claudeBridge.secret
+            },
+            body: JSON.stringify({ action: "status" }),
+            signal: AbortSignal.timeout(1500)
+          });
+          if (res.ok) {
+            const body = await res.json();
+            if (typeof body.roomId === "string" && body.roomId) {
+              roomId = body.roomId;
+              peerId = typeof body.peerId === "string" ? body.peerId : null;
+            } else if (typeof body.text === "string") {
+              const m = /^\uD83D\uDCE1\s*\u623F\u95F4\uFF1A([^\s\uFF08(]+)/m.exec(body.text);
+              if (m?.[1])
+                roomId = m[1].trim();
+            }
+          }
+        } catch {}
+        if (jsonOutput) {
+          console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+        } else if (roomId) {
+          console.log(roomId);
+        }
+        return;
+      }
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const data = resp.ok && resp.data ? resp.data : null;
+    roomId = data?.active && data.roomId ? data.roomId : null;
+    peerId = data?.active && data.peerId ? data.peerId : null;
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+    } else if (roomId) {
+      console.log(roomId);
+    }
     return;
   }
   if (sub === "join") {
@@ -14642,6 +14691,53 @@ async function runP2PGrant(rawArgs) {
   if (!sub || sub === "--help" || sub === "-h") {
     console.log(`\u7528\u6CD5\uFF1Aabg p2p-grant join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5>|--public] [--peer <url>] [--name <\u6635\u79F0>] --full-trust|--trust <peerId,...>
 ` + "      abg p2p-grant observe | trust <peerId> | untrust <peerId> | full-trust | unpin <peerId>");
+    return;
+  }
+  if (sub === "current-room") {
+    let roomId = null;
+    let peerId = null;
+    if (!sessionFlag && !pairFlag) {
+      const claudeBridge = findAncestorClaudeBridge();
+      if (claudeBridge?.secret) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${claudeBridge.port}/control`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-ABG-Stream-Secret": claudeBridge.secret
+            },
+            body: JSON.stringify({ action: "status" }),
+            signal: AbortSignal.timeout(1500)
+          });
+          if (res.ok) {
+            const body = await res.json();
+            if (typeof body.roomId === "string" && body.roomId) {
+              roomId = body.roomId;
+              peerId = typeof body.peerId === "string" ? body.peerId : null;
+            } else if (typeof body.text === "string") {
+              const m = /^\uD83D\uDCE1\s*\u623F\u95F4\uFF1A([^\s\uFF08(]+)/m.exec(body.text);
+              if (m?.[1])
+                roomId = m[1].trim();
+            }
+          }
+        } catch {}
+        if (jsonOutput) {
+          console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+        } else if (roomId) {
+          console.log(roomId);
+        }
+        return;
+      }
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const data = resp.ok && resp.data ? resp.data : null;
+    roomId = data?.active && data.roomId ? data.roomId : null;
+    peerId = data?.active && data.peerId ? data.peerId : null;
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { active: Boolean(roomId), roomId, peerId } }));
+    } else if (roomId) {
+      console.log(roomId);
+    }
     return;
   }
   if (sub === "join") {
