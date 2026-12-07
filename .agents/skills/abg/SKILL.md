@@ -90,6 +90,26 @@ If `abg` is not in `PATH`, fall back to this skill's self-contained bundled runt
      ```
    - **彻底收尾**：任务完全结束不再复开时，在子会话内执行 `/abg leave` 退房并清除快照。
 
+## Playbook: Quick Remote Teammate Collaboration (远程小伙伴跨机快速协作)
+
+当你突然有个问题想问局域网 / 公司内网 / VPN（如 Tailscale/WireGuard）里的远程小伙伴，或想让两边的 Agent 直接对接排查问题时：
+
+### 3 步快速连上
+1. **发起方建房 & 复制邀请卡**：
+   - 执行 `/abg join <临时房名> --name <你的昵称>`（如 `/abg join ask-bob --name Alice`），会自动建加密房并打印邀请卡（已在房中可随时敲 `/abg invite` 再次打印）。
+   - 将邀请卡里的 `/abg join <房名> --peer ws://... --key <密钥>` **私聊**发给远程小伙伴（不要发公开群）。
+2. **远程小伙伴粘贴一键进房**：
+   - 在自己的 Claude / Antigravity 里直接粘贴该命令即可连上（Codex 把开头的 `/abg` 改为 `$abg`）；多网卡 IP 会自动并发竞速连接。
+3. **按协作深度选模式（默认就安全）**：
+   - **场景 A：轻量问答 / 咨询排查（默认 `local-trust --mention-only`，无需任何提权）**：
+     - 发起方直接 `/abg say @对方 <问题/上下文>`（或让自己的 Agent 总结报错后 `@对方` 发出）。
+     - 跨机来信在接收端默认只作只读提醒 `📨`，**绝不会自动执行命令或改对方文件**；小伙伴看到后让自己的 Agent 查完再 `@你` 回复结论，零安全风险。
+   - **场景 B：深度结对 / 互相驱动查代码跑测试（双方人类显式授信）**：
+     - 确认信任后，接收方人类手动输入 `/abg mode trust <对方短名> --mention-only`（仅授信对方一人且仅在被 `@` 时自动协作；Agy 用 `abg p2p-grant trust <对方短名> --mention-only`）。
+   - **收尾清理**：问完即止——随时 `/abg mode untrust <对方短名>` 收回权限，或 `/abg leave` 退房清空密钥与快照；若遇到不配合的远程节点，可用 `/abg kick <对方短名>` 在本机断开并屏蔽（`/abg unkick <peerId>` 可恢复）。
+
+> 跨机连不上排查：确认双方在同一局域网或 VPN、对方本机 `18765` 端口未被系统防火墙拦截（可通过 `/abg gateway status` 查看本机端口与服务状态）。
+
 ## Modes Summary (Per Session)
 - **Default (`local-trust --mention-only`)**:
   - `local-trust [--mention-only | --all]` *(default)*: trusts ONLY same-machine same-user sessions cryptographically verified via `/tmp/abg-p2p-<uid>/local-machine-secret` (`localProof` HMAC during handshake — cannot be spoofed by remote machines even over loopback proxies or relays!). By default (`--mention-only`), verified local peers trigger execution on `@you`/`@all`/DM while ambient broadcasts stay in inbox; remote peers always stay read-only (`📨`).
