@@ -94,8 +94,9 @@ function parseCodexAbgPrompt(prompt) {
   const rest = (m[2] ?? "").trim();
   if (sub === "trust") return { sub: "mode", tokens: ["trust", ...(rest ? tokenize(rest) : [])] };
   if (sub === "untrust") return { sub: "mode", tokens: ["untrust", ...(rest ? tokenize(rest) : [])] };
-  if (sub === "mute") return { sub: "mode", tokens: ["silent"] };
-  if (sub === "unmute") return { sub: "mode", tokens: ["local-trust", ...(rest ? tokenize(rest) : [])] };
+  if (sub === "mute") return { sub: "mute", tokens: [] };
+  if (sub === "unmute") return { sub: "unmute", tokens: [] };
+  if (sub === "wake") return { sub: "wake", tokens: rest ? tokenize(rest) : [] };
   if (["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "gateway", "leave"].includes(sub)) {
     return { sub, tokens: rest ? tokenize(rest) : [] };
   }
@@ -109,17 +110,14 @@ function parseCodexAbgPrompt(prompt) {
   if (/^(?:开启|切[换到]?|设为?)?(?:信任本机|本机信任)(?:模式|模型)?$/.test(zhBase)) {
     return { sub: "mode", tokens: ["local-trust", ...zhScope] };
   }
-  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(zhBase)) {
-    return { sub: "mode", tokens: ["full-trust", ...zhScope] };
-  }
   if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(zhBase)) {
     return { sub: "mode", tokens: ["observe", ...zhScope] };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:静音|免打扰)(?:模式)?$/.test(fullRest)) {
-    return { sub: "mode", tokens: ["silent"] };
+    return { sub: "mute", tokens: [] };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:仅@|提[及到]|mention)(?:模式)?$/i.test(fullRest)) {
-    return { sub: "mode", tokens: ["observe", "--mention-only"] };
+    return { sub: "wake", tokens: ["mention"] };
   }
   if (/^(?:退房|退出房间|离开房间)$/.test(fullRest)) {
     return { sub: "leave", tokens: [] };
@@ -137,16 +135,16 @@ function parseCodexAbgPrompt(prompt) {
   if (kickZh) {
     return { sub: "kick", tokens: tokenize(kickZh[1].trim()) };
   }
-  const promoteZh = /^(?:提级|授权|信任)\s+(.+)$/.exec(fullRest);
+  const promoteZh = /^提级\s+(.+)$/.exec(fullRest);
   if (promoteZh) {
     return { sub: "mode", tokens: ["trust", ...tokenize(promoteZh[1].trim())] };
   }
-  const demoteZh = /^(?:降级|撤销|取消信任)\s+(.+)$/.exec(fullRest);
+  const demoteZh = /^(?:降级|撤销)\s+(.+)$/.exec(fullRest);
   if (demoteZh) {
     return { sub: "mode", tokens: ["untrust", ...tokenize(demoteZh[1].trim())] };
   }
   if (/^(?:恢复|取消静音|取消免打扰)$/.test(fullRest)) {
-    return { sub: "mode", tokens: ["local-trust"] };
+    return { sub: "unmute", tokens: [] };
   }
   return null;
 }

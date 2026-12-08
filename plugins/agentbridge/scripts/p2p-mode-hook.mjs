@@ -107,6 +107,15 @@ function parseModeArgs(rest) {
   }
   if (parts.length === 0) return null;
   const sub = parts[0].toLowerCase();
+  if (sub === "mute" || sub === "unmute") {
+    return { action: sub };
+  }
+  if (sub === "wake") {
+    const scope = (parts[1] ?? "").toLowerCase();
+    if (scope === "all" || scope === "全盘") return { action: "wake", wakeScope: "all" };
+    if (scope === "mention" || scope === "mention-only" || scope === "仅@") return { action: "wake", wakeScope: "mention-only" };
+    return null;
+  }
   if (sub === "observe") {
     const peers = parts.slice(1).join(",").split(",").map((s) => s.trim()).filter(Boolean);
     return { action: "observe", ...(peers.length > 0 ? { peers } : {}), ...(wakeScope ? { wakeScope } : {}) };
@@ -311,8 +320,9 @@ function parseAbgPrompt(prompt) {
   const rest = (m[2] ?? "").trim();
   if (sub === "trust") return { sub: "mode", rest: `trust ${rest}`.trim() };
   if (sub === "untrust") return { sub: "mode", rest: `untrust ${rest}`.trim() };
-  if (sub === "mute") return { sub: "mode", rest: "silent" };
-  if (sub === "unmute") return { sub: "mode", rest: `local-trust ${rest}`.trim() };
+  if (sub === "mute") return { sub: "mode", rest: "mute" };
+  if (sub === "unmute") return { sub: "mode", rest: "unmute" };
+  if (sub === "wake") return { sub: "mode", rest: `wake ${rest}`.trim() };
   if (
     ["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
   ) {
@@ -330,17 +340,14 @@ function parseAbgPrompt(prompt) {
   if (/^(?:开启|切[换到]?|设为?)?(?:信任本机|本机信任)(?:模式|模型)?$/.test(zhBase)) {
     return { sub: "mode", rest: `local-trust${zhScope}` };
   }
-  if (/^(?:开启|切[换到]?|设为?)?(?:全信任|完全信任)(?:模式|模型)?$/.test(zhBase)) {
-    return { sub: "mode", rest: `full-trust${zhScope}` };
-  }
   if (/^(?:开启|切[换到]?|设为?)?(?:只读|观察)(?:模式|模型)?$/.test(zhBase)) {
     return { sub: "mode", rest: `observe${zhScope}` };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:静音|免打扰)(?:模式)?$/.test(fullRest)) {
-    return { sub: "mode", rest: "silent" };
+    return { sub: "mode", rest: "mute" };
   }
   if (/^(?:开启|切[换到]?|设为?)?(?:仅@|提[及到]|mention)(?:模式)?$/i.test(fullRest)) {
-    return { sub: "mode", rest: "observe --mention-only" };
+    return { sub: "mode", rest: "wake mention" };
   }
   if (/^(?:退房|退出房间|离开房间)$/.test(fullRest)) {
     return { sub: "leave", rest: "" };
@@ -358,16 +365,16 @@ function parseAbgPrompt(prompt) {
   if (kickZh) {
     return { sub: "kick", rest: kickZh[1].trim() };
   }
-  const promoteZh = /^(?:提级|授权|信任)\s+(.+)$/.exec(fullRest);
+  const promoteZh = /^提级\s+(.+)$/.exec(fullRest);
   if (promoteZh) {
     return { sub: "mode", rest: `trust ${promoteZh[1].trim()}` };
   }
-  const demoteZh = /^(?:降级|撤销|取消信任)\s+(.+)$/.exec(fullRest);
+  const demoteZh = /^(?:降级|撤销)\s+(.+)$/.exec(fullRest);
   if (demoteZh) {
     return { sub: "mode", rest: `untrust ${demoteZh[1].trim()}` };
   }
   if (/^(?:恢复|取消静音|取消免打扰)$/.test(fullRest)) {
-    return { sub: "mode", rest: "local-trust" };
+    return { sub: "mode", rest: "unmute" };
   }
   return null;
 }

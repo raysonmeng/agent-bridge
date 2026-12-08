@@ -245,6 +245,16 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     `授权模式：${s.policy.mode}${extra.length ? ` · ${extra.join(" · ")}` : ""}`,
     `在线成员（${s.peers.length}）：`,
   ];
+  const formatTrustRemaining = (ms?: number): string => {
+    if (!ms || ms <= 0) return "";
+    const mins = Math.max(1, Math.ceil(ms / 60_000));
+    if (mins >= 60) {
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return m > 0 ? `剩余${h}h${m}m` : `剩余${h}h`;
+    }
+    return `剩余${mins}m`;
+  };
   for (const p of s.peers) {
     const tags: string[] = [p.agentType];
     if (p.peerId === s.peerId) tags.push("你");
@@ -254,9 +264,14 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     if (p.reconnecting) tags.push("重连中");
     else if (p.offline) tags.push("离线");
     else if (!p.connected) tags.push("经中继");
-    if (p.trusted) tags.push("协作✅");
-    else if (p.watched) tags.push("定向接收👁️");
-    else if (p.peerId !== s.peerId) tags.push("只读问询💬");
+    if (p.trusted) {
+      const ttl = formatTrustRemaining(p.trustRemainingMs);
+      tags.push(ttl ? `协作✅(临时提级·${ttl})` : "协作✅");
+    } else if (p.watched) {
+      tags.push("定向接收👁️");
+    } else if (p.peerId !== s.peerId) {
+      tags.push("只读问询💬");
+    }
     if (p.modeTag) tags.push(`模式:${p.modeTag}`);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
   }
@@ -486,6 +501,12 @@ async function executeJoinSubcommand(params: {
     console.log(
       `在线成员（${r.peers.length}）：${r.peers.map((p) => `${p.displayName} (${p.peerId})`).join("、")}`,
     );
+  }
+  // Compact output when joining an existing local room: avoid dumping the room key onto the screen unnecessarily
+  // (users can always run `/abg invite` when they want to share the cross-machine invite card with key).
+  if (r.discoveredLocal) {
+    console.log(`（如需邀请远程机器加入，请运行 \`abg invite\` 打印跨机邀请卡）`);
+    return;
   }
   console.log("");
   console.log(
@@ -975,6 +996,56 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     if (!sessionFlag && !pairFlag && detectEligibleCodexQueueThread(process.env)) {
       console.log("⚡（已绑定原生自动唤醒，对方回复会自动推入本窗口，请直接结束本轮、不要再调用 p2p wait）");
     }
+    return;
+  }
+
+  if (sub === "mute" || sub === "unmute") {
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "mode_receive",
+      receive: { mode: sub },
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(sub === "mute" ? "✅ 已开启免打扰（消息静默收进 inbox，保留已有提级名单）" : `✅ 已恢复：${(resp.data as { summary?: string })?.summary ?? "local-trust"}`);
+    return;
+  }
+
+  if (sub === "wake") {
+    const scopeArg = (rest[1] ?? "").toLowerCase();
+    const wakeScope =
+      scopeArg === "all" || scopeArg === "全盘"
+        ? "all"
+        : scopeArg === "mention" || scopeArg === "mention-only" || scopeArg === "仅@"
+          ? "mention-only"
+          : null;
+    if (!wakeScope) {
+      console.error("用法：abg p2p wake <mention | all>");
+      process.exitCode = 1;
+      return;
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "mode_receive",
+      receive: { mode: "wake", wakeScope },
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`✅ 唤醒范围已更新为「${wakeScope === "all" ? "全盘广播" : "仅@你/私信"}」（不改变信任关系）`);
     return;
   }
 

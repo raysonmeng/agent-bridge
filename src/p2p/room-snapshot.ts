@@ -34,8 +34,10 @@ export interface P2PRoomSnapshot {
   policy: {
     mode: SessionAuthMode;
     wakeScope?: WakeScope;
+    muted?: boolean;
     watchedPeers: string[];
     trustedPeers: string[];
+    trustedPeerExpiries?: Record<string, number>;
     inboxMaxItems?: number;
   };
   inbox: InboxItem[];
@@ -158,12 +160,22 @@ function parseSnapshotRaw(
       ...(raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all"
         ? { wakeScope: raw.policy.wakeScope }
         : {}),
+      ...(raw.policy?.muted === true ? { muted: true } : {}),
       watchedPeers: Array.isArray(raw.policy?.watchedPeers)
         ? raw.policy.watchedPeers.filter((x): x is string => typeof x === "string")
         : [],
       trustedPeers: Array.isArray(raw.policy?.trustedPeers)
         ? raw.policy.trustedPeers.filter((x): x is string => typeof x === "string")
         : [],
+      ...(raw.policy?.trustedPeerExpiries && typeof raw.policy.trustedPeerExpiries === "object"
+        ? {
+            trustedPeerExpiries: Object.fromEntries(
+              Object.entries(raw.policy.trustedPeerExpiries).filter(
+                ([k, v]) => typeof k === "string" && typeof v === "number" && Number.isFinite(v),
+              ),
+            ),
+          }
+        : {}),
       ...(typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems)
         ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) }
         : {}),

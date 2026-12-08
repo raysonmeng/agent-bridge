@@ -26,8 +26,15 @@ export type SessionAuthMode = "silent" | "mention" | "watch" | "observe" | "loca
  */
 export type WakeScope = "all" | "mention-only";
 
+export interface SafeReceiveModeActionBase {
+  wakeScope?: WakeScope;
+}
+
 export type SafeReceiveModeAction =
   | { mode: "silent" }
+  | { mode: "mute" }
+  | { mode: "unmute" }
+  | { mode: "wake"; wakeScope: WakeScope }
   | { mode: "mention" }
   | { mode: "observe"; peers?: string[]; wakeScope?: WakeScope }
   | { mode: "local-trust"; wakeScope?: WakeScope }
@@ -152,28 +159,50 @@ export function formatInboxItemLine(item: InboxItem, selfPeerId?: string | null)
   return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${tagStr}: ${item.text}`;
 }
 
+export const DEFAULT_PEER_TRUST_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours default for per-room external peer elevation
+
 /**
  * Per-Session authorization & wake policy (Contract #1).
  *
  * Security invariants:
- *  - Default mode is ALWAYS `"observe"` (push messages to dialog so user sees them,
- *    but NEVER execute commands or edit files).
+ *  - Default mode is ALWAYS `"local-trust"` with `wakeScope: "mention-only"`
+ *    (relationship-based auto-auth: same-machine & paired machines -> control; external guests -> read-only Q&A).
+ *  - `muted` is an orthogonal toggle (silences all pushes to inbox WITHOUT wiping trustedPeers/watchedPeers!).
+ *  - `wakeScope` (`"mention-only"` | `"all"`) is orthogonal to mode and NEVER downgrades execution trust!
+ *  - Per-room external peer elevations carry an optional expiry (`trustedPeerExpiries`, default 2h) so
+ *    stale promotions never linger silently across `--resume` days later.
  *  - Remote peers can NEVER mutate this policy.
- *  - Model-callable MCP / Codex tools may ONLY switch receive-only modes
- *    (`silent`, `observe [peers...]`, `watch`, `unwatch`, `mention`), NEVER `trust` or `full-trust`.
+ *  - Model-callable MCP tools may ONLY switch safe receive/mute/wake settings, NEVER `trust` or `full-trust`.
  */
 export class SessionPolicy {
   private mode: SessionAuthMode = "local-trust";
   private wakeScope: WakeScope = "mention-only";
+  private muted = false;
   private readonly watchedPeers = new Set<string>();
   private readonly trustedPeers = new Set<string>();
+  private readonly trustedPeerExpiries = new Map<string, number>();
   private readonly inbox: InboxItem[] = [];
   private inboxMaxItems: number = DEFAULT_INBOX_MAX_ITEMS;
   private droppedOverflow = 0;
   private readonly wakeTimestamps = new Map<string, number[]>();
 
   getMode(): SessionAuthMode {
+    return this.muted ? "silent" : this.mode;
+  }
+
+  getUnderlyingMode(): SessionAuthMode {
     return this.mode;
+  }
+
+  isMuted(): boolean {
+    return this.muted || this.mode === "silent";
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (!muted && this.mode === "silent") {
+      this.mode = "local-trust";
+    }
   }
 
   getWakeScope(): WakeScope {
@@ -184,8 +213,40 @@ export class SessionPolicy {
     this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
   }
 
-  getTrustedPeers(): string[] {
+  private pruneExpiredTrusts(now = Date.now()): void {
+    for (const [peerId, expiresAt] of [...this.trustedPeerExpiries.entries()]) {
+      if (expiresAt > 0 && now >= expiresAt) {
+        this.trustedPeerExpiries.delete(peerId);
+        this.trustedPeers.delete(peerId);
+      }
+    }
+    if (this.mode === "trust" && this.trustedPeers.size === 0) {
+      this.mode = this.watchedPeers.size > 0 ? "watch" : "local-trust";
+    }
+  }
+
+  getTrustedPeers(now = Date.now()): string[] {
+    this.pruneExpiredTrusts(now);
     return [...this.trustedPeers];
+  }
+
+  getTrustedPeerExpiries(now = Date.now()): Record<string, number> {
+    this.pruneExpiredTrusts(now);
+    const out: Record<string, number> = {};
+    for (const [pid, exp] of this.trustedPeerExpiries) {
+      if (this.trustedPeers.has(pid) && exp > now) {
+        out[pid] = exp;
+      }
+    }
+    return out;
+  }
+
+  getTrustRemainingMs(peerId: string, now = Date.now()): number | null {
+    this.pruneExpiredTrusts(now);
+    if (!this.trustedPeers.has(peerId)) return null;
+    const exp = this.trustedPeerExpiries.get(peerId);
+    if (!exp) return null;
+    return Math.max(0, exp - now);
   }
 
   getWatchedPeers(): string[] {
@@ -216,31 +277,45 @@ export class SessionPolicy {
   snapshot(): {
     mode: SessionAuthMode;
     wakeScope: WakeScope;
+    muted?: boolean;
     watchedPeers: string[];
     trustedPeers: string[];
+    trustedPeerExpiries?: Record<string, number>;
     inboxCount: number;
     inboxMaxItems: number;
   } {
+    const trustedPeers = this.getTrustedPeers();
+    const expiries = this.getTrustedPeerExpiries();
     return {
-      mode: this.mode,
+      mode: this.getMode(),
       wakeScope: this.wakeScope,
+      ...(this.muted ? { muted: true } : {}),
       watchedPeers: this.getWatchedPeers(),
-      trustedPeers: this.getTrustedPeers(),
+      trustedPeers,
+      ...(Object.keys(expiries).length > 0 ? { trustedPeerExpiries: expiries } : {}),
       inboxCount: this.inbox.length,
       inboxMaxItems: this.inboxMaxItems,
     };
   }
 
   /**
-   * Default mode: trust ONLY cryptographically verified same-machine same-user peers
-   * (proved via `/tmp/abg-p2p-<uid>/local-machine-secret` during direct handshake).
-   * Remote machines stay strictly read-only! Defaults to `wakeScope = "mention-only"`.
+   * Default mode: relationship-based auto-auth (same-machine + paired machines -> control;
+   * external guests -> read-only Q&A, plus any per-room promoted peers).
+   * Preserves existing per-room promotions unless `clearTrusted` is explicitly set.
    */
-  setLocalTrust(wakeScope?: WakeScope): void {
-    this.trustedPeers.clear();
+  setLocalTrust(wakeScope?: WakeScope, opts: { clearTrusted?: boolean } = {}): void {
+    this.muted = false;
+    if (opts.clearTrusted) {
+      this.trustedPeers.clear();
+      this.trustedPeerExpiries.clear();
+    }
     this.watchedPeers.clear();
     this.mode = "local-trust";
-    this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+    if (wakeScope) {
+      this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+    } else {
+      this.wakeScope = "mention-only";
+    }
   }
 
   /**
@@ -250,7 +325,9 @@ export class SessionPolicy {
    * - `wakeScope`: `"all"` (default) or `"mention-only"` (`@me` / `@all` / DM only).
    */
   setObserve(peers?: string[], wakeScope?: WakeScope): void {
+    this.muted = false;
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
     if (wakeScope) {
       this.setWakeScope(wakeScope);
@@ -269,22 +346,24 @@ export class SessionPolicy {
     this.mode = "observe";
   }
 
-  /** Receive-only: silence all pushes to dialog (inbox only). */
+  /** Receive-only: silence all pushes to dialog (inbox only), PRESERVING trusted/watched peer lists for clean unmute! */
   setSilent(): void {
+    this.muted = true;
     this.mode = "silent";
-    this.trustedPeers.clear();
-    this.watchedPeers.clear();
   }
 
   /** Receive-only: push only direct @me and DM to dialog, never execute. */
   setMention(): void {
+    this.muted = false;
     this.mode = "mention";
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
   }
 
   /** Receive-only: selectively watch a specific peer's messages (never grants execution trust). */
   watchPeer(peerId: string, wakeScope?: WakeScope): void {
+    this.muted = false;
     const clean = sanitizeInline(peerId, 120);
     if (!clean) throw new Error("peerId 不能为空");
     this.watchedPeers.add(clean);
@@ -307,11 +386,20 @@ export class SessionPolicy {
     return removed;
   }
 
-  /** Apply any safe receive-only / local-only mode change (never elevates remote execution trust). */
+  /** Apply any safe receive-only / mute / wake / local-only mode change (never elevates remote execution trust). */
   applySafeReceiveMode(action: SafeReceiveModeAction): void {
     switch (action.mode) {
       case "silent":
         this.setSilent();
+        return;
+      case "mute":
+        this.setMuted(true);
+        return;
+      case "unmute":
+        this.setMuted(false);
+        return;
+      case "wake":
+        this.setWakeScope(action.wakeScope);
         return;
       case "mention":
         this.setMention();
@@ -333,12 +421,19 @@ export class SessionPolicy {
 
   /**
    * Human-authorized only: elevate a specific external peerId to `control` in THIS room/session
-   * while keeping local & paired-machine peers trusted.
+   * while keeping local & paired-machine peers trusted. Defaults to a 2-hour TTL (`ttlMs`, 0 = no expiry).
    */
-  grantTrust(peerId: string, wakeScope?: WakeScope): void {
+  grantTrust(peerId: string, wakeScope?: WakeScope, opts: { ttlMs?: number; now?: number } = {}): void {
+    this.muted = false;
     const clean = sanitizeInline(peerId, 120);
     if (!clean) throw new Error("peerId 不能为空");
     this.trustedPeers.add(clean);
+    const ttlMs = opts.ttlMs !== undefined ? opts.ttlMs : DEFAULT_PEER_TRUST_TTL_MS;
+    if (ttlMs > 0) {
+      this.trustedPeerExpiries.set(clean, (opts.now ?? Date.now()) + ttlMs);
+    } else {
+      this.trustedPeerExpiries.delete(clean);
+    }
     if (wakeScope) {
       this.setWakeScope(wakeScope);
     } else if (this.mode === "silent" || this.mode === "mention") {
@@ -351,6 +446,7 @@ export class SessionPolicy {
 
   /** Revoke per-session execution elevation for a specific peerId. */
   revokeTrust(peerId: string): boolean {
+    this.trustedPeerExpiries.delete(peerId);
     const removed = this.trustedPeers.delete(peerId);
     if (this.mode === "trust" && this.trustedPeers.size === 0) {
       this.mode = this.watchedPeers.size > 0 ? "watch" : "local-trust";
@@ -360,6 +456,7 @@ export class SessionPolicy {
 
   /** Human-authorized only: trust all authenticated room peers in this session. */
   setFullTrust(wakeScope?: WakeScope): void {
+    this.muted = false;
     const prevMode = this.mode;
     this.mode = "full-trust";
     if (wakeScope) {
@@ -369,12 +466,10 @@ export class SessionPolicy {
     }
   }
 
-  isPeerTrusted(peerId: string, opts: { isVerifiedLocal?: boolean; isPairedMachine?: boolean } = {}): boolean {
+  isPeerTrusted(peerId: string, opts: { isVerifiedLocal?: boolean; isPairedMachine?: boolean; now?: number } = {}): boolean {
+    this.pruneExpiredTrusts(opts.now);
     if (this.mode === "full-trust") return true;
-    if (this.mode === "local-trust") {
-      return Boolean(opts.isVerifiedLocal || opts.isPairedMachine || this.trustedPeers.has(peerId));
-    }
-    if (this.mode === "trust") {
+    if (this.mode === "local-trust" || this.mode === "trust") {
       return Boolean(opts.isVerifiedLocal || opts.isPairedMachine || this.trustedPeers.has(peerId));
     }
     return false;
@@ -427,12 +522,15 @@ export class SessionPolicy {
   restoreState(state: {
     mode: SessionAuthMode;
     wakeScope?: WakeScope;
+    muted?: boolean;
     watchedPeers?: string[];
     trustedPeers?: string[];
+    trustedPeerExpiries?: Record<string, number>;
     inbox?: InboxItem[];
     inboxMaxItems?: number;
   }): void {
     this.mode = state.mode;
+    this.muted = state.muted === true || state.mode === "silent";
     this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
@@ -443,9 +541,17 @@ export class SessionPolicy {
       if (clean) this.watchedPeers.add(clean);
     }
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
+    const now = Date.now();
     for (const p of state.trustedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
-      if (clean) this.trustedPeers.add(clean);
+      if (!clean) continue;
+      const exp = state.trustedPeerExpiries?.[clean];
+      if (typeof exp === "number" && Number.isFinite(exp)) {
+        if (exp <= now) continue; // drop already-expired promotions on restore!
+        this.trustedPeerExpiries.set(clean, exp);
+      }
+      this.trustedPeers.add(clean);
     }
     this.inbox.length = 0;
     for (const item of (state.inbox ?? []).slice(-this.inboxMaxItems)) {
@@ -511,7 +617,7 @@ export class SessionPolicy {
     opts: { isExternalGuest?: boolean; alwaysWake?: boolean } = {},
   ): SystemNoticeEvaluation {
     const eligible =
-      this.mode !== "silent" &&
+      !this.isMuted() &&
       (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
     const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
@@ -573,7 +679,7 @@ export class SessionPolicy {
     //  - watch / trust (untrusted peer): wake on watched/addressed per wakeScope.
     //  - mention: always `isAddressedToMe`.
     let shouldWake = false;
-    if (this.mode === "silent") {
+    if (this.isMuted()) {
       shouldWake = false;
     } else if (isSystem) {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);

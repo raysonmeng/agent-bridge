@@ -13905,18 +13905,33 @@ function formatInboxItemLine(item, selfPeerId) {
   const tagStr = tags.length > 0 ? ` [${tags.join(" ")}]` : "";
   return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${tagStr}: ${item.text}`;
 }
+var DEFAULT_PEER_TRUST_TTL_MS = 2 * 60 * 60 * 1000;
 
 class SessionPolicy {
   mode = "local-trust";
   wakeScope = "mention-only";
+  muted = false;
   watchedPeers = new Set;
   trustedPeers = new Set;
+  trustedPeerExpiries = new Map;
   inbox = [];
   inboxMaxItems = DEFAULT_INBOX_MAX_ITEMS;
   droppedOverflow = 0;
   wakeTimestamps = new Map;
   getMode() {
+    return this.muted ? "silent" : this.mode;
+  }
+  getUnderlyingMode() {
     return this.mode;
+  }
+  isMuted() {
+    return this.muted || this.mode === "silent";
+  }
+  setMuted(muted) {
+    this.muted = muted;
+    if (!muted && this.mode === "silent") {
+      this.mode = "local-trust";
+    }
   }
   getWakeScope() {
     return this.wakeScope;
@@ -13924,8 +13939,39 @@ class SessionPolicy {
   setWakeScope(scope) {
     this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
   }
-  getTrustedPeers() {
+  pruneExpiredTrusts(now = Date.now()) {
+    for (const [peerId, expiresAt] of [...this.trustedPeerExpiries.entries()]) {
+      if (expiresAt > 0 && now >= expiresAt) {
+        this.trustedPeerExpiries.delete(peerId);
+        this.trustedPeers.delete(peerId);
+      }
+    }
+    if (this.mode === "trust" && this.trustedPeers.size === 0) {
+      this.mode = this.watchedPeers.size > 0 ? "watch" : "local-trust";
+    }
+  }
+  getTrustedPeers(now = Date.now()) {
+    this.pruneExpiredTrusts(now);
     return [...this.trustedPeers];
+  }
+  getTrustedPeerExpiries(now = Date.now()) {
+    this.pruneExpiredTrusts(now);
+    const out = {};
+    for (const [pid, exp] of this.trustedPeerExpiries) {
+      if (this.trustedPeers.has(pid) && exp > now) {
+        out[pid] = exp;
+      }
+    }
+    return out;
+  }
+  getTrustRemainingMs(peerId, now = Date.now()) {
+    this.pruneExpiredTrusts(now);
+    if (!this.trustedPeers.has(peerId))
+      return null;
+    const exp = this.trustedPeerExpiries.get(peerId);
+    if (!exp)
+      return null;
+    return Math.max(0, exp - now);
   }
   getWatchedPeers() {
     return [...this.watchedPeers];
@@ -13949,23 +13995,37 @@ class SessionPolicy {
     return this.inboxMaxItems;
   }
   snapshot() {
+    const trustedPeers = this.getTrustedPeers();
+    const expiries = this.getTrustedPeerExpiries();
     return {
-      mode: this.mode,
+      mode: this.getMode(),
       wakeScope: this.wakeScope,
+      ...this.muted ? { muted: true } : {},
       watchedPeers: this.getWatchedPeers(),
-      trustedPeers: this.getTrustedPeers(),
+      trustedPeers,
+      ...Object.keys(expiries).length > 0 ? { trustedPeerExpiries: expiries } : {},
       inboxCount: this.inbox.length,
       inboxMaxItems: this.inboxMaxItems
     };
   }
-  setLocalTrust(wakeScope) {
-    this.trustedPeers.clear();
+  setLocalTrust(wakeScope, opts = {}) {
+    this.muted = false;
+    if (opts.clearTrusted) {
+      this.trustedPeers.clear();
+      this.trustedPeerExpiries.clear();
+    }
     this.watchedPeers.clear();
     this.mode = "local-trust";
-    this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+    if (wakeScope) {
+      this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+    } else {
+      this.wakeScope = "mention-only";
+    }
   }
   setObserve(peers, wakeScope) {
+    this.muted = false;
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
     if (wakeScope) {
       this.setWakeScope(wakeScope);
@@ -13984,16 +14044,18 @@ class SessionPolicy {
     this.mode = "observe";
   }
   setSilent() {
+    this.muted = true;
     this.mode = "silent";
-    this.trustedPeers.clear();
-    this.watchedPeers.clear();
   }
   setMention() {
+    this.muted = false;
     this.mode = "mention";
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
   }
   watchPeer(peerId, wakeScope) {
+    this.muted = false;
     const clean = sanitizeInline(peerId, 120);
     if (!clean)
       throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
@@ -14019,6 +14081,15 @@ class SessionPolicy {
       case "silent":
         this.setSilent();
         return;
+      case "mute":
+        this.setMuted(true);
+        return;
+      case "unmute":
+        this.setMuted(false);
+        return;
+      case "wake":
+        this.setWakeScope(action.wakeScope);
+        return;
       case "mention":
         this.setMention();
         return;
@@ -14036,11 +14107,18 @@ class SessionPolicy {
         return;
     }
   }
-  grantTrust(peerId, wakeScope) {
+  grantTrust(peerId, wakeScope, opts = {}) {
+    this.muted = false;
     const clean = sanitizeInline(peerId, 120);
     if (!clean)
       throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
     this.trustedPeers.add(clean);
+    const ttlMs = opts.ttlMs !== undefined ? opts.ttlMs : DEFAULT_PEER_TRUST_TTL_MS;
+    if (ttlMs > 0) {
+      this.trustedPeerExpiries.set(clean, (opts.now ?? Date.now()) + ttlMs);
+    } else {
+      this.trustedPeerExpiries.delete(clean);
+    }
     if (wakeScope) {
       this.setWakeScope(wakeScope);
     } else if (this.mode === "silent" || this.mode === "mention") {
@@ -14051,6 +14129,7 @@ class SessionPolicy {
     }
   }
   revokeTrust(peerId) {
+    this.trustedPeerExpiries.delete(peerId);
     const removed = this.trustedPeers.delete(peerId);
     if (this.mode === "trust" && this.trustedPeers.size === 0) {
       this.mode = this.watchedPeers.size > 0 ? "watch" : "local-trust";
@@ -14058,6 +14137,7 @@ class SessionPolicy {
     return removed;
   }
   setFullTrust(wakeScope) {
+    this.muted = false;
     const prevMode = this.mode;
     this.mode = "full-trust";
     if (wakeScope) {
@@ -14067,12 +14147,10 @@ class SessionPolicy {
     }
   }
   isPeerTrusted(peerId, opts = {}) {
+    this.pruneExpiredTrusts(opts.now);
     if (this.mode === "full-trust")
       return true;
-    if (this.mode === "local-trust") {
-      return Boolean(opts.isVerifiedLocal || opts.isPairedMachine || this.trustedPeers.has(peerId));
-    }
-    if (this.mode === "trust") {
+    if (this.mode === "local-trust" || this.mode === "trust") {
       return Boolean(opts.isVerifiedLocal || opts.isPairedMachine || this.trustedPeers.has(peerId));
     }
     return false;
@@ -14116,6 +14194,7 @@ class SessionPolicy {
   }
   restoreState(state) {
     this.mode = state.mode;
+    this.muted = state.muted === true || state.mode === "silent";
     this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
@@ -14127,10 +14206,19 @@ class SessionPolicy {
         this.watchedPeers.add(clean);
     }
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
+    const now = Date.now();
     for (const p of state.trustedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
-      if (clean)
-        this.trustedPeers.add(clean);
+      if (!clean)
+        continue;
+      const exp = state.trustedPeerExpiries?.[clean];
+      if (typeof exp === "number" && Number.isFinite(exp)) {
+        if (exp <= now)
+          continue;
+        this.trustedPeerExpiries.set(clean, exp);
+      }
+      this.trustedPeers.add(clean);
     }
     this.inbox.length = 0;
     for (const item of (state.inbox ?? []).slice(-this.inboxMaxItems)) {
@@ -14170,7 +14258,7 @@ class SessionPolicy {
     };
   }
   evaluateSystemNotice(payload, now = Date.now(), opts = {}) {
-    const eligible = this.mode !== "silent" && (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
+    const eligible = !this.isMuted() && (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
     const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromName = sanitizeInline(payload.originName, 40);
@@ -14204,7 +14292,7 @@ class SessionPolicy {
     const isAddressedToMe = isDmToMe || isDirectMention || isAtAll;
     const mentionOnly = this.wakeScope === "mention-only";
     let shouldWake = false;
-    if (this.mode === "silent") {
+    if (this.isMuted()) {
       shouldWake = false;
     } else if (isSystem) {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
@@ -15458,10 +15546,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("9c488ba", "source"),
+  commit: defineString("b22ce20", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("72deb2434652", "source")
+  codeHash: defineString("23d0f5c6ff16", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15534,8 +15622,12 @@ function parseSnapshotRaw(raw, expectedKey) {
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
+      ...raw.policy?.muted === true ? { muted: true } : {},
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
       trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
+      ...raw.policy?.trustedPeerExpiries && typeof raw.policy.trustedPeerExpiries === "object" ? {
+        trustedPeerExpiries: Object.fromEntries(Object.entries(raw.policy.trustedPeerExpiries).filter(([k, v]) => typeof k === "string" && typeof v === "number" && Number.isFinite(v)))
+      } : {},
       ...typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems) ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) } : {}
     },
     inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-1000) : [],
@@ -16315,6 +16407,18 @@ class P2PRoomNode extends EventEmitter2 {
     }
     return raw;
   }
+  resolveTrustTarget(query) {
+    const resolved = this.resolvePeerRef(query);
+    if (resolved === this.selfPeer?.peerId) {
+      throw new Error("\u4E0D\u80FD\u5BF9\u81EA\u5DF1\u6267\u884C\u63D0\u7EA7");
+    }
+    const isConnected = this.links.has(resolved);
+    const hasPinnedPub = this.peerPublicKeys.has(resolved);
+    if (!isConnected || !hasPinnedPub && !this.verifiedLocalPeers.has(resolved)) {
+      throw new Error(`\u62D2\u7EDD\u9884\u4FE1\u4EFB\u300C${query}\u300D\uFF1A\u4EC5\u5141\u8BB8\u5BF9\u5F53\u524D\u5728\u7EBF\u4E14\u5DF2\u5B8C\u6210\u76F4\u8FDE\u63E1\u624B\u7684\u6210\u5458\u63D0\u7EA7\uFF08\u9632\u6B62\u88AB\u4ED6\u4EBA\u62A2\u6CE8\u540C\u540D peerId \u5192\u5145\uFF09\u3002${this.describeMissingTarget(query)}`);
+    }
+    return resolved;
+  }
   touchControlActivity(now = Date.now()) {
     this.lastControlActivityAt = now;
   }
@@ -16449,10 +16553,12 @@ class P2PRoomNode extends EventEmitter2 {
       ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
       ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
       policy: {
-        mode: snap.mode,
+        mode: this.policy.getUnderlyingMode(),
         wakeScope: snap.wakeScope,
+        ...snap.muted ? { muted: true } : {},
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
+        ...snap.trustedPeerExpiries ? { trustedPeerExpiries: snap.trustedPeerExpiries } : {},
         inboxMaxItems: snap.inboxMaxItems
       },
       inbox: this.policy.getInbox(snap.inboxMaxItems),
@@ -16667,8 +16773,10 @@ class P2PRoomNode extends EventEmitter2 {
     this.policy.restoreState({
       mode: snap.policy.mode,
       wakeScope: snap.policy.wakeScope,
+      muted: snap.policy.muted,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
+      trustedPeerExpiries: snap.policy.trustedPeerExpiries,
       inbox: snap.inbox,
       inboxMaxItems: snap.policy.inboxMaxItems
     });
@@ -18322,19 +18430,41 @@ class P2PRoomNode extends EventEmitter2 {
       info: `\u300C${targetName} (${targetPeerId})\u300D\u5C5E\u4E8E\u8FDC\u7A0B\u673A\u5668\u8282\u70B9\uFF0C\u5DF2\u5728\u672C\u673A\u65AD\u5F00\u5E76\u5C4F\u853D\uFF08\u4E0D\u4F1A\u5F71\u54CD\u5176\u8FDC\u7A0B\u7AEF\uFF0C\u9632\u6B62\u8DE8\u673A\u6076\u610F\u8E22\u4EBA\uFF1B\u5982\u9700\u6062\u590D\u8BF7\u7528 /abg unkick ${targetPeerId}\uFF09`
     };
   }
-  unkickPeer(peerId) {
+  unkickPeer(query) {
     if (!this.active || !this.roomId) {
       return { ok: false, info: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" };
     }
-    const clean = String(peerId ?? "").trim();
+    const clean = String(query ?? "").trim();
     if (!clean)
-      return { ok: false, info: "\u7F3A\u5C11 peerId" };
-    const removed = this.blockedPeers.delete(clean);
-    if (removed)
+      return { ok: false, info: "\u7F3A\u5C11 peerId \u6216\u77ED\u540D" };
+    if (this.blockedPeers.delete(clean)) {
       this.persistSnapshotNow();
+      return { ok: true, info: `\u5DF2\u89E3\u9664\u5BF9\u300C${clean}\u300D\u7684\u672C\u673A\u5C4F\u853D` };
+    }
+    const low = clean.toLowerCase();
+    const blockedList = [...this.blockedPeers];
+    const hist = readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit: 100 }).records;
+    const nameById = new Map(hist.map((r) => [r.peerId, r.displayName]));
+    const matches = blockedList.filter((pid) => {
+      const dn = nameById.get(pid) ?? "";
+      return pid.toLowerCase().includes(low) || dn.toLowerCase().includes(low);
+    });
+    if (matches.length === 1) {
+      const target = matches[0];
+      this.blockedPeers.delete(target);
+      this.persistSnapshotNow();
+      const label = nameById.get(target) ? `${nameById.get(target)} (${target})` : target;
+      return { ok: true, info: `\u5DF2\u89E3\u9664\u5BF9\u300C${label}\u300D\u7684\u672C\u673A\u5C4F\u853D` };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        info: `\u300C${clean}\u300D\u5339\u914D\u5230\u591A\u4E2A\u5DF2\u5C4F\u853D\u6210\u5458\uFF0C\u8BF7\u5199\u66F4\u5177\u4F53\u4E00\u70B9\uFF1A${matches.join("\u3001")}`
+      };
+    }
     return {
       ok: true,
-      info: removed ? `\u5DF2\u89E3\u9664\u5BF9\u300C${clean}\u300D\u7684\u672C\u673A\u5C4F\u853D` : `\u300C${clean}\u300D\u4E0D\u5728\u672C\u673A\u5C4F\u853D\u5217\u8868\u4E2D`
+      info: `\u300C${clean}\u300D\u4E0D\u5728\u672C\u673A\u5C4F\u853D\u5217\u8868\u4E2D${blockedList.length > 0 ? `\uFF08\u5F53\u524D\u5DF2\u5C4F\u853D\uFF1A${blockedList.join("\u3001")}\uFF09` : ""}`
     };
   }
   getBlockedPeers() {
@@ -18464,6 +18594,7 @@ class P2PRoomNode extends EventEmitter2 {
     if (remaining <= 0) {
       this.reconnecting.delete(entry.peer.peerId);
       this.offlinePeers.add(entry.peer.peerId);
+      this.policy.revokeTrust(entry.peer.peerId);
       if (this.roomId) {
         recordRoomLeave({
           roomId: this.roomId,
@@ -18472,6 +18603,25 @@ class P2PRoomNode extends EventEmitter2 {
           agentType: entry.peer.agentType,
           reason: "timeout"
         }, this.opts.historyDir);
+        const lastInteract = this.recentInteractions.get(entry.peer.peerId);
+        this.recentInteractions.delete(entry.peer.peerId);
+        const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
+        if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && !this.policy.isMuted()) {
+          const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
+          const notice = {
+            messageId: randomUUID3(),
+            roomId: this.roomId,
+            originPeerId: entry.peer.peerId,
+            originName: entry.peer.displayName,
+            originAgentType: entry.peer.agentType,
+            text: noticeText,
+            ts: Date.now(),
+            trusted: false,
+            shouldWake: true,
+            renderedText: `\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(entry.peer.displayName, 40)} (${sanitizeInline(entry.peer.peerId, 60)})\uFF1A\u300C${noticeText}\u300D\uFF08\u65E0\u9700\u56DE\u590D\uFF09`
+          };
+          this.emit("systemNotice", notice);
+        }
       }
       if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
         this.outbox.length = 0;
@@ -18585,6 +18735,7 @@ class P2PRoomNode extends EventEmitter2 {
       const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(p.peerId) : undefined;
       const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
       const isPaired = Boolean(pairedEntry);
+      const trustRemainingMs = this.policy.getTrustRemainingMs(p.peerId);
       return {
         ...p,
         connected: isSelf || this.links.has(p.peerId),
@@ -18592,6 +18743,7 @@ class P2PRoomNode extends EventEmitter2 {
         offline: this.offlinePeers.has(p.peerId),
         local: isLocal,
         ...isPaired ? { pairedMachine: true, pairedMachineLabel: pairedEntry.label } : {},
+        ...trustRemainingMs !== null ? { trustRemainingMs } : {},
         watched: watched.has(p.peerId),
         trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal, isPairedMachine: isPaired })
       };
@@ -19052,6 +19204,7 @@ function applyPendingHumanModeGrant() {
   }
 }
 var monitorStreamSecret = randomBytes3(16).toString("hex");
+var bridgeControlSecret = randomBytes3(24).toString("hex");
 var monitorListeners = new Set;
 var monitorCloseFns = new Set;
 var monitorStreamServer = null;
@@ -19213,6 +19366,12 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent")
         policy.setSilent();
+      else if (modeAction === "mute")
+        policy.setMuted(true);
+      else if (modeAction === "unmute")
+        policy.setMuted(false);
+      else if (modeAction === "wake" && wakeScope)
+        policy.setWakeScope(wakeScope);
       else if (modeAction === "mention")
         policy.setMention();
       else if (modeAction === "local-trust")
@@ -19227,7 +19386,7 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
       else if (modeAction === "unwatch" && peerId)
         policy.unwatchPeer(p2pNode.resolvePeerRef(peerId));
       else if (modeAction === "trust" && peerId)
-        policy.grantTrust(p2pNode.resolvePeerRef(peerId), wakeScope);
+        policy.grantTrust(p2pNode.resolveTrustTarget(peerId), wakeScope);
       else if (modeAction === "untrust" && peerId)
         policy.revokeTrust(p2pNode.resolvePeerRef(peerId));
       else
@@ -19303,21 +19462,24 @@ function closeAllMonitorStreams() {
 }
 function ensureMonitorStreamServer() {
   if (monitorStreamServer?.port) {
-    return { port: monitorStreamServer.port, secret: monitorStreamSecret };
+    return { port: monitorStreamServer.port, streamSecret: monitorStreamSecret, controlSecret: bridgeControlSecret };
   }
+  const verifySecret = (expected, presented) => {
+    const a = Buffer.from(expected, "utf-8");
+    const b = Buffer.from(presented, "utf-8");
+    return a.length === b.length && timingSafeEqual2(a, b);
+  };
   monitorStreamServer = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 255,
     async fetch(req) {
       const url = new URL(req.url);
-      const presented = req.headers.get("x-abg-stream-secret") ?? "";
-      const a = Buffer.from(monitorStreamSecret, "utf-8");
-      const b = Buffer.from(presented, "utf-8");
-      if (a.length !== b.length || !timingSafeEqual2(a, b)) {
-        return new Response("unauthorized", { status: 401 });
-      }
       if (req.method === "POST" && url.pathname === "/control") {
+        const presentedControl = req.headers.get("x-abg-control-secret") ?? req.headers.get("x-abg-stream-secret") ?? "";
+        if (!verifySecret(bridgeControlSecret, presentedControl)) {
+          return new Response("unauthorized", { status: 401 });
+        }
         try {
           const body = await req.json();
           const result = await handleHookControlAction(body);
@@ -19328,6 +19490,10 @@ function ensureMonitorStreamServer() {
       }
       if (req.method !== "GET" || url.pathname !== "/stream") {
         return new Response("not found", { status: 404 });
+      }
+      const presentedStream = req.headers.get("x-abg-stream-secret") ?? "";
+      if (!verifySecret(monitorStreamSecret, presentedStream)) {
+        return new Response("unauthorized", { status: 401 });
       }
       if (monitorListeners.size >= 4) {
         return new Response("too many monitor streams", { status: 429 });
@@ -19389,13 +19555,13 @@ function ensureMonitorStreamServer() {
       });
     }
   });
-  return { port: monitorStreamServer.port, secret: monitorStreamSecret };
+  return { port: monitorStreamServer.port, streamSecret: monitorStreamSecret, controlSecret: bridgeControlSecret };
 }
 function registerClaudeBridgeControl() {
   if (!hostClaudePid)
     return;
   try {
-    const { port, secret } = ensureMonitorStreamServer();
+    const { port, controlSecret } = ensureMonitorStreamServer();
     const dir = join11(p2pRuntimeRoot(), "claude-bridges");
     mkdirSync11(dir, { recursive: true, mode: 448 });
     try {
@@ -19406,7 +19572,7 @@ function registerClaudeBridgeControl() {
       claudePid: hostClaudePid,
       bridgePid: process.pid,
       port,
-      secret,
+      secret: controlSecret,
       hasNativeChannel: claudeHasNativeChannel,
       cwd: process.cwd(),
       startedAt: Date.now()
@@ -19492,10 +19658,10 @@ claude.setP2PRoomHandler({
     const res = await p2pNode.join(mergedOptions);
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
-      const { port, secret } = ensureMonitorStreamServer();
+      const { port, streamSecret } = ensureMonitorStreamServer();
       const reasonPrefix = claudeUsedUnapprovedChannels ? "\uFF5C\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u4F7F\u7528\u4E86 `--channels` \u542F\u52A8\uFF0CClaude Code \u5B98\u65B9\u767D\u540D\u5355\u4F1A\u9759\u9ED8\u62D2\u6536\u672C\u5730\u63D2\u4EF6\u63A8\u9001\uFF01\u8BF7\u914D\u7F6E managed-settings.json \u767D\u540D\u5355\u6216\u628A\u542F\u52A8\u53C2\u6570\u6539\u4E3A `--dangerously-load-development-channels plugin:agentbridge@agentbridge`\uFF08\u672C\u7A97\u53E3\u5DF2\u81EA\u52A8\u542F\u7528 Monitor \u515C\u5E95\u76D1\u542C\uFF09\uFF1A\n" : "\uFF5C\u26A0\uFE0F \u5F53\u524D\u7A97\u53E3\u542F\u52A8\u65F6\u672A\u5E26\u539F\u751F\u901A\u9053\u53C2\u6570\uFF0C\u5DF2\u81EA\u52A8\u542F\u7528\u515C\u5E95\u76D1\u542C\u3002\u4E0B\u6B21\u5F00\u65B0\u7EC8\u7AEF\u53EA\u8981\u88C5\u8FC7 `abg skill install`\uFF08\u81EA\u52A8\u5199\u5165 shell `claude` \u5305\u88C5\uFF09\u5C31\u4F1A\u8D70\u539F\u751F\u76F4\u63A8\u3001\u5F7B\u5E95\u544A\u522B Monitor\uFF01\n";
       monitorHint = `${reasonPrefix}` + `\u8BF7\u7ACB\u5373\u8C03\u7528\u5185\u7F6E Monitor \u5DE5\u5177\u5F00\u542F\u5F53\u524D\u7A97\u53E3\u5B9E\u65F6\u5524\u9192\uFF08\u6700\u957F 30m\uFF09\uFF1A
-` + `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
+` + `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${streamSecret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
     }
     const extraParts = [consumed.warning, monitorHint].filter(Boolean);
     if (extraParts.length > 0) {

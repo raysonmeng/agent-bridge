@@ -1494,7 +1494,7 @@ export class P2PGatewayServer {
             node.commitPolicy((p) => p.setFullTrust(body.wakeScope));
           } else if (body.grant === "trust") {
             if (!body.peerId) return Response.json({ ok: false, error: "缺少要信任的 peerId" }, { status: 400 });
-            const resolvedPeer = node.resolvePeerRef(body.peerId);
+            const resolvedPeer = node.resolveTrustTarget(body.peerId);
             node.commitPolicy((p) => p.grantTrust(resolvedPeer, body.wakeScope));
           } else if (body.grant === "untrust") {
             if (!body.peerId) return Response.json({ ok: false, error: "缺少要取消信任的 peerId" }, { status: 400 });

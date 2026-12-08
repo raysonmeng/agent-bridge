@@ -2,16 +2,19 @@ import {
   ensureMachineIdentity,
   formatMachinePairingCard,
   listTrustedMachines,
+  machineIdentityPath,
   trustMachineCard,
   untrustMachine,
 } from "../p2p/machine-trust";
+import { rmSync } from "node:fs";
 
 function printMachineUsage(): void {
-  console.log(`用法（跨机长期绑定 / 算力调度授权）：
-  abg machine id                          # 查看本机机器身份与一次性配对卡片（发给你的另一台机器）
-  abg machine trust <配对卡片> [--name <别名>]  # 长期绑定对方机器为[绑定机]（之后所有房间自动同本机权限）
-  abg machine list                        # 查看本机已长期绑定的远程机器列表
-  abg machine untrust <机器ID|别名>        # 立即解除长期绑定（无需重启，所有房间即时降回外部只读）`);
+  console.log(`用法（跨机长期绑定 / 算力调度授权 — 单向生效，需互控请双边各绑定一次）：
+  abg machine id                              # 查看本机机器身份（指纹）与配对卡片
+  abg machine pair <配对卡片> [--name <别名>]   # 长期绑定对方机器（允许对方跨所有房间协作本机）
+  abg machine list                            # 查看本机已长期绑定的远程机器列表
+  abg machine unpair <机器ID|别名>             # 立即解除长期绑定（无需重启，即时降回外部只读）
+  abg machine rotate                          # 轮换本机 Ed25519 机器密钥（旧私钥立即失效，需重新配对）`);
 }
 
 export async function runMachine(args: string[]): Promise<void> {
@@ -80,9 +83,10 @@ export async function runMachine(args: string[]): Promise<void> {
         console.log(JSON.stringify({ ok: true, data: entry }));
         return;
       }
-      console.log(`✅ 已长期绑定远程机器「${entry.label} (${entry.machineId})」`);
-      console.log("   之后该机器上的会话进入任何房间都会自动识别为 [绑定机]，享有与本机会话同等的协作执行权限。");
-      console.log(`   随时可撤销：abg machine untrust ${entry.machineId}`);
+      console.log(`✅ 已长期绑定远程机器「${entry.label}」· 机器指纹：${entry.machineId}`);
+      console.log("   ⚠️  请与对方运行 `abg machine id` 显示的指纹核对一致，防止卡片传输中被篡改！");
+      console.log("   方向说明：本次为【单向绑定】——允许对方机器在默认关系模式下协作本机（如需双向互控，请在对方机器也执行 `abg machine pair <本机卡片>`）。");
+      console.log(`   随时可撤销：abg machine unpair ${entry.machineId}`);
     } catch (err: any) {
       if (jsonOutput) console.log(JSON.stringify({ ok: false, error: err?.message ?? String(err) }));
       else console.error(`❌ 绑定失败：${err?.message ?? String(err)}`);
@@ -110,6 +114,24 @@ export async function runMachine(args: string[]): Promise<void> {
       return;
     }
     console.log(`✅ 已解除与「${removed.label} (${removed.machineId})」的长期绑定，所有房间即时降回外部只读问询。`);
+    return;
+  }
+
+  if (sub === "rotate" || sub === "reset-key") {
+    try {
+      rmSync(machineIdentityPath(), { force: true });
+    } catch {
+      /* ignore */
+    }
+    const next = ensureMachineIdentity();
+    const card = formatMachinePairingCard(next);
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { machineId: next.machineId, label: next.label, card } }));
+      return;
+    }
+    console.log(`🔄 已轮换本机 Ed25519 机器密钥，新指纹：${next.machineId}`);
+    console.log("   旧机器密钥已失效，请将下方新卡片重新配对给需要信任本机的其他机器：");
+    console.log(card);
     return;
   }
 

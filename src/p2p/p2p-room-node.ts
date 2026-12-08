@@ -214,6 +214,7 @@ export interface RoomStatusSnapshot {
       local?: boolean;
       pairedMachine?: boolean;
       pairedMachineLabel?: string;
+      trustRemainingMs?: number;
       watched: boolean;
       trusted: boolean;
     }
@@ -497,6 +498,26 @@ export class P2PRoomNode extends EventEmitter {
     return raw;
   }
 
+  /**
+   * Resolve a peer query STRICTLY for human trust elevation (`trust` / `提级`):
+   * NEVER allows pre-trusting an absent/typo/departed peerId (prevents peerId squatting by another room-key holder!).
+   * Requires the target peer to be currently live-connected in this room AND have an authenticated identity link.
+   */
+  resolveTrustTarget(query: string): string {
+    const resolved = this.resolvePeerRef(query);
+    if (resolved === this.selfPeer?.peerId) {
+      throw new Error("不能对自己执行提级");
+    }
+    const isConnected = this.links.has(resolved);
+    const hasPinnedPub = this.peerPublicKeys.has(resolved);
+    if (!isConnected || (!hasPinnedPub && !this.verifiedLocalPeers.has(resolved))) {
+      throw new Error(
+        `拒绝预信任「${query}」：仅允许对当前在线且已完成直连握手的成员提级（防止被他人抢注同名 peerId 冒充）。${this.describeMissingTarget(query)}`,
+      );
+    }
+    return resolved;
+  }
+
   touchControlActivity(now = Date.now()): void {
     this.lastControlActivityAt = now;
   }
@@ -678,10 +699,12 @@ export class P2PRoomNode extends EventEmitter {
       ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
       ...(this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {}),
       policy: {
-        mode: snap.mode,
+        mode: this.policy.getUnderlyingMode(),
         wakeScope: snap.wakeScope,
+        ...(snap.muted ? { muted: true } : {}),
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
+        ...(snap.trustedPeerExpiries ? { trustedPeerExpiries: snap.trustedPeerExpiries } : {}),
         inboxMaxItems: snap.inboxMaxItems,
       },
       inbox: this.policy.getInbox(snap.inboxMaxItems),
@@ -930,12 +953,14 @@ export class P2PRoomNode extends EventEmitter {
       if (pid && pid !== snap.peerId) this.blockedPeers.add(pid);
     }
 
-    // Exact authorization & inbox restoration (including trust / full-trust & inbox capacity)
+    // Exact authorization & inbox restoration (including trust / full-trust, mute, TTLs & inbox capacity)
     this.policy.restoreState({
       mode: snap.policy.mode,
       wakeScope: snap.policy.wakeScope,
+      muted: snap.policy.muted,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
+      trustedPeerExpiries: snap.policy.trustedPeerExpiries,
       inbox: snap.inbox,
       inboxMaxItems: snap.policy.inboxMaxItems,
     });
@@ -2968,18 +2993,42 @@ export class P2PRoomNode extends EventEmitter {
     };
   }
 
-  /** Remove a remote peerId from this node's local blocklist so it may reconnect. */
-  unkickPeer(peerId: string): { ok: boolean; info: string } {
+  /** Remove a remote peerId from this node's local blocklist (supports exact peerId OR unique short name / substring). */
+  unkickPeer(query: string): { ok: boolean; info: string } {
     if (!this.active || !this.roomId) {
       return { ok: false, info: "当前未加入任何房间" };
     }
-    const clean = String(peerId ?? "").trim();
-    if (!clean) return { ok: false, info: "缺少 peerId" };
-    const removed = this.blockedPeers.delete(clean);
-    if (removed) this.persistSnapshotNow();
+    const clean = String(query ?? "").trim();
+    if (!clean) return { ok: false, info: "缺少 peerId 或短名" };
+    if (this.blockedPeers.delete(clean)) {
+      this.persistSnapshotNow();
+      return { ok: true, info: `已解除对「${clean}」的本机屏蔽` };
+    }
+    const low = clean.toLowerCase();
+    const blockedList = [...this.blockedPeers];
+    // Also match against room visit history displayNames for blocked peerIds
+    const hist = readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit: 100 }).records;
+    const nameById = new Map<string, string>(hist.map((r) => [r.peerId, r.displayName]));
+    const matches = blockedList.filter((pid) => {
+      const dn = nameById.get(pid) ?? "";
+      return pid.toLowerCase().includes(low) || dn.toLowerCase().includes(low);
+    });
+    if (matches.length === 1) {
+      const target = matches[0]!;
+      this.blockedPeers.delete(target);
+      this.persistSnapshotNow();
+      const label = nameById.get(target) ? `${nameById.get(target)} (${target})` : target;
+      return { ok: true, info: `已解除对「${label}」的本机屏蔽` };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        info: `「${clean}」匹配到多个已屏蔽成员，请写更具体一点：${matches.join("、")}`,
+      };
+    }
     return {
       ok: true,
-      info: removed ? `已解除对「${clean}」的本机屏蔽` : `「${clean}」不在本机屏蔽列表中`,
+      info: `「${clean}」不在本机屏蔽列表中${blockedList.length > 0 ? `（当前已屏蔽：${blockedList.join("、")}）` : ""}`,
     };
   }
 
@@ -3134,10 +3183,11 @@ export class P2PRoomNode extends EventEmitter {
     const remaining = entry.deadlineAt - Date.now();
     if (remaining <= 0) {
       // Stop actively dialing (no more hammering dead sockets!), transition peer from
-      // `reconnecting` -> `offline` so it stays in the room roster and retains any
-      // per-peer offline outbox until the peer returns (or explicitly `/abg leave`s).
+      // `reconnecting` -> `offline` so it retains any per-peer offline outbox until it returns,
+      // revoke any temporary per-room trust, and alert ONLY recently-interacting sessions!
       this.reconnecting.delete(entry.peer.peerId);
       this.offlinePeers.add(entry.peer.peerId);
+      this.policy.revokeTrust(entry.peer.peerId);
       if (this.roomId) {
         recordRoomLeave(
           {
@@ -3149,6 +3199,25 @@ export class P2PRoomNode extends EventEmitter {
           },
           this.opts.historyDir,
         );
+        const lastInteract = this.recentInteractions.get(entry.peer.peerId);
+        this.recentInteractions.delete(entry.peer.peerId);
+        const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
+        if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && !this.policy.isMuted()) {
+          const noticeText = `你近期对话的成员 ${entry.peer.displayName} (${entry.peer.peerId}) 已掉线超时，暂无法实时接收消息`;
+          const notice: SystemNoticeEvaluation = {
+            messageId: randomUUID(),
+            roomId: this.roomId,
+            originPeerId: entry.peer.peerId,
+            originName: entry.peer.displayName,
+            originAgentType: entry.peer.agentType,
+            text: noticeText,
+            ts: Date.now(),
+            trusted: false,
+            shouldWake: true,
+            renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(entry.peer.displayName, 40)} (${sanitizeInline(entry.peer.peerId, 60)})：「${noticeText}」（无需回复）`,
+          };
+          this.emit("systemNotice", notice);
+        }
       }
       if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
         this.outbox.length = 0;
@@ -3280,6 +3349,7 @@ export class P2PRoomNode extends EventEmitter {
       const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(p.peerId) : undefined;
       const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
       const isPaired = Boolean(pairedEntry);
+      const trustRemainingMs = this.policy.getTrustRemainingMs(p.peerId);
       return {
         ...p,
         connected: isSelf || this.links.has(p.peerId),
@@ -3287,6 +3357,7 @@ export class P2PRoomNode extends EventEmitter {
         offline: this.offlinePeers.has(p.peerId),
         local: isLocal,
         ...(isPaired ? { pairedMachine: true, pairedMachineLabel: pairedEntry!.label } : {}),
+        ...(trustRemainingMs !== null ? { trustRemainingMs } : {}),
         watched: watched.has(p.peerId),
         trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal, isPairedMachine: isPaired }),
       };

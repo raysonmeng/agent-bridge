@@ -226,6 +226,8 @@ function applyPendingHumanModeGrant(): void {
 }
 
 const monitorStreamSecret = randomBytes(16).toString("hex");
+/** Separate hook-only control secret (written ONLY to 0600 claude-bridges/<pid>.json; NEVER shown to the model!). */
+const bridgeControlSecret = randomBytes(24).toString("hex");
 const monitorListeners = new Set<(line: string) => void>();
 const monitorCloseFns = new Set<() => void>();
 let monitorStreamServer: ReturnType<typeof Bun.serve> | null = null;
@@ -376,6 +378,9 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
     }
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent") policy.setSilent();
+      else if (modeAction === "mute") policy.setMuted(true);
+      else if (modeAction === "unmute") policy.setMuted(false);
+      else if (modeAction === "wake" && wakeScope) policy.setWakeScope(wakeScope);
       else if (modeAction === "mention") policy.setMention();
       else if (modeAction === "local-trust") policy.setLocalTrust(wakeScope);
       else if (modeAction === "observe") {
@@ -384,7 +389,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
       } else if (modeAction === "full-trust") policy.setFullTrust(wakeScope);
       else if (modeAction === "watch" && peerId) policy.watchPeer(p2pNode.resolvePeerRef(peerId), wakeScope);
       else if (modeAction === "unwatch" && peerId) policy.unwatchPeer(p2pNode.resolvePeerRef(peerId));
-      else if (modeAction === "trust" && peerId) policy.grantTrust(p2pNode.resolvePeerRef(peerId), wakeScope);
+      else if (modeAction === "trust" && peerId) policy.grantTrust(p2pNode.resolveTrustTarget(peerId), wakeScope);
       else if (modeAction === "untrust" && peerId) policy.revokeTrust(p2pNode.resolvePeerRef(peerId));
       else throw new Error(`未知或缺少参数的模式指令：${modeAction}`);
     });
@@ -469,23 +474,29 @@ function closeAllMonitorStreams(): void {
   monitorListeners.clear();
 }
 
-function ensureMonitorStreamServer(): { port: number; secret: string } {
+function ensureMonitorStreamServer(): { port: number; streamSecret: string; controlSecret: string } {
   if (monitorStreamServer?.port) {
-    return { port: monitorStreamServer.port, secret: monitorStreamSecret };
+    return { port: monitorStreamServer.port, streamSecret: monitorStreamSecret, controlSecret: bridgeControlSecret };
   }
+  const verifySecret = (expected: string, presented: string): boolean => {
+    const a = Buffer.from(expected, "utf-8");
+    const b = Buffer.from(presented, "utf-8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
   monitorStreamServer = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 255,
     async fetch(req) {
       const url = new URL(req.url);
-      const presented = req.headers.get("x-abg-stream-secret") ?? "";
-      const a = Buffer.from(monitorStreamSecret, "utf-8");
-      const b = Buffer.from(presented, "utf-8");
-      if (a.length !== b.length || !timingSafeEqual(a, b)) {
-        return new Response("unauthorized", { status: 401 });
-      }
       if (req.method === "POST" && url.pathname === "/control") {
+        // Security (Contract #1): `/control` strictly requires `bridgeControlSecret` (ONLY in 0600 file read by hook,
+        // NEVER exposed in Monitor curl text or model context!). Presenting `monitorStreamSecret` MUST return 401!
+        const presentedControl =
+          req.headers.get("x-abg-control-secret") ?? req.headers.get("x-abg-stream-secret") ?? "";
+        if (!verifySecret(bridgeControlSecret, presentedControl)) {
+          return new Response("unauthorized", { status: 401 });
+        }
         try {
           const body = (await req.json()) as Record<string, unknown>;
           const result = await handleHookControlAction(body);
@@ -496,6 +507,10 @@ function ensureMonitorStreamServer(): { port: number; secret: string } {
       }
       if (req.method !== "GET" || url.pathname !== "/stream") {
         return new Response("not found", { status: 404 });
+      }
+      const presentedStream = req.headers.get("x-abg-stream-secret") ?? "";
+      if (!verifySecret(monitorStreamSecret, presentedStream)) {
+        return new Response("unauthorized", { status: 401 });
       }
       if (monitorListeners.size >= 4) {
         return new Response("too many monitor streams", { status: 429 });
@@ -556,13 +571,13 @@ function ensureMonitorStreamServer(): { port: number; secret: string } {
       });
     },
   });
-  return { port: monitorStreamServer.port!, secret: monitorStreamSecret };
+  return { port: monitorStreamServer.port!, streamSecret: monitorStreamSecret, controlSecret: bridgeControlSecret };
 }
 
 function registerClaudeBridgeControl(): void {
   if (!hostClaudePid) return;
   try {
-    const { port, secret } = ensureMonitorStreamServer();
+    const { port, controlSecret } = ensureMonitorStreamServer();
     const dir = join(p2pRuntimeRoot(), "claude-bridges");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
@@ -577,7 +592,7 @@ function registerClaudeBridgeControl(): void {
         claudePid: hostClaudePid,
         bridgePid: process.pid,
         port,
-        secret,
+        secret: controlSecret,
         hasNativeChannel: claudeHasNativeChannel,
         cwd: process.cwd(),
         startedAt: Date.now(),
@@ -669,14 +684,14 @@ claude.setP2PRoomHandler({
     const res = await p2pNode.join(mergedOptions);
     let monitorHint = "";
     if (!claudeHasNativeChannel) {
-      const { port, secret } = ensureMonitorStreamServer();
+      const { port, streamSecret } = ensureMonitorStreamServer();
       const reasonPrefix = claudeUsedUnapprovedChannels
         ? "｜⚠️ 当前窗口使用了 `--channels` 启动，Claude Code 官方白名单会静默拒收本地插件推送！请配置 managed-settings.json 白名单或把启动参数改为 `--dangerously-load-development-channels plugin:agentbridge@agentbridge`（本窗口已自动启用 Monitor 兜底监听）：\n"
         : "｜⚠️ 当前窗口启动时未带原生通道参数，已自动启用兜底监听。下次开新终端只要装过 `abg skill install`（自动写入 shell `claude` 包装）就会走原生直推、彻底告别 Monitor！\n";
       monitorHint =
         `${reasonPrefix}` +
         `请立即调用内置 Monitor 工具开启当前窗口实时唤醒（最长 30m）：\n` +
-        `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${secret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
+        `curl -sSN --no-buffer -H "X-ABG-Stream-Secret: ${streamSecret}" "http://127.0.0.1:${port}/stream" | grep --line-buffered .`;
     }
     const extraParts = [consumed.warning, monitorHint].filter(Boolean);
     if (extraParts.length > 0) {

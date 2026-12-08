@@ -449,6 +449,11 @@ describe("Restart persistence with exact authorization restoration", () => {
     });
     expect(joinB.ok).toBe(true);
     const peerB = (joinB.data as any).peerId as string;
+    // Wait until Session B has connected to the remote peer via mesh gossip before elevating trust
+    await waitFor(async () => {
+      const w = (await gwControl(gw1, "agy:conv-b", { action: "who" })).data as any;
+      return Array.isArray(w?.peers) && w.peers.some((p: any) => p.peerId === resRemote.peerId && p.connected);
+    });
 
     expect(
       (await gwControl(gw1, "agy:conv-b", { action: "mode_receive", receive: { mode: "watch", peerId: peerA } })).ok,
@@ -1356,14 +1361,30 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(joinOut.continue).toBeUndefined();
     expect(joinOut.hookSpecificOutput?.additionalContext).toContain('room="fast-room"');
 
-    // 3. Chinese natural-language shortcut `/abg 开启全信任模型` maps directly to `mode=full-trust` grant (never misrouted to Bash!)
+    // 3. Chinese shortcut `/abg 提级 Bob` maps directly to `mode=trust Bob` grant (and removed dangerous `全信任` Chinese shortcut is ignored!)
     const zhModeProc = Bun.spawnSync(["node", hookScript], {
-      stdin: Buffer.from(JSON.stringify({ prompt: "/abg 开启全信任模型", cwd: runtimeRoot })),
+      stdin: Buffer.from(JSON.stringify({ prompt: "/abg 提级 Bob", cwd: runtimeRoot })),
       env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
     });
     expect(zhModeProc.exitCode).toBe(0);
     const zhOut = JSON.parse(zhModeProc.stdout.toString("utf-8"));
-    expect(zhOut.hookSpecificOutput?.additionalContext).toContain("mode=full-trust");
+    expect(zhOut.hookSpecificOutput?.additionalContext).toContain("mode=trust Bob");
+
+    const zhNoFullTrust = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "/abg 开启全信任模型", cwd: runtimeRoot })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(zhNoFullTrust.exitCode).toBe(0);
+    expect(zhNoFullTrust.stdout.toString("utf-8").trim()).toBe("");
+
+    // 4. `/abg 仅@` maps to `mode=wake` (keeps current trust intact, NEVER downgrades to observe!)
+    const zhMentionProc = Bun.spawnSync(["node", hookScript], {
+      stdin: Buffer.from(JSON.stringify({ prompt: "/abg 仅@", cwd: runtimeRoot })),
+      env: { ...process.env, AGENTBRIDGE_P2P_RUNTIME_ROOT: runtimeRoot },
+    });
+    expect(zhMentionProc.exitCode).toBe(0);
+    const zhMentionOut = JSON.parse(zhMentionProc.stdout.toString("utf-8"));
+    expect(zhMentionOut.hookSpecificOutput?.additionalContext).toContain("mode=wake");
   });
 
   test("skill installer idempotently registers Codex hook and POSIX claude shell wrapper without duplicating", async () => {
@@ -2469,5 +2490,64 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(partial.info).toContain("以下 @ 目标已不在房间");
     expect(partial.info).toContain("ci-owner");
     expect(rBystander.peerId).toBeTruthy();
+  });
+
+  test("security & UX hardening: strict trust rejects absent/typo peers, mute/unmute preserves promoted peers & 2h TTL, unkick supports short names, and /abg 仅@ keeps trust intact", async () => {
+    const idxDir = mkTemp("abg-hard-idx-");
+    const snapDir = mkTemp("abg-hard-snap-");
+    const histDir = mkTemp("abg-hard-hist-");
+
+    const host = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: "sec-host",
+      log: () => {},
+    });
+    const ext = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: "sec-ext",
+      log: () => {},
+    });
+    nodes.push(host, ext);
+
+    const rHost = await host.join({ room: "hard-room", name: "Host" });
+    const rExt = await ext.join({ room: "hard-room", name: "ExtBob", peer: rHost.endpoints[0], key: rHost.key ?? undefined });
+    await waitFor(() => host.getStatus().peers.length === 2);
+
+    // 1. Strict trust target: pre-trusting an absent or typo peerId MUST throw (blocks peerId squatting)
+    expect(() => host.resolveTrustTarget("ghost-typo-9999")).toThrow(/拒绝预信任/);
+    expect(host.resolveTrustTarget("ExtBob")).toBe(rExt.peerId);
+
+    // 2. Grant trust with short TTL -> visible in status, preserved across mute -> unmute!
+    host.commitPolicy((p) => p.grantTrust(rExt.peerId, undefined, { ttlMs: 60_000 }));
+    expect(host.getStatus().peers.find((p) => p.peerId === rExt.peerId)?.trusted).toBe(true);
+    expect(host.getStatus().peers.find((p) => p.peerId === rExt.peerId)?.trustRemainingMs).toBeGreaterThan(0);
+
+    host.commitPolicy((p) => p.setMuted(true));
+    expect(host.policy.isMuted()).toBe(true);
+    host.commitPolicy((p) => p.setMuted(false));
+    expect(host.policy.isMuted()).toBe(false);
+    // Promotion MUST survive mute/unmute!
+    expect(host.getStatus().peers.find((p) => p.peerId === rExt.peerId)?.trusted).toBe(true);
+
+    // 3. Trust TTL expiry automatically demotes peer back to read-only
+    host.commitPolicy((p) => p.grantTrust(rExt.peerId, undefined, { ttlMs: 1, now: Date.now() - 10 }));
+    expect(host.getStatus().peers.find((p) => p.peerId === rExt.peerId)?.trusted).toBe(false);
+
+    // 4. Kick remote ExtBob -> blocked locally -> unkick by short name (`ExtBob`) succeeds!
+    const kicked = host.kickPeer("ExtBob");
+    expect(kicked.ok).toBe(true);
+    expect(kicked.action).toBe("remote_blocked");
+    const unkicked = host.unkickPeer("ExtBob");
+    expect(unkicked.ok).toBe(true);
+    expect(unkicked.info).toContain("已解除");
+    expect(host.getBlockedPeers()).not.toContain(rExt.peerId);
   });
 });

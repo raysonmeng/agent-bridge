@@ -791,14 +791,28 @@ function formatInboxItemLine(item, selfPeerId) {
 class SessionPolicy {
   mode = "local-trust";
   wakeScope = "mention-only";
+  muted = false;
   watchedPeers = new Set;
   trustedPeers = new Set;
+  trustedPeerExpiries = new Map;
   inbox = [];
   inboxMaxItems = DEFAULT_INBOX_MAX_ITEMS;
   droppedOverflow = 0;
   wakeTimestamps = new Map;
   getMode() {
+    return this.muted ? "silent" : this.mode;
+  }
+  getUnderlyingMode() {
     return this.mode;
+  }
+  isMuted() {
+    return this.muted || this.mode === "silent";
+  }
+  setMuted(muted) {
+    this.muted = muted;
+    if (!muted && this.mode === "silent") {
+      this.mode = "local-trust";
+    }
   }
   getWakeScope() {
     return this.wakeScope;
@@ -806,8 +820,39 @@ class SessionPolicy {
   setWakeScope(scope) {
     this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
   }
-  getTrustedPeers() {
+  pruneExpiredTrusts(now = Date.now()) {
+    for (const [peerId, expiresAt] of [...this.trustedPeerExpiries.entries()]) {
+      if (expiresAt > 0 && now >= expiresAt) {
+        this.trustedPeerExpiries.delete(peerId);
+        this.trustedPeers.delete(peerId);
+      }
+    }
+    if (this.mode === "trust" && this.trustedPeers.size === 0) {
+      this.mode = this.watchedPeers.size > 0 ? "watch" : "local-trust";
+    }
+  }
+  getTrustedPeers(now = Date.now()) {
+    this.pruneExpiredTrusts(now);
     return [...this.trustedPeers];
+  }
+  getTrustedPeerExpiries(now = Date.now()) {
+    this.pruneExpiredTrusts(now);
+    const out = {};
+    for (const [pid, exp] of this.trustedPeerExpiries) {
+      if (this.trustedPeers.has(pid) && exp > now) {
+        out[pid] = exp;
+      }
+    }
+    return out;
+  }
+  getTrustRemainingMs(peerId, now = Date.now()) {
+    this.pruneExpiredTrusts(now);
+    if (!this.trustedPeers.has(peerId))
+      return null;
+    const exp = this.trustedPeerExpiries.get(peerId);
+    if (!exp)
+      return null;
+    return Math.max(0, exp - now);
   }
   getWatchedPeers() {
     return [...this.watchedPeers];
@@ -831,23 +876,37 @@ class SessionPolicy {
     return this.inboxMaxItems;
   }
   snapshot() {
+    const trustedPeers = this.getTrustedPeers();
+    const expiries = this.getTrustedPeerExpiries();
     return {
-      mode: this.mode,
+      mode: this.getMode(),
       wakeScope: this.wakeScope,
+      ...this.muted ? { muted: true } : {},
       watchedPeers: this.getWatchedPeers(),
-      trustedPeers: this.getTrustedPeers(),
+      trustedPeers,
+      ...Object.keys(expiries).length > 0 ? { trustedPeerExpiries: expiries } : {},
       inboxCount: this.inbox.length,
       inboxMaxItems: this.inboxMaxItems
     };
   }
-  setLocalTrust(wakeScope) {
-    this.trustedPeers.clear();
+  setLocalTrust(wakeScope, opts = {}) {
+    this.muted = false;
+    if (opts.clearTrusted) {
+      this.trustedPeers.clear();
+      this.trustedPeerExpiries.clear();
+    }
     this.watchedPeers.clear();
     this.mode = "local-trust";
-    this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+    if (wakeScope) {
+      this.wakeScope = wakeScope === "all" ? "all" : "mention-only";
+    } else {
+      this.wakeScope = "mention-only";
+    }
   }
   setObserve(peers, wakeScope) {
+    this.muted = false;
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
     if (wakeScope) {
       this.setWakeScope(wakeScope);
@@ -866,16 +925,18 @@ class SessionPolicy {
     this.mode = "observe";
   }
   setSilent() {
+    this.muted = true;
     this.mode = "silent";
-    this.trustedPeers.clear();
-    this.watchedPeers.clear();
   }
   setMention() {
+    this.muted = false;
     this.mode = "mention";
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
   }
   watchPeer(peerId, wakeScope) {
+    this.muted = false;
     const clean = sanitizeInline(peerId, 120);
     if (!clean)
       throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
@@ -901,6 +962,15 @@ class SessionPolicy {
       case "silent":
         this.setSilent();
         return;
+      case "mute":
+        this.setMuted(true);
+        return;
+      case "unmute":
+        this.setMuted(false);
+        return;
+      case "wake":
+        this.setWakeScope(action.wakeScope);
+        return;
       case "mention":
         this.setMention();
         return;
@@ -918,11 +988,18 @@ class SessionPolicy {
         return;
     }
   }
-  grantTrust(peerId, wakeScope) {
+  grantTrust(peerId, wakeScope, opts = {}) {
+    this.muted = false;
     const clean = sanitizeInline(peerId, 120);
     if (!clean)
       throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
     this.trustedPeers.add(clean);
+    const ttlMs = opts.ttlMs !== undefined ? opts.ttlMs : DEFAULT_PEER_TRUST_TTL_MS;
+    if (ttlMs > 0) {
+      this.trustedPeerExpiries.set(clean, (opts.now ?? Date.now()) + ttlMs);
+    } else {
+      this.trustedPeerExpiries.delete(clean);
+    }
     if (wakeScope) {
       this.setWakeScope(wakeScope);
     } else if (this.mode === "silent" || this.mode === "mention") {
@@ -933,6 +1010,7 @@ class SessionPolicy {
     }
   }
   revokeTrust(peerId) {
+    this.trustedPeerExpiries.delete(peerId);
     const removed = this.trustedPeers.delete(peerId);
     if (this.mode === "trust" && this.trustedPeers.size === 0) {
       this.mode = this.watchedPeers.size > 0 ? "watch" : "local-trust";
@@ -940,6 +1018,7 @@ class SessionPolicy {
     return removed;
   }
   setFullTrust(wakeScope) {
+    this.muted = false;
     const prevMode = this.mode;
     this.mode = "full-trust";
     if (wakeScope) {
@@ -949,12 +1028,10 @@ class SessionPolicy {
     }
   }
   isPeerTrusted(peerId, opts = {}) {
+    this.pruneExpiredTrusts(opts.now);
     if (this.mode === "full-trust")
       return true;
-    if (this.mode === "local-trust") {
-      return Boolean(opts.isVerifiedLocal || opts.isPairedMachine || this.trustedPeers.has(peerId));
-    }
-    if (this.mode === "trust") {
+    if (this.mode === "local-trust" || this.mode === "trust") {
       return Boolean(opts.isVerifiedLocal || opts.isPairedMachine || this.trustedPeers.has(peerId));
     }
     return false;
@@ -998,6 +1075,7 @@ class SessionPolicy {
   }
   restoreState(state) {
     this.mode = state.mode;
+    this.muted = state.muted === true || state.mode === "silent";
     this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
@@ -1009,10 +1087,19 @@ class SessionPolicy {
         this.watchedPeers.add(clean);
     }
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
+    const now = Date.now();
     for (const p of state.trustedPeers ?? []) {
       const clean = sanitizeInline(p, 120);
-      if (clean)
-        this.trustedPeers.add(clean);
+      if (!clean)
+        continue;
+      const exp = state.trustedPeerExpiries?.[clean];
+      if (typeof exp === "number" && Number.isFinite(exp)) {
+        if (exp <= now)
+          continue;
+        this.trustedPeerExpiries.set(clean, exp);
+      }
+      this.trustedPeers.add(clean);
     }
     this.inbox.length = 0;
     for (const item of (state.inbox ?? []).slice(-this.inboxMaxItems)) {
@@ -1052,7 +1139,7 @@ class SessionPolicy {
     };
   }
   evaluateSystemNotice(payload, now = Date.now(), opts = {}) {
-    const eligible = this.mode !== "silent" && (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
+    const eligible = !this.isMuted() && (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
     const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromName = sanitizeInline(payload.originName, 40);
@@ -1086,7 +1173,7 @@ class SessionPolicy {
     const isAddressedToMe = isDmToMe || isDirectMention || isAtAll;
     const mentionOnly = this.wakeScope === "mention-only";
     let shouldWake = false;
-    if (this.mode === "silent") {
+    if (this.isMuted()) {
       shouldWake = false;
     } else if (isSystem) {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
@@ -1195,9 +1282,10 @@ function formatModeSummary(policy) {
       return `observe\uFF08\u8F6C\u8FF0\u4E0D\u6267\u884C\xB7${scopeTag}\uFF1A${snap.wakeScope === "mention-only" ? "\u4EC5 @\u4F60/@\u6240\u6709\u4EBA/\u79C1\u4FE1 \u63A8\u9001\u8F6C\u8FF0\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox" : "\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B"}\uFF1B\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
   }
 }
-var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]", P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]", P2P_SYSTEM_MARKER = "\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4]", DEFAULT_INBOX_MAX_ITEMS = 100, MIN_INBOX_MAX_ITEMS = 10, MAX_INBOX_MAX_ITEMS = 1000, MAX_BODY_CHARS = 4000, UNTRUSTED_WAKE_WINDOW_MS = 1e4, UNTRUSTED_WAKE_MAX_PER_WINDOW = 8;
+var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]", P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]", P2P_SYSTEM_MARKER = "\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4]", DEFAULT_INBOX_MAX_ITEMS = 100, MIN_INBOX_MAX_ITEMS = 10, MAX_INBOX_MAX_ITEMS = 1000, MAX_BODY_CHARS = 4000, UNTRUSTED_WAKE_WINDOW_MS = 1e4, UNTRUSTED_WAKE_MAX_PER_WINDOW = 8, DEFAULT_PEER_TRUST_TTL_MS;
 var init_session_policy = __esm(() => {
   init_protocol();
+  DEFAULT_PEER_TRUST_TTL_MS = 2 * 60 * 60 * 1000;
 });
 
 // src/p2p/mode-grant.ts
@@ -3437,10 +3525,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("9c488ba", "source"),
+    commit: defineString("b22ce20", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("72deb2434652", "source")
+    codeHash: defineString("23d0f5c6ff16", "source")
   });
 });
 
@@ -3509,8 +3597,12 @@ function parseSnapshotRaw(raw, expectedKey) {
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
+      ...raw.policy?.muted === true ? { muted: true } : {},
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
       trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
+      ...raw.policy?.trustedPeerExpiries && typeof raw.policy.trustedPeerExpiries === "object" ? {
+        trustedPeerExpiries: Object.fromEntries(Object.entries(raw.policy.trustedPeerExpiries).filter(([k, v]) => typeof k === "string" && typeof v === "number" && Number.isFinite(v)))
+      } : {},
       ...typeof raw.policy?.inboxMaxItems === "number" && Number.isFinite(raw.policy.inboxMaxItems) ? { inboxMaxItems: Math.max(10, Math.min(1000, Math.floor(raw.policy.inboxMaxItems))) } : {}
     },
     inbox: Array.isArray(raw.inbox) ? raw.inbox.slice(-1000) : [],
@@ -3610,15 +3702,176 @@ var init_room_snapshot = __esm(() => {
   DEFAULT_SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 });
 
+// src/p2p/machine-trust.ts
+import { createHash as createHash3, createPrivateKey as createPrivateKey2, createPublicKey as createPublicKey2, generateKeyPairSync as generateKeyPairSync2, sign as cryptoSign2, verify as cryptoVerify2 } from "crypto";
+import { chmodSync as chmodSync4, existsSync as existsSync12, mkdirSync as mkdirSync8, readFileSync as readFileSync6 } from "fs";
+import { hostname as hostname2 } from "os";
+import { join as join12 } from "path";
+function defaultMachineDir() {
+  const override = process.env.AGENTBRIDGE_P2P_MACHINE_DIR?.trim();
+  if (override)
+    return override;
+  return StateDirResolver.platformBaseDir();
+}
+function machineIdentityPath(dir = defaultMachineDir()) {
+  return join12(dir, "machine-identity.json");
+}
+function trustedMachinesPath(dir = defaultMachineDir()) {
+  return join12(dir, "trusted-machines.json");
+}
+function deriveMachineId(publicKeyBase64) {
+  const hash = createHash3("sha256").update(publicKeyBase64).digest("hex").slice(0, 12);
+  return `m-${hash}`;
+}
+function ensureMachineIdentity(dir = defaultMachineDir()) {
+  const file = machineIdentityPath(dir);
+  if (existsSync12(file)) {
+    try {
+      const raw = JSON.parse(readFileSync6(file, "utf-8"));
+      if (raw && typeof raw.publicKey === "string" && raw.publicKey.length > 0 && typeof raw.privateKey === "string" && raw.privateKey.length > 0) {
+        return {
+          version: 1,
+          machineId: typeof raw.machineId === "string" && raw.machineId ? raw.machineId : deriveMachineId(raw.publicKey),
+          label: sanitizeInline(raw.label ?? hostname2(), 48) || "machine",
+          publicKey: raw.publicKey,
+          privateKey: raw.privateKey,
+          createdAt: typeof raw.createdAt === "number" ? raw.createdAt : Date.now()
+        };
+      }
+    } catch {}
+  }
+  mkdirSync8(dir, { recursive: true, mode: 448 });
+  try {
+    chmodSync4(dir, 448);
+  } catch {}
+  const { publicKey, privateKey } = generateKeyPairSync2("ed25519");
+  const pubB64 = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const privB64 = privateKey.export({ type: "pkcs8", format: "der" }).toString("base64");
+  const identity = {
+    version: 1,
+    machineId: deriveMachineId(pubB64),
+    label: sanitizeInline(hostname2(), 48) || "machine",
+    publicKey: pubB64,
+    privateKey: privB64,
+    createdAt: Date.now()
+  };
+  atomicWriteJson(file, identity, { mode: 384, fsync: true });
+  try {
+    chmodSync4(file, 384);
+  } catch {}
+  return identity;
+}
+function formatMachinePairingCard(id) {
+  const safeLabel = id.label.replace(/[:\s]+/g, "-").slice(0, 40) || id.machineId;
+  return `abg-machine:v1:${safeLabel}:${id.publicKey}`;
+}
+function parseMachinePairingCard(raw) {
+  const clean = String(raw ?? "").trim();
+  const m = /^abg-machine:v1:([^:\s]+):([A-Za-z0-9+/=]{32,256})$/.exec(clean);
+  if (!m) {
+    throw new Error("\u65E0\u6548\u7684\u673A\u5668\u914D\u5BF9\u5361\u7247\u683C\u5F0F\uFF08\u8BF7\u5728\u76EE\u6807\u673A\u5668\u8FD0\u884C `abg machine id` \u590D\u5236 `abg-machine:v1:...`\uFF09");
+  }
+  const label = sanitizeInline(m[1], 48) || "machine";
+  const publicKey = m[2];
+  try {
+    const pubDer = Buffer.from(publicKey, "base64");
+    createPublicKey2({ key: pubDer, format: "der", type: "spki" });
+  } catch {
+    throw new Error("\u673A\u5668\u914D\u5BF9\u5361\u7247\u4E2D\u7684 Ed25519 \u516C\u94A5\u65E0\u6548");
+  }
+  return { label, publicKey, machineId: deriveMachineId(publicKey) };
+}
+function listTrustedMachines(dir = defaultMachineDir()) {
+  const file = trustedMachinesPath(dir);
+  if (!existsSync12(file))
+    return [];
+  try {
+    const raw = JSON.parse(readFileSync6(file, "utf-8"));
+    if (!raw || !Array.isArray(raw.machines))
+      return [];
+    return raw.machines.filter((e) => Boolean(e && typeof e.publicKey === "string" && e.publicKey && typeof e.machineId === "string"));
+  } catch {
+    return [];
+  }
+}
+function isTrustedMachinePublicKey(publicKeyBase64, dir = defaultMachineDir()) {
+  if (!publicKeyBase64)
+    return null;
+  const list = listTrustedMachines(dir);
+  return list.find((m) => m.publicKey === publicKeyBase64) ?? null;
+}
+function trustMachineCard(cardOrPub, opts = {}) {
+  const dir = opts.dir ?? defaultMachineDir();
+  const parsed = parseMachinePairingCard(cardOrPub);
+  const label = opts.labelOverride ? sanitizeInline(opts.labelOverride, 48) || parsed.label : parsed.label;
+  const existing = listTrustedMachines(dir).filter((m) => m.publicKey !== parsed.publicKey);
+  const entry = {
+    machineId: parsed.machineId,
+    label,
+    publicKey: parsed.publicKey,
+    trustedAt: Date.now()
+  };
+  existing.push(entry);
+  mkdirSync8(dir, { recursive: true, mode: 448 });
+  const file = trustedMachinesPath(dir);
+  atomicWriteJson(file, { version: 1, machines: existing }, { mode: 384, fsync: true });
+  return entry;
+}
+function untrustMachine(query, dir = defaultMachineDir()) {
+  const clean = String(query ?? "").trim().toLowerCase();
+  if (!clean)
+    return null;
+  const list = listTrustedMachines(dir);
+  const idx = list.findIndex((m) => m.machineId.toLowerCase() === clean || m.label.toLowerCase() === clean || m.publicKey === query.trim());
+  if (idx === -1)
+    return null;
+  const [removed] = list.splice(idx, 1);
+  const file = trustedMachinesPath(dir);
+  atomicWriteJson(file, { version: 1, machines: list }, { mode: 384, fsync: true });
+  return removed;
+}
+function machineProofTranscript(params) {
+  return Buffer.from(`abg-p2p-machine-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`, "utf-8");
+}
+function signMachineProof(params) {
+  const keyObj = createPrivateKey2({
+    key: Buffer.from(params.privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8"
+  });
+  return cryptoSign2(null, machineProofTranscript(params), keyObj).toString("base64");
+}
+function verifyMachineProof(params) {
+  if (typeof params.publicKeyBase64 !== "string" || !params.publicKeyBase64)
+    return false;
+  if (typeof params.signatureBase64 !== "string" || !params.signatureBase64)
+    return false;
+  try {
+    const pubDer = Buffer.from(params.publicKeyBase64, "base64");
+    const sig = Buffer.from(params.signatureBase64, "base64");
+    if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64)
+      return false;
+    const keyObj = createPublicKey2({ key: pubDer, format: "der", type: "spki" });
+    return cryptoVerify2(null, machineProofTranscript(params), keyObj, sig);
+  } catch {
+    return false;
+  }
+}
+var init_machine_trust = __esm(() => {
+  init_atomic_json();
+  init_state_dir();
+  init_protocol();
+});
+
 // src/cli/doctor.ts
 var exports_doctor = {};
 __export(exports_doctor, {
   runDoctor: () => runDoctor
 });
 import { execFileSync as execFileSync5 } from "child_process";
-import { existsSync as existsSync12, readFileSync as readFileSync6, statSync as statSync3 } from "fs";
+import { existsSync as existsSync13, readFileSync as readFileSync7, statSync as statSync3 } from "fs";
 import { homedir as homedir6 } from "os";
-import { join as join12 } from "path";
+import { join as join13 } from "path";
 function checkBin(cmd, args) {
   try {
     return execFileSync5(cmd, args, {
@@ -3664,7 +3917,7 @@ async function runDoctor(args = []) {
     });
   }
   const cacheDir = pluginCacheRoot();
-  checks.push(existsSync12(cacheDir) ? { name: "claude-plugin", status: "ok", detail: cacheDir } : {
+  checks.push(existsSync13(cacheDir) ? { name: "claude-plugin", status: "ok", detail: cacheDir } : {
     name: "claude-plugin",
     status: "warn",
     detail: `missing (${cacheDir})`,
@@ -3683,21 +3936,21 @@ async function runDoctor(args = []) {
   });
   const home = homedir6();
   const skillDirs = [
-    join12(home, ".agents", "skills", "abg", "SKILL.md"),
-    join12(home, ".claude", "skills", "abg", "SKILL.md"),
-    join12(home, ".codex", "skills", "abg", "SKILL.md")
+    join13(home, ".agents", "skills", "abg", "SKILL.md"),
+    join13(home, ".claude", "skills", "abg", "SKILL.md"),
+    join13(home, ".codex", "skills", "abg", "SKILL.md")
   ];
-  const installedCount = skillDirs.filter((p) => existsSync12(p)).length;
+  const installedCount = skillDirs.filter((p) => existsSync13(p)).length;
   checks.push(installedCount === skillDirs.length ? { name: "abg-skill", status: "ok", detail: `installed across ${installedCount}/${skillDirs.length} host directories` } : {
     name: "abg-skill",
     status: "warn",
     detail: `installed in ${installedCount}/${skillDirs.length} directories`,
     hint: `\u8FD0\u884C \`${cli} skill install\` \u540C\u6B65\u5168\u90E8\u5BBF\u4E3B\u6280\u80FD\u4E0E Hook`
   });
-  const codexHooks = join12(home, ".codex", "hooks.json");
+  const codexHooks = join13(home, ".codex", "hooks.json");
   let codexHookOk = false;
   try {
-    codexHookOk = existsSync12(codexHooks) && readFileSync6(codexHooks, "utf-8").includes("codex-abg-hook.mjs");
+    codexHookOk = existsSync13(codexHooks) && readFileSync7(codexHooks, "utf-8").includes("codex-abg-hook.mjs");
   } catch {}
   checks.push(codexHookOk ? { name: "codex-hook", status: "ok", detail: codexHooks } : {
     name: "codex-hook",
@@ -3705,8 +3958,14 @@ async function runDoctor(args = []) {
     detail: "not registered in ~/.codex/hooks.json",
     hint: `\u8FD0\u884C \`${cli} skill install\` \u81EA\u52A8\u6CE8\u518C $abg \u79D2\u7EA7 Hook`
   });
-  const logFile = join12(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
-  if (existsSync12(logFile)) {
+  const pairedMachines = listTrustedMachines();
+  checks.push({
+    name: "paired-machines",
+    status: "ok",
+    detail: pairedMachines.length > 0 ? `${pairedMachines.length} paired (${pairedMachines.map((m) => `${m.label}:${m.machineId}`).join(", ")})` : "0 paired remote machines (only same-machine sessions have default control trust)"
+  });
+  const logFile = join13(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
+  if (existsSync13(logFile)) {
     const sizeMb = (statSync3(logFile).size / (1024 * 1024)).toFixed(1);
     checks.push({ name: "gateway-log", status: "ok", detail: `${logFile} (${sizeMb} MB)` });
   }
@@ -3744,6 +4003,7 @@ var init_doctor = __esm(() => {
   init_gateway_service();
   init_port_router();
   init_room_snapshot();
+  init_machine_trust();
   init_state_dir();
   init_claude();
   init_plugin_cache();
@@ -3754,9 +4014,9 @@ var exports_logs = {};
 __export(exports_logs, {
   runLogs: () => runLogs
 });
-import { existsSync as existsSync13, readFileSync as readFileSync7 } from "fs";
+import { existsSync as existsSync14, readFileSync as readFileSync8 } from "fs";
 import { spawn as spawn5 } from "child_process";
-import { join as join13 } from "path";
+import { join as join14 } from "path";
 function parseLogsArgs(args) {
   let follow = false;
   let lines = DEFAULT_LINES;
@@ -3822,8 +4082,8 @@ async function runLogs(args = []) {
     process.exit(1);
     return;
   }
-  const logPath = join13(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
-  if (!existsSync13(logPath)) {
+  const logPath = join14(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
+  if (!existsSync14(logPath)) {
     console.error(`\u65E5\u5FD7\u6587\u4EF6\u5C1A\u4E0D\u5B58\u5728\uFF1A${logPath}`);
     console.error("\u63D0\u793A\uFF1A\u6267\u884C `abg p2p gateway start` \u6216\u9996\u6B21 `/abg join <\u623F\u540D>` \u540E\u4F1A\u81EA\u52A8\u751F\u6210\u3002");
     process.exit(1);
@@ -3845,7 +4105,7 @@ async function runLogs(args = []) {
     });
     return;
   }
-  const content = readFileSync7(logPath, "utf-8");
+  const content = readFileSync8(logPath, "utf-8");
   const lines = tailLines(content, opts.lines);
   if (lines.length > 0) {
     console.log(lines.join(`
@@ -3858,29 +4118,29 @@ var init_logs = __esm(() => {
 });
 
 // src/p2p/local-index.ts
-import { createHash as createHash3 } from "crypto";
-import { chmodSync as chmodSync4, closeSync as closeSync4, existsSync as existsSync14, mkdirSync as mkdirSync8, openSync as openSync5, readdirSync as readdirSync4, readFileSync as readFileSync8, unlinkSync as unlinkSync2, writeSync as writeSync2 } from "fs";
-import { join as join14 } from "path";
+import { createHash as createHash4 } from "crypto";
+import { chmodSync as chmodSync5, closeSync as closeSync4, existsSync as existsSync15, mkdirSync as mkdirSync9, openSync as openSync5, readdirSync as readdirSync4, readFileSync as readFileSync9, unlinkSync as unlinkSync2, writeSync as writeSync2 } from "fs";
+import { join as join15 } from "path";
 function defaultIndexDir() {
-  return join14(p2pRuntimeRoot(), "local-rooms");
+  return join15(p2pRuntimeRoot(), "local-rooms");
 }
 function entryFilePath(roomId, dir = defaultIndexDir()) {
-  const hash = createHash3("sha256").update(roomId).digest("hex").slice(0, 16);
-  return join14(dir, `${hash}.json`);
+  const hash = createHash4("sha256").update(roomId).digest("hex").slice(0, 16);
+  return join15(dir, `${hash}.json`);
 }
 function ensureIndexDir(dir) {
-  mkdirSync8(dir, { recursive: true, mode: 448 });
+  mkdirSync9(dir, { recursive: true, mode: 448 });
   try {
-    chmodSync4(dir, 448);
+    chmodSync5(dir, 448);
   } catch {}
 }
 function readLocalRoomEntry(roomName, indexDir = defaultIndexDir()) {
   try {
     const roomId = normalizeRoomName(roomName);
     const file = entryFilePath(roomId, indexDir);
-    if (!existsSync14(file))
+    if (!existsSync15(file))
       return null;
-    const parsed = JSON.parse(readFileSync8(file, "utf-8"));
+    const parsed = JSON.parse(readFileSync9(file, "utf-8"));
     if (parsed.roomId !== roomId || typeof parsed.peerId !== "string" || typeof parsed.loopbackUrl !== "string" || typeof parsed.pid !== "number") {
       return null;
     }
@@ -3998,7 +4258,7 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
       closeSync4(fd);
     }
     try {
-      chmodSync4(file, 384);
+      chmodSync5(file, 384);
     } catch {}
   } finally {
     if (lockFd !== null) {
@@ -4013,7 +4273,7 @@ function writeLocalRoomEntry(entry, indexDir = defaultIndexDir()) {
 }
 async function listLiveLocalRooms(opts = {}) {
   const dir = opts.indexDir ?? defaultIndexDir();
-  if (!existsSync14(dir))
+  if (!existsSync15(dir))
     return [];
   let files;
   try {
@@ -4023,7 +4283,7 @@ async function listLiveLocalRooms(opts = {}) {
   }
   const results = await Promise.all(files.map(async (f) => {
     try {
-      const parsed = JSON.parse(readFileSync8(join14(dir, f), "utf-8"));
+      const parsed = JSON.parse(readFileSync9(join15(dir, f), "utf-8"));
       if (typeof parsed.roomId !== "string" || typeof parsed.peerId !== "string" || typeof parsed.loopbackUrl !== "string" || typeof parsed.pid !== "number") {
         return null;
       }
@@ -4141,8 +4401,8 @@ var init_antigravity_transport = __esm(() => {
 
 // src/p2p/codex-queue-transport.ts
 import { execFile as execFile2, execFileSync as execFileSync6 } from "child_process";
-import { chmodSync as chmodSync5, mkdirSync as mkdirSync9, writeFileSync as writeFileSync4 } from "fs";
-import { join as join15 } from "path";
+import { chmodSync as chmodSync6, mkdirSync as mkdirSync10, writeFileSync as writeFileSync4 } from "fs";
+import { join as join16 } from "path";
 import { promisify as promisify2 } from "util";
 function isCodexDesktopHost(env = process.env) {
   const orig = env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE?.trim().toLowerCase() ?? "";
@@ -4211,15 +4471,15 @@ async function sendCodexQueueMessage(params, run = execFileAsync) {
   const file = process.platform === "win32" && bin.toLowerCase().endsWith(".cmd") ? "cmd.exe" : bin;
   const args = file === "cmd.exe" ? ["/c", bin, ...queueArgs] : queueArgs;
   try {
-    const dir = join15(p2pRuntimeRoot(), "codex-queue-recent");
-    mkdirSync9(dir, { recursive: true, mode: 448 });
+    const dir = join16(p2pRuntimeRoot(), "codex-queue-recent");
+    mkdirSync10(dir, { recursive: true, mode: 448 });
     try {
-      chmodSync5(dir, 448);
+      chmodSync6(dir, 448);
     } catch {}
-    const marker = join15(dir, `${params.threadId}.json`);
+    const marker = join16(dir, `${params.threadId}.json`);
     writeFileSync4(marker, JSON.stringify({ ts: Date.now() }), { encoding: "utf-8", mode: 384 });
     try {
-      chmodSync5(marker, 384);
+      chmodSync6(marker, 384);
     } catch {}
   } catch {}
   const { stdout } = await run(file, args, {
@@ -4241,31 +4501,31 @@ var init_codex_queue_transport = __esm(() => {
 });
 
 // src/p2p/room-history.ts
-import { createHash as createHash4 } from "crypto";
-import { chmodSync as chmodSync6, existsSync as existsSync15, mkdirSync as mkdirSync10, readFileSync as readFileSync9 } from "fs";
-import { join as join16 } from "path";
+import { createHash as createHash5 } from "crypto";
+import { chmodSync as chmodSync7, existsSync as existsSync16, mkdirSync as mkdirSync11, readFileSync as readFileSync10 } from "fs";
+import { join as join17 } from "path";
 function defaultHistoryDir() {
   const override = process.env.AGENTBRIDGE_P2P_HISTORY_DIR?.trim();
   if (override)
     return override;
-  return join16(StateDirResolver.platformBaseDir(), "p2p-history");
+  return join17(StateDirResolver.platformBaseDir(), "p2p-history");
 }
 function historyFilePath(roomId, dir = defaultHistoryDir()) {
   let norm = roomId;
   try {
     norm = normalizeRoomName(roomId);
   } catch {}
-  const hash = createHash4("sha256").update(norm).digest("hex").slice(0, 20);
+  const hash = createHash5("sha256").update(norm).digest("hex").slice(0, 20);
   const slug = norm.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "room";
-  return join16(dir, `${slug}-${hash}.json`);
+  return join17(dir, `${slug}-${hash}.json`);
 }
 function readHistoryFile(roomId, dir = defaultHistoryDir()) {
   const file = historyFilePath(roomId, dir);
-  if (!existsSync15(file)) {
+  if (!existsSync16(file)) {
     return { version: 1, roomId, updatedAt: 0, records: [] };
   }
   try {
-    const raw = JSON.parse(readFileSync9(file, "utf-8"));
+    const raw = JSON.parse(readFileSync10(file, "utf-8"));
     if (raw && Array.isArray(raw.records)) {
       return {
         version: 1,
@@ -4279,9 +4539,9 @@ function readHistoryFile(roomId, dir = defaultHistoryDir()) {
 }
 function writeHistoryFile(data, dir = defaultHistoryDir()) {
   try {
-    mkdirSync10(dir, { recursive: true, mode: 448 });
+    mkdirSync11(dir, { recursive: true, mode: 448 });
     try {
-      chmodSync6(dir, 448);
+      chmodSync7(dir, 448);
     } catch {}
     const trimmed = data.records.sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt)).slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
     const file = historyFilePath(data.roomId, dir);
@@ -4392,167 +4652,6 @@ function formatRoomHistoryText(roomId, records, total, activePeerIds) {
 }
 var MAX_HISTORY_RECORDS_PER_ROOM = 200;
 var init_room_history = __esm(() => {
-  init_atomic_json();
-  init_state_dir();
-  init_protocol();
-});
-
-// src/p2p/machine-trust.ts
-import { createHash as createHash5, createPrivateKey as createPrivateKey2, createPublicKey as createPublicKey2, generateKeyPairSync as generateKeyPairSync2, sign as cryptoSign2, verify as cryptoVerify2 } from "crypto";
-import { chmodSync as chmodSync7, existsSync as existsSync16, mkdirSync as mkdirSync11, readFileSync as readFileSync10 } from "fs";
-import { hostname as hostname2 } from "os";
-import { join as join17 } from "path";
-function defaultMachineDir() {
-  const override = process.env.AGENTBRIDGE_P2P_MACHINE_DIR?.trim();
-  if (override)
-    return override;
-  return StateDirResolver.platformBaseDir();
-}
-function machineIdentityPath(dir = defaultMachineDir()) {
-  return join17(dir, "machine-identity.json");
-}
-function trustedMachinesPath(dir = defaultMachineDir()) {
-  return join17(dir, "trusted-machines.json");
-}
-function deriveMachineId(publicKeyBase64) {
-  const hash = createHash5("sha256").update(publicKeyBase64).digest("hex").slice(0, 12);
-  return `m-${hash}`;
-}
-function ensureMachineIdentity(dir = defaultMachineDir()) {
-  const file = machineIdentityPath(dir);
-  if (existsSync16(file)) {
-    try {
-      const raw = JSON.parse(readFileSync10(file, "utf-8"));
-      if (raw && typeof raw.publicKey === "string" && raw.publicKey.length > 0 && typeof raw.privateKey === "string" && raw.privateKey.length > 0) {
-        return {
-          version: 1,
-          machineId: typeof raw.machineId === "string" && raw.machineId ? raw.machineId : deriveMachineId(raw.publicKey),
-          label: sanitizeInline(raw.label ?? hostname2(), 48) || "machine",
-          publicKey: raw.publicKey,
-          privateKey: raw.privateKey,
-          createdAt: typeof raw.createdAt === "number" ? raw.createdAt : Date.now()
-        };
-      }
-    } catch {}
-  }
-  mkdirSync11(dir, { recursive: true, mode: 448 });
-  try {
-    chmodSync7(dir, 448);
-  } catch {}
-  const { publicKey, privateKey } = generateKeyPairSync2("ed25519");
-  const pubB64 = publicKey.export({ type: "spki", format: "der" }).toString("base64");
-  const privB64 = privateKey.export({ type: "pkcs8", format: "der" }).toString("base64");
-  const identity = {
-    version: 1,
-    machineId: deriveMachineId(pubB64),
-    label: sanitizeInline(hostname2(), 48) || "machine",
-    publicKey: pubB64,
-    privateKey: privB64,
-    createdAt: Date.now()
-  };
-  atomicWriteJson(file, identity, { mode: 384, fsync: true });
-  try {
-    chmodSync7(file, 384);
-  } catch {}
-  return identity;
-}
-function formatMachinePairingCard(id) {
-  const safeLabel = id.label.replace(/[:\s]+/g, "-").slice(0, 40) || id.machineId;
-  return `abg-machine:v1:${safeLabel}:${id.publicKey}`;
-}
-function parseMachinePairingCard(raw) {
-  const clean = String(raw ?? "").trim();
-  const m = /^abg-machine:v1:([^:\s]+):([A-Za-z0-9+/=]{32,256})$/.exec(clean);
-  if (!m) {
-    throw new Error("\u65E0\u6548\u7684\u673A\u5668\u914D\u5BF9\u5361\u7247\u683C\u5F0F\uFF08\u8BF7\u5728\u76EE\u6807\u673A\u5668\u8FD0\u884C `abg machine id` \u590D\u5236 `abg-machine:v1:...`\uFF09");
-  }
-  const label = sanitizeInline(m[1], 48) || "machine";
-  const publicKey = m[2];
-  try {
-    const pubDer = Buffer.from(publicKey, "base64");
-    createPublicKey2({ key: pubDer, format: "der", type: "spki" });
-  } catch {
-    throw new Error("\u673A\u5668\u914D\u5BF9\u5361\u7247\u4E2D\u7684 Ed25519 \u516C\u94A5\u65E0\u6548");
-  }
-  return { label, publicKey, machineId: deriveMachineId(publicKey) };
-}
-function listTrustedMachines(dir = defaultMachineDir()) {
-  const file = trustedMachinesPath(dir);
-  if (!existsSync16(file))
-    return [];
-  try {
-    const raw = JSON.parse(readFileSync10(file, "utf-8"));
-    if (!raw || !Array.isArray(raw.machines))
-      return [];
-    return raw.machines.filter((e) => Boolean(e && typeof e.publicKey === "string" && e.publicKey && typeof e.machineId === "string"));
-  } catch {
-    return [];
-  }
-}
-function isTrustedMachinePublicKey(publicKeyBase64, dir = defaultMachineDir()) {
-  if (!publicKeyBase64)
-    return null;
-  const list = listTrustedMachines(dir);
-  return list.find((m) => m.publicKey === publicKeyBase64) ?? null;
-}
-function trustMachineCard(cardOrPub, opts = {}) {
-  const dir = opts.dir ?? defaultMachineDir();
-  const parsed = parseMachinePairingCard(cardOrPub);
-  const label = opts.labelOverride ? sanitizeInline(opts.labelOverride, 48) || parsed.label : parsed.label;
-  const existing = listTrustedMachines(dir).filter((m) => m.publicKey !== parsed.publicKey);
-  const entry = {
-    machineId: parsed.machineId,
-    label,
-    publicKey: parsed.publicKey,
-    trustedAt: Date.now()
-  };
-  existing.push(entry);
-  mkdirSync11(dir, { recursive: true, mode: 448 });
-  const file = trustedMachinesPath(dir);
-  atomicWriteJson(file, { version: 1, machines: existing }, { mode: 384, fsync: true });
-  return entry;
-}
-function untrustMachine(query, dir = defaultMachineDir()) {
-  const clean = String(query ?? "").trim().toLowerCase();
-  if (!clean)
-    return null;
-  const list = listTrustedMachines(dir);
-  const idx = list.findIndex((m) => m.machineId.toLowerCase() === clean || m.label.toLowerCase() === clean || m.publicKey === query.trim());
-  if (idx === -1)
-    return null;
-  const [removed] = list.splice(idx, 1);
-  const file = trustedMachinesPath(dir);
-  atomicWriteJson(file, { version: 1, machines: list }, { mode: 384, fsync: true });
-  return removed;
-}
-function machineProofTranscript(params) {
-  return Buffer.from(`abg-p2p-machine-v${P2P_PROTO_VERSION}|${params.role}|${params.roomId}|${params.clientNonce}|${params.serverNonce}|${params.peerId}`, "utf-8");
-}
-function signMachineProof(params) {
-  const keyObj = createPrivateKey2({
-    key: Buffer.from(params.privateKeyBase64, "base64"),
-    format: "der",
-    type: "pkcs8"
-  });
-  return cryptoSign2(null, machineProofTranscript(params), keyObj).toString("base64");
-}
-function verifyMachineProof(params) {
-  if (typeof params.publicKeyBase64 !== "string" || !params.publicKeyBase64)
-    return false;
-  if (typeof params.signatureBase64 !== "string" || !params.signatureBase64)
-    return false;
-  try {
-    const pubDer = Buffer.from(params.publicKeyBase64, "base64");
-    const sig = Buffer.from(params.signatureBase64, "base64");
-    if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64)
-      return false;
-    const keyObj = createPublicKey2({ key: pubDer, format: "der", type: "spki" });
-    return cryptoVerify2(null, machineProofTranscript(params), keyObj, sig);
-  } catch {
-    return false;
-  }
-}
-var init_machine_trust = __esm(() => {
   init_atomic_json();
   init_state_dir();
   init_protocol();
@@ -4749,6 +4848,18 @@ var init_p2p_room_node = __esm(() => {
       }
       return raw;
     }
+    resolveTrustTarget(query) {
+      const resolved = this.resolvePeerRef(query);
+      if (resolved === this.selfPeer?.peerId) {
+        throw new Error("\u4E0D\u80FD\u5BF9\u81EA\u5DF1\u6267\u884C\u63D0\u7EA7");
+      }
+      const isConnected = this.links.has(resolved);
+      const hasPinnedPub = this.peerPublicKeys.has(resolved);
+      if (!isConnected || !hasPinnedPub && !this.verifiedLocalPeers.has(resolved)) {
+        throw new Error(`\u62D2\u7EDD\u9884\u4FE1\u4EFB\u300C${query}\u300D\uFF1A\u4EC5\u5141\u8BB8\u5BF9\u5F53\u524D\u5728\u7EBF\u4E14\u5DF2\u5B8C\u6210\u76F4\u8FDE\u63E1\u624B\u7684\u6210\u5458\u63D0\u7EA7\uFF08\u9632\u6B62\u88AB\u4ED6\u4EBA\u62A2\u6CE8\u540C\u540D peerId \u5192\u5145\uFF09\u3002${this.describeMissingTarget(query)}`);
+      }
+      return resolved;
+    }
     touchControlActivity(now = Date.now()) {
       this.lastControlActivityAt = now;
     }
@@ -4883,10 +4994,12 @@ var init_p2p_room_node = __esm(() => {
         ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
         ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
         policy: {
-          mode: snap.mode,
+          mode: this.policy.getUnderlyingMode(),
           wakeScope: snap.wakeScope,
+          ...snap.muted ? { muted: true } : {},
           watchedPeers: snap.watchedPeers,
           trustedPeers: snap.trustedPeers,
+          ...snap.trustedPeerExpiries ? { trustedPeerExpiries: snap.trustedPeerExpiries } : {},
           inboxMaxItems: snap.inboxMaxItems
         },
         inbox: this.policy.getInbox(snap.inboxMaxItems),
@@ -5101,8 +5214,10 @@ var init_p2p_room_node = __esm(() => {
       this.policy.restoreState({
         mode: snap.policy.mode,
         wakeScope: snap.policy.wakeScope,
+        muted: snap.policy.muted,
         watchedPeers: snap.policy.watchedPeers,
         trustedPeers: snap.policy.trustedPeers,
+        trustedPeerExpiries: snap.policy.trustedPeerExpiries,
         inbox: snap.inbox,
         inboxMaxItems: snap.policy.inboxMaxItems
       });
@@ -6756,19 +6871,41 @@ var init_p2p_room_node = __esm(() => {
         info: `\u300C${targetName} (${targetPeerId})\u300D\u5C5E\u4E8E\u8FDC\u7A0B\u673A\u5668\u8282\u70B9\uFF0C\u5DF2\u5728\u672C\u673A\u65AD\u5F00\u5E76\u5C4F\u853D\uFF08\u4E0D\u4F1A\u5F71\u54CD\u5176\u8FDC\u7A0B\u7AEF\uFF0C\u9632\u6B62\u8DE8\u673A\u6076\u610F\u8E22\u4EBA\uFF1B\u5982\u9700\u6062\u590D\u8BF7\u7528 /abg unkick ${targetPeerId}\uFF09`
       };
     }
-    unkickPeer(peerId) {
+    unkickPeer(query) {
       if (!this.active || !this.roomId) {
         return { ok: false, info: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" };
       }
-      const clean = String(peerId ?? "").trim();
+      const clean = String(query ?? "").trim();
       if (!clean)
-        return { ok: false, info: "\u7F3A\u5C11 peerId" };
-      const removed = this.blockedPeers.delete(clean);
-      if (removed)
+        return { ok: false, info: "\u7F3A\u5C11 peerId \u6216\u77ED\u540D" };
+      if (this.blockedPeers.delete(clean)) {
         this.persistSnapshotNow();
+        return { ok: true, info: `\u5DF2\u89E3\u9664\u5BF9\u300C${clean}\u300D\u7684\u672C\u673A\u5C4F\u853D` };
+      }
+      const low = clean.toLowerCase();
+      const blockedList = [...this.blockedPeers];
+      const hist = readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit: 100 }).records;
+      const nameById = new Map(hist.map((r) => [r.peerId, r.displayName]));
+      const matches = blockedList.filter((pid) => {
+        const dn = nameById.get(pid) ?? "";
+        return pid.toLowerCase().includes(low) || dn.toLowerCase().includes(low);
+      });
+      if (matches.length === 1) {
+        const target = matches[0];
+        this.blockedPeers.delete(target);
+        this.persistSnapshotNow();
+        const label = nameById.get(target) ? `${nameById.get(target)} (${target})` : target;
+        return { ok: true, info: `\u5DF2\u89E3\u9664\u5BF9\u300C${label}\u300D\u7684\u672C\u673A\u5C4F\u853D` };
+      }
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          info: `\u300C${clean}\u300D\u5339\u914D\u5230\u591A\u4E2A\u5DF2\u5C4F\u853D\u6210\u5458\uFF0C\u8BF7\u5199\u66F4\u5177\u4F53\u4E00\u70B9\uFF1A${matches.join("\u3001")}`
+        };
+      }
       return {
         ok: true,
-        info: removed ? `\u5DF2\u89E3\u9664\u5BF9\u300C${clean}\u300D\u7684\u672C\u673A\u5C4F\u853D` : `\u300C${clean}\u300D\u4E0D\u5728\u672C\u673A\u5C4F\u853D\u5217\u8868\u4E2D`
+        info: `\u300C${clean}\u300D\u4E0D\u5728\u672C\u673A\u5C4F\u853D\u5217\u8868\u4E2D${blockedList.length > 0 ? `\uFF08\u5F53\u524D\u5DF2\u5C4F\u853D\uFF1A${blockedList.join("\u3001")}\uFF09` : ""}`
       };
     }
     getBlockedPeers() {
@@ -6898,6 +7035,7 @@ var init_p2p_room_node = __esm(() => {
       if (remaining <= 0) {
         this.reconnecting.delete(entry.peer.peerId);
         this.offlinePeers.add(entry.peer.peerId);
+        this.policy.revokeTrust(entry.peer.peerId);
         if (this.roomId) {
           recordRoomLeave({
             roomId: this.roomId,
@@ -6906,6 +7044,25 @@ var init_p2p_room_node = __esm(() => {
             agentType: entry.peer.agentType,
             reason: "timeout"
           }, this.opts.historyDir);
+          const lastInteract = this.recentInteractions.get(entry.peer.peerId);
+          this.recentInteractions.delete(entry.peer.peerId);
+          const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
+          if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && !this.policy.isMuted()) {
+            const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
+            const notice = {
+              messageId: randomUUID2(),
+              roomId: this.roomId,
+              originPeerId: entry.peer.peerId,
+              originName: entry.peer.displayName,
+              originAgentType: entry.peer.agentType,
+              text: noticeText,
+              ts: Date.now(),
+              trusted: false,
+              shouldWake: true,
+              renderedText: `\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(entry.peer.displayName, 40)} (${sanitizeInline(entry.peer.peerId, 60)})\uFF1A\u300C${noticeText}\u300D\uFF08\u65E0\u9700\u56DE\u590D\uFF09`
+            };
+            this.emit("systemNotice", notice);
+          }
         }
         if (this.links.size === 0 && this.reconnecting.size === 0 && this.outbox.length > 0) {
           this.outbox.length = 0;
@@ -7019,6 +7176,7 @@ var init_p2p_room_node = __esm(() => {
         const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(p.peerId) : undefined;
         const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
         const isPaired = Boolean(pairedEntry);
+        const trustRemainingMs = this.policy.getTrustRemainingMs(p.peerId);
         return {
           ...p,
           connected: isSelf || this.links.has(p.peerId),
@@ -7026,6 +7184,7 @@ var init_p2p_room_node = __esm(() => {
           offline: this.offlinePeers.has(p.peerId),
           local: isLocal,
           ...isPaired ? { pairedMachine: true, pairedMachineLabel: pairedEntry.label } : {},
+          ...trustRemainingMs !== null ? { trustRemainingMs } : {},
           watched: watched.has(p.peerId),
           trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal, isPairedMachine: isPaired })
         };
@@ -8320,7 +8479,7 @@ ${replyHint}`;
           } else if (body.grant === "trust") {
             if (!body.peerId)
               return Response.json({ ok: false, error: "\u7F3A\u5C11\u8981\u4FE1\u4EFB\u7684 peerId" }, { status: 400 });
-            const resolvedPeer = node.resolvePeerRef(body.peerId);
+            const resolvedPeer = node.resolveTrustTarget(body.peerId);
             node.commitPolicy((p) => p.grantTrust(resolvedPeer, body.wakeScope));
           } else if (body.grant === "untrust") {
             if (!body.peerId)
@@ -8824,6 +8983,17 @@ function formatStatusText(s) {
     `\u6388\u6743\u6A21\u5F0F\uFF1A${s.policy.mode}${extra.length ? ` \xB7 ${extra.join(" \xB7 ")}` : ""}`,
     `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`
   ];
+  const formatTrustRemaining = (ms) => {
+    if (!ms || ms <= 0)
+      return "";
+    const mins = Math.max(1, Math.ceil(ms / 60000));
+    if (mins >= 60) {
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return m > 0 ? `\u5269\u4F59${h}h${m}m` : `\u5269\u4F59${h}h`;
+    }
+    return `\u5269\u4F59${mins}m`;
+  };
   for (const p of s.peers) {
     const tags = [p.agentType];
     if (p.peerId === s.peerId)
@@ -8840,12 +9010,14 @@ function formatStatusText(s) {
       tags.push("\u79BB\u7EBF");
     else if (!p.connected)
       tags.push("\u7ECF\u4E2D\u7EE7");
-    if (p.trusted)
-      tags.push("\u534F\u4F5C\u2705");
-    else if (p.watched)
+    if (p.trusted) {
+      const ttl = formatTrustRemaining(p.trustRemainingMs);
+      tags.push(ttl ? `\u534F\u4F5C\u2705(\u4E34\u65F6\u63D0\u7EA7\xB7${ttl})` : "\u534F\u4F5C\u2705");
+    } else if (p.watched) {
       tags.push("\u5B9A\u5411\u63A5\u6536\uD83D\uDC41\uFE0F");
-    else if (p.peerId !== s.peerId)
+    } else if (p.peerId !== s.peerId) {
       tags.push("\u53EA\u8BFB\u95EE\u8BE2\uD83D\uDCAC");
+    }
     if (p.modeTag)
       tags.push(`\u6A21\u5F0F:${p.modeTag}`);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`);
@@ -9039,6 +9211,10 @@ async function executeJoinSubcommand(params) {
   }
   if (r.peers && r.peers.length > 0) {
     console.log(`\u5728\u7EBF\u6210\u5458\uFF08${r.peers.length}\uFF09\uFF1A${r.peers.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001")}`);
+  }
+  if (r.discoveredLocal) {
+    console.log(`\uFF08\u5982\u9700\u9080\u8BF7\u8FDC\u7A0B\u673A\u5668\u52A0\u5165\uFF0C\u8BF7\u8FD0\u884C \`abg invite\` \u6253\u5370\u8DE8\u673A\u9080\u8BF7\u5361\uFF09`);
+    return;
   }
   console.log("");
   console.log(formatInviteCardText({
@@ -9497,6 +9673,51 @@ async function runP2P(rawArgs) {
     if (!sessionFlag && !pairFlag && detectEligibleCodexQueueThread(process.env)) {
       console.log("\u26A1\uFF08\u5DF2\u7ED1\u5B9A\u539F\u751F\u81EA\u52A8\u5524\u9192\uFF0C\u5BF9\u65B9\u56DE\u590D\u4F1A\u81EA\u52A8\u63A8\u5165\u672C\u7A97\u53E3\uFF0C\u8BF7\u76F4\u63A5\u7ED3\u675F\u672C\u8F6E\u3001\u4E0D\u8981\u518D\u8C03\u7528 p2p wait\uFF09");
     }
+    return;
+  }
+  if (sub === "mute" || sub === "unmute") {
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "mode_receive",
+      receive: { mode: sub }
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok)
+        process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`\u274C ${resp.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(sub === "mute" ? "\u2705 \u5DF2\u5F00\u542F\u514D\u6253\u6270\uFF08\u6D88\u606F\u9759\u9ED8\u6536\u8FDB inbox\uFF0C\u4FDD\u7559\u5DF2\u6709\u63D0\u7EA7\u540D\u5355\uFF09" : `\u2705 \u5DF2\u6062\u590D\uFF1A${resp.data?.summary ?? "local-trust"}`);
+    return;
+  }
+  if (sub === "wake") {
+    const scopeArg = (rest[1] ?? "").toLowerCase();
+    const wakeScope = scopeArg === "all" || scopeArg === "\u5168\u76D8" ? "all" : scopeArg === "mention" || scopeArg === "mention-only" || scopeArg === "\u4EC5@" ? "mention-only" : null;
+    if (!wakeScope) {
+      console.error("\u7528\u6CD5\uFF1Aabg p2p wake <mention | all>");
+      process.exitCode = 1;
+      return;
+    }
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "mode_receive",
+      receive: { mode: "wake", wakeScope }
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok)
+        process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`\u274C ${resp.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`\u2705 \u5524\u9192\u8303\u56F4\u5DF2\u66F4\u65B0\u4E3A\u300C${wakeScope === "all" ? "\u5168\u76D8\u5E7F\u64AD" : "\u4EC5@\u4F60/\u79C1\u4FE1"}\u300D\uFF08\u4E0D\u6539\u53D8\u4FE1\u4EFB\u5173\u7CFB\uFF09`);
     return;
   }
   if (sub === "mode") {
@@ -10333,12 +10554,14 @@ var exports_machine = {};
 __export(exports_machine, {
   runMachine: () => runMachine
 });
+import { rmSync as rmSync8 } from "fs";
 function printMachineUsage() {
-  console.log(`\u7528\u6CD5\uFF08\u8DE8\u673A\u957F\u671F\u7ED1\u5B9A / \u7B97\u529B\u8C03\u5EA6\u6388\u6743\uFF09\uFF1A
-  abg machine id                          # \u67E5\u770B\u672C\u673A\u673A\u5668\u8EAB\u4EFD\u4E0E\u4E00\u6B21\u6027\u914D\u5BF9\u5361\u7247\uFF08\u53D1\u7ED9\u4F60\u7684\u53E6\u4E00\u53F0\u673A\u5668\uFF09
-  abg machine trust <\u914D\u5BF9\u5361\u7247> [--name <\u522B\u540D>]  # \u957F\u671F\u7ED1\u5B9A\u5BF9\u65B9\u673A\u5668\u4E3A[\u7ED1\u5B9A\u673A]\uFF08\u4E4B\u540E\u6240\u6709\u623F\u95F4\u81EA\u52A8\u540C\u672C\u673A\u6743\u9650\uFF09
-  abg machine list                        # \u67E5\u770B\u672C\u673A\u5DF2\u957F\u671F\u7ED1\u5B9A\u7684\u8FDC\u7A0B\u673A\u5668\u5217\u8868
-  abg machine untrust <\u673A\u5668ID|\u522B\u540D>        # \u7ACB\u5373\u89E3\u9664\u957F\u671F\u7ED1\u5B9A\uFF08\u65E0\u9700\u91CD\u542F\uFF0C\u6240\u6709\u623F\u95F4\u5373\u65F6\u964D\u56DE\u5916\u90E8\u53EA\u8BFB\uFF09`);
+  console.log(`\u7528\u6CD5\uFF08\u8DE8\u673A\u957F\u671F\u7ED1\u5B9A / \u7B97\u529B\u8C03\u5EA6\u6388\u6743 \u2014 \u5355\u5411\u751F\u6548\uFF0C\u9700\u4E92\u63A7\u8BF7\u53CC\u8FB9\u5404\u7ED1\u5B9A\u4E00\u6B21\uFF09\uFF1A
+  abg machine id                              # \u67E5\u770B\u672C\u673A\u673A\u5668\u8EAB\u4EFD\uFF08\u6307\u7EB9\uFF09\u4E0E\u914D\u5BF9\u5361\u7247
+  abg machine pair <\u914D\u5BF9\u5361\u7247> [--name <\u522B\u540D>]   # \u957F\u671F\u7ED1\u5B9A\u5BF9\u65B9\u673A\u5668\uFF08\u5141\u8BB8\u5BF9\u65B9\u8DE8\u6240\u6709\u623F\u95F4\u534F\u4F5C\u672C\u673A\uFF09
+  abg machine list                            # \u67E5\u770B\u672C\u673A\u5DF2\u957F\u671F\u7ED1\u5B9A\u7684\u8FDC\u7A0B\u673A\u5668\u5217\u8868
+  abg machine unpair <\u673A\u5668ID|\u522B\u540D>             # \u7ACB\u5373\u89E3\u9664\u957F\u671F\u7ED1\u5B9A\uFF08\u65E0\u9700\u91CD\u542F\uFF0C\u5373\u65F6\u964D\u56DE\u5916\u90E8\u53EA\u8BFB\uFF09
+  abg machine rotate                          # \u8F6E\u6362\u672C\u673A Ed25519 \u673A\u5668\u5BC6\u94A5\uFF08\u65E7\u79C1\u94A5\u7ACB\u5373\u5931\u6548\uFF0C\u9700\u91CD\u65B0\u914D\u5BF9\uFF09`);
 }
 async function runMachine(args) {
   const sub = args[0]?.toLowerCase();
@@ -10402,9 +10625,10 @@ async function runMachine(args) {
         console.log(JSON.stringify({ ok: true, data: entry }));
         return;
       }
-      console.log(`\u2705 \u5DF2\u957F\u671F\u7ED1\u5B9A\u8FDC\u7A0B\u673A\u5668\u300C${entry.label} (${entry.machineId})\u300D`);
-      console.log("   \u4E4B\u540E\u8BE5\u673A\u5668\u4E0A\u7684\u4F1A\u8BDD\u8FDB\u5165\u4EFB\u4F55\u623F\u95F4\u90FD\u4F1A\u81EA\u52A8\u8BC6\u522B\u4E3A [\u7ED1\u5B9A\u673A]\uFF0C\u4EAB\u6709\u4E0E\u672C\u673A\u4F1A\u8BDD\u540C\u7B49\u7684\u534F\u4F5C\u6267\u884C\u6743\u9650\u3002");
-      console.log(`   \u968F\u65F6\u53EF\u64A4\u9500\uFF1Aabg machine untrust ${entry.machineId}`);
+      console.log(`\u2705 \u5DF2\u957F\u671F\u7ED1\u5B9A\u8FDC\u7A0B\u673A\u5668\u300C${entry.label}\u300D\xB7 \u673A\u5668\u6307\u7EB9\uFF1A${entry.machineId}`);
+      console.log("   \u26A0\uFE0F  \u8BF7\u4E0E\u5BF9\u65B9\u8FD0\u884C `abg machine id` \u663E\u793A\u7684\u6307\u7EB9\u6838\u5BF9\u4E00\u81F4\uFF0C\u9632\u6B62\u5361\u7247\u4F20\u8F93\u4E2D\u88AB\u7BE1\u6539\uFF01");
+      console.log("   \u65B9\u5411\u8BF4\u660E\uFF1A\u672C\u6B21\u4E3A\u3010\u5355\u5411\u7ED1\u5B9A\u3011\u2014\u2014\u5141\u8BB8\u5BF9\u65B9\u673A\u5668\u5728\u9ED8\u8BA4\u5173\u7CFB\u6A21\u5F0F\u4E0B\u534F\u4F5C\u672C\u673A\uFF08\u5982\u9700\u53CC\u5411\u4E92\u63A7\uFF0C\u8BF7\u5728\u5BF9\u65B9\u673A\u5668\u4E5F\u6267\u884C `abg machine pair <\u672C\u673A\u5361\u7247>`\uFF09\u3002");
+      console.log(`   \u968F\u65F6\u53EF\u64A4\u9500\uFF1Aabg machine unpair ${entry.machineId}`);
     } catch (err) {
       if (jsonOutput)
         console.log(JSON.stringify({ ok: false, error: err?.message ?? String(err) }));
@@ -10434,6 +10658,21 @@ async function runMachine(args) {
       return;
     }
     console.log(`\u2705 \u5DF2\u89E3\u9664\u4E0E\u300C${removed.label} (${removed.machineId})\u300D\u7684\u957F\u671F\u7ED1\u5B9A\uFF0C\u6240\u6709\u623F\u95F4\u5373\u65F6\u964D\u56DE\u5916\u90E8\u53EA\u8BFB\u95EE\u8BE2\u3002`);
+    return;
+  }
+  if (sub === "rotate" || sub === "reset-key") {
+    try {
+      rmSync8(machineIdentityPath(), { force: true });
+    } catch {}
+    const next = ensureMachineIdentity();
+    const card = formatMachinePairingCard(next);
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, data: { machineId: next.machineId, label: next.label, card } }));
+      return;
+    }
+    console.log(`\uD83D\uDD04 \u5DF2\u8F6E\u6362\u672C\u673A Ed25519 \u673A\u5668\u5BC6\u94A5\uFF0C\u65B0\u6307\u7EB9\uFF1A${next.machineId}`);
+    console.log("   \u65E7\u673A\u5668\u5BC6\u94A5\u5DF2\u5931\u6548\uFF0C\u8BF7\u5C06\u4E0B\u65B9\u65B0\u5361\u7247\u91CD\u65B0\u914D\u5BF9\u7ED9\u9700\u8981\u4FE1\u4EFB\u672C\u673A\u7684\u5176\u4ED6\u673A\u5668\uFF1A");
+    console.log(card);
     return;
   }
   console.error(`\u672A\u77E5 machine \u5B50\u547D\u4EE4\uFF1A${sub}`);
@@ -10526,6 +10765,27 @@ async function main(command, restArgs) {
     case "history":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["history", ...restArgs]);
       break;
+    case "say":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["say", ...restArgs]);
+      break;
+    case "inbox":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["inbox", ...restArgs]);
+      break;
+    case "mute":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["mute", ...restArgs]);
+      break;
+    case "unmute":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["unmute", ...restArgs]);
+      break;
+    case "wake":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["wake", ...restArgs]);
+      break;
+    case "kick":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["kick", ...restArgs]);
+      break;
+    case "unkick":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["unkick", ...restArgs]);
+      break;
     case "--help":
     case "-h":
     case undefined:
@@ -10557,16 +10817,13 @@ Launchers (all backed by the single 18765 P2P kernel):
   resume [claude|codex]                       Resume the latest Claude session or Codex thread here
 
 P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
-  p2p join <room> [--key <key>|--public] [--peer <url,...>] [--name <name>]
-  p2p rooms | who | history [room] [N] | invite | current-room
-  p2p say <text> [--mention <short|id,...>] [--all] [--dm <short|id>]
-  p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
-  p2p mode [local-trust | observe [id,...] | silent] [--all | --mention-only]
-  p2p kick <short|id> [reason] | unkick <peerId>
-  p2p gateway [status | start | stop | install | uninstall]
-  p2p leave
-  p2p-grant <join ... --full-trust|--trust <id> | trust <id> | untrust <id> | full-trust | kick <id> --force | unpin <id>>
-  machine id | trust <card> | list | untrust <id>   Long-term Ed25519 pairing for your own remote machines
+  join <room> [--name <name>] [--key <key>|--public] [--peer <url,...>]
+  rooms | who | history [room] [N] | invite | say <text> | inbox
+  mute | unmute | wake <mention|all> | kick <short|id> [reason] | unkick <short|id>
+  p2p current-room | gateway [status | start | stop | install | uninstall]
+  leave
+  p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>
+  machine id | pair <card> | list | unpair <id|alias> | rotate   Cross-machine long-term pairing
 
 Setup & Diagnostics:
   init               Install global /abg skill, Claude plugin, and start 18765 P2P gateway

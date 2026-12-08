@@ -8,6 +8,7 @@ import { getLiveGateway, listGatewayRooms } from "../p2p/gateway-client";
 import { getGatewayServiceInfo } from "../p2p/gateway-service";
 import { resolveGatewayPort } from "../p2p/port-router";
 import { listAllRoomSnapshots } from "../p2p/room-snapshot";
+import { listTrustedMachines } from "../p2p/machine-trust";
 import { StateDirResolver } from "../state-dir";
 import { isAgentBridgeChannelManagedAllowed } from "./claude";
 import { pluginCacheRoot } from "./plugin-cache";
@@ -163,7 +164,18 @@ export async function runDoctor(args: string[] = []) {
         },
   );
 
-  // 5. Gateway log size
+  // 5. Paired remote machines (long-term control trust visibility)
+  const pairedMachines = listTrustedMachines();
+  checks.push({
+    name: "paired-machines",
+    status: "ok",
+    detail:
+      pairedMachines.length > 0
+        ? `${pairedMachines.length} paired (${pairedMachines.map((m) => `${m.label}:${m.machineId}`).join(", ")})`
+        : "0 paired remote machines (only same-machine sessions have default control trust)",
+  });
+
+  // 6. Gateway log size
   const logFile = join(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
   if (existsSync(logFile)) {
     const sizeMb = (statSync(logFile).size / (1024 * 1024)).toFixed(1);

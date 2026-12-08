@@ -91,6 +91,27 @@ async function main(command: string | undefined, restArgs: string[]) {
     case "history":
       await (await import("./cli/p2p")).runP2P(["history", ...restArgs]);
       break;
+    case "say":
+      await (await import("./cli/p2p")).runP2P(["say", ...restArgs]);
+      break;
+    case "inbox":
+      await (await import("./cli/p2p")).runP2P(["inbox", ...restArgs]);
+      break;
+    case "mute":
+      await (await import("./cli/p2p")).runP2P(["mute", ...restArgs]);
+      break;
+    case "unmute":
+      await (await import("./cli/p2p")).runP2P(["unmute", ...restArgs]);
+      break;
+    case "wake":
+      await (await import("./cli/p2p")).runP2P(["wake", ...restArgs]);
+      break;
+    case "kick":
+      await (await import("./cli/p2p")).runP2P(["kick", ...restArgs]);
+      break;
+    case "unkick":
+      await (await import("./cli/p2p")).runP2P(["unkick", ...restArgs]);
+      break;
     case "--help":
     case "-h":
     case undefined:
@@ -123,16 +144,13 @@ Launchers (all backed by the single 18765 P2P kernel):
   resume [claude|codex]                       Resume the latest Claude session or Codex thread here
 
 P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
-  p2p join <room> [--key <key>|--public] [--peer <url,...>] [--name <name>]
-  p2p rooms | who | history [room] [N] | invite | current-room
-  p2p say <text> [--mention <short|id,...>] [--all] [--dm <short|id>]
-  p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
-  p2p mode [local-trust | observe [id,...] | silent] [--all | --mention-only]
-  p2p kick <short|id> [reason] | unkick <peerId>
-  p2p gateway [status | start | stop | install | uninstall]
-  p2p leave
-  p2p-grant <join ... --full-trust|--trust <id> | trust <id> | untrust <id> | full-trust | kick <id> --force | unpin <id>>
-  machine id | trust <card> | list | untrust <id>   Long-term Ed25519 pairing for your own remote machines
+  join <room> [--name <name>] [--key <key>|--public] [--peer <url,...>]
+  rooms | who | history [room] [N] | invite | say <text> | inbox
+  mute | unmute | wake <mention|all> | kick <short|id> [reason] | unkick <short|id>
+  p2p current-room | gateway [status | start | stop | install | uninstall]
+  leave
+  p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>
+  machine id | pair <card> | list | unpair <id|alias> | rotate   Cross-machine long-term pairing
 
 Setup & Diagnostics:
   init               Install global /abg skill, Claude plugin, and start 18765 P2P gateway

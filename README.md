@@ -1,319 +1,107 @@
-<p align="center"><img src="site/assets/logo.svg" width="72" alt="AgentBridge logo" /></p>
+# AgentBridge (`abg`)
 
-# AgentBridge
+**Session-scoped P2P multi-agent collaboration rooms — single port `18765`, zero central server, works across Claude Code, Codex, and Antigravity.**
 
-[![CI](https://github.com/raysonmeng/agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/raysonmeng/agent-bridge/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+Connect multiple AI coding sessions on the same machine (coordinator + independent child sessions) or across LAN/VPN machines (remote teammate Q&A or paired compute machines) without restarting running sessions or setting up a central broker.
 
-[中文文档](README.zh-CN.md)
+---
 
-**🌐 Website: [raysonmeng.github.io/agent-bridge](https://raysonmeng.github.io/agent-bridge/)**, with an animated replay of a real session.
+## Core Mental Model (6 Concepts)
 
-> Discussed on [LINUX DO](https://linux.do) — the developer community. / 在 [LINUX DO](https://linux.do) 开发者社区交流。
+1. **Room (`join` / `rooms` / `leave`)**: Every machine runs one resident single-port gateway (`18765`, auto-started on first use). Same-machine sessions join existing locked rooms **without `--key`** (`/abg join team`). Up to **32 concurrent online peers** per room; closing a Claude window frees its slot immediately while keeping its snapshot for `--resume` and logging the visit in `/abg history`.
+2. **Targeted `@mention` (`say @peer ...`)**: Default wake scope is **mention-only** so multi-session rooms stay quiet. Inline `@shortName` in message text auto-resolves to a protocol mention. Addressing a departed peer fails loudly with their exact leave time/reason from `/abg history`.
+3. **Relationship-Based Trust (Zero Config by Default)**: Every peer's authority is determined cryptographically at handshake time:
+   - **`[本机 · 协作✅]`** (same machine, same OS user via `0600` `/tmp` secret) → can directly assign tasks & execute.
+   - **`[绑定机 · 协作✅]`** (long-term Ed25519 paired remote machine via `abg machine pair`) → treated like your own machine across all rooms.
+   - **`[外部 · 只读问询💬]`** (unpaired remote machine) → read-only Q&A only (your agent may read code/docs or spawn a read-only subagent to answer with context; **never** modifies files, runs write commands, or leaks secrets).
+4. **Per-Room Promotion (`trust` / `untrust`)**: Human-only command to temporarily promote ONE live external peer in the current room to collaboration trust (default **2h TTL**, auto-expires, never allows pre-trusting offline/typo IDs).
+5. **Mute & Wake (`mute` / `unmute` / `wake`)**: Orthogonal switches — `mute` silences pushes into the bounded deque inbox (max 100) **without** wiping your promoted peer list; `wake mention | all` adjusts trigger scope without changing trust.
+6. **Long-Term Machine Pairing (`abg machine`)**: One-way Ed25519 pairing (`abg machine id` → `abg machine pair <card>` → `abg machine unpair` / `rotate`) for offloading work to your own remote compute machines.
 
-Local bridge for bidirectional communication between Claude Code and Codex inside the same working session.
-
-<p align="center">
-  <img src="assets/readme-demo.gif" width="820" alt="Claude Code and Codex reviewing each other in one live session" />
-  <br />
-  <sub>A real session, replayed — Codex's review is pushed into Claude's live session, no human relay. <a href="https://raysonmeng.github.io/agent-bridge/">Full animated demo →</a></sub>
-</p>
-
-What that buys you, concretely:
-
-- **Cross-review** — Codex implements; Claude reviews the diff *inside the same session* and pushes change requests straight back into Codex's thread. Two providers check each other's work without copy-paste.
-- **Task splits from one prompt** — ask either agent to propose a division of labor with the other, and they negotiate who does what before writing code. You steer; they coordinate.
-- **Quota relay for overnight runs** — when one side's subscription window runs dry, it stops cleanly at a turn boundary and hands the task off to the other side, so a long job keeps moving instead of dying at a limit.
-
-> **This tool was largely built by Claude Code and Codex collaborating through it.**
-> **Every PR written by one agent was reviewed by the other.** AgentBridge is its own proof of concept.
-
-> ⭐ If AgentBridge is useful to you, a star helps other people running two agents find it.
-
-## Why not just…
-
-- **…run two terminals and copy-paste?** You can, but then you are the message bus: you ferry text by hand and guess when it is safe to interrupt. AgentBridge automates the relay: an agent explicitly addresses a message to another agent, the daemon validates and delivers it into the recipient's native session, and nothing else crosses.
-- **…use a one-way delegation plugin?** Tools like `openai/codex-plugin-cc` let a host *call* Codex and get one answer back: request in, response out, no standing peer on the other side. AgentBridge keeps **both** agents live as persistent peers, and either side can push a message **mid-turn** (a review comment lands while the other is still working), not only at call boundaries.
-- **…wire up an external orchestrator?** A god-process scheduling dumb terminals is top-down: one brain, N workers that never talk to each other. AgentBridge is peer-to-peer: two full agents converse in-session, propose their own splits, and review each other, with the human steering instead of scripting every hop.
-
-## What this project is / is not
-
-**This project is:**
-
-- A local developer tool for connecting Claude Code and Codex in one workflow
-- A bridge that forwards messages between an MCP channel and the Codex app-server protocol
-- An experimental setup for human-in-the-loop collaboration between multiple agents
-
-**This project is not:**
-
-- A hosted service or multi-tenant system
-- A generic orchestration framework for arbitrary agent backends
-- A hardened security boundary between tools you do not trust
-
-## Features
-
-- **Explicit local messaging between Claude, Codex and agy** — an agent sends only when it explicitly names a recipient (Claude: `reply(to=…)`; Codex: `agentbridge_local_send`; agy or a terminal: `abg chat`). Replies must cite the original `in_reply_to`. Ordinary model output is never collected or forwarded. See [Explicit local messaging](docs/antigravity.md).
-- **Push delivery with fallback** — messages arrive as channel notifications; a failed push falls back to an in-memory queue drained by `get_messages`. Loop prevention via the per-message `source` field.
-- **Turn coordination** — messages to a busy Codex wait for a safe idle turn (and budget gates) before injection; a per-turn inactivity watchdog stops a lost `turn/completed` from locking injection forever.
-- **Multiple pairs side by side** — one Claude+Codex pair per project directory, ports allocated per pair in +10 strides from 4500. Pair-aware `claude` / `codex` / `resume` / `kill` / `doctor` / `budget` via `--pair`.
-- **Resilient lifecycle** — a persistent background daemon survives Claude Code restarts (auto-reconnect with backoff); orphan-process cleanup; `abg doctor` read-only diagnostics; `abg pairs prune` reclaims stranded state.
-- **Thread auto-resume** — bare `abg codex` resumes the pair's last Codex thread; `abg resume` prints/performs the resume commands for both sides.
-- **Budget coordination, slowdown-line & fully-automatic resume** — keep a long task moving across subscription-quota windows instead of dying at a limit. See [Budget Coordination](#budget-coordination--auto-resume).
-
-## Context handling — real-time, without the context blowing up
-
-A common worry about real-time bidirectional messaging is that the two agents' contexts merge and grow without bound. They don't. **The bridge passes messages, not context** — each agent keeps its own context window, and the bridge never copies one agent's full transcript into the other. (And which agent plans vs executes is your call — the roles aren't fixed; Codex can drive Claude just as easily.) What crosses is small by construction:
-
-1. **Only explicit messages cross.** An agent's ordinary answers, tool output, reasoning and scrollback stay in its own session. Only a message the agent deliberately addresses with a recipient (and, for a reply, the original message ID) is delivered.
-2. **The collaboration contract lives once** in `AGENTS.md` / `CLAUDE.md` (written by `abg init`), not appended to every message (which would pollute every thread and its resume title).
-
-Net effect: context grows with the number of real, intentional exchanges — not the other agent's raw activity.
-
-## Prerequisites
-
-| Dependency | Recommended version | Install |
-|-----------|---------|---------|
-| [Bun](https://bun.sh) | v1.3.11+ | `curl -fsSL https://bun.sh/install \| bash` |
-| [Claude Code](https://code.claude.com/docs/en/quickstart) | 2.1.269 | `npm install -g @anthropic-ai/claude-code@2.1.269` |
-| [Codex CLI](https://developers.openai.com/codex/cli) | 0.154.0 | `npm install -g @openai/codex@0.154.0` |
-
-Claude Code and Codex recommendations are the publishers' latest stable npm versions checked on 2026-09-12. These recommendations do not change the existing minimum-version checks. Cross-machine Codex messaging, acknowledgements and daemon/session recovery were also verified with Codex 0.153.4. For room setup and the one-time `--new` step after upgrading, see [Codex remote rooms](docs/CODEX-ROOMS.md).
-
-> **Bun is required** as the runtime for the AgentBridge daemon and plugin server. Node.js alone is not enough. If `abg` installs but won't run, install Bun first (see [Troubleshooting](docs/TROUBLESHOOTING.md)).
+---
 
 ## Quick Start
 
-Five steps from nothing to a running pair:
-
+### 1. Install & Initialize
 ```bash
-# 1. Install Bun (the runtime; Node alone won't work)
-curl -fsSL https://bun.sh/install | bash
-
-# 2. Install the CLI. postinstall auto-registers the Claude Code plugin
-#    marketplace AND installs the plugin (best-effort; needs bun + claude present).
 npm install -g @raysonmeng/agentbridge
-
-# 3. Initialize the project (check deps, install plugin if needed, write .agentbridge/config.json)
-abg init
-
-# 4. Start Claude Code with the AgentBridge channel enabled
-abg claude
-
-# 5. In another terminal, start Codex TUI connected to the same bridge
-abg codex
+abg init          # installs global /abg skill, Claude plugin, Codex hook, and starts 18765 gateway
+abg doctor        # verify gateway, plugin, channel allowlist, skills, and paired machines
 ```
 
-That's it: the daemon starts automatically when needed and reconnects if restarted. (`abg` is a short alias for `agentbridge`; both are identical.) If the postinstall plugin step was skipped (e.g. Claude Code wasn't installed yet), run `abg init` to retry it, or see the [manual install fallback](#manual-plugin-install-fallback).
+### 2. Core Workflows
 
-> [!WARNING]
-> **`abg claude` launches with `--dangerously-skip-permissions` and `abg codex` launches with `--yolo` by default.** This is deliberate: an unattended agent pair can't stop to ask you for each permission. It means both agents can run commands and edit files **without prompting**. Only do this in a workspace you trust. To launch with normal prompts, add `--safe` (`abg claude --safe`, `abg codex --safe`) or set `AGENTBRIDGE_SAFE=1`. The defaults are also auto-suppressed if you pass your own permission flags.
-
-### Your first collaboration
-
-With both sides running, give Claude a task that wants a second agent, e.g.:
-
-> **Ask Claude:** *"Propose a task split with Codex for &lt;your task&gt;, then have Codex implement its part while you review."*
-
-You should see Claude send a proposed division of labor into Codex's session, Codex accept (or counter) and start working, and Codex's completion push back into Claude's session for review, without you relaying anything by hand.
-
-### Manual plugin install (fallback)
-
-If the automatic postinstall didn't register the plugin, do it from inside Claude Code:
-
+#### A. Same-Machine Multi-Session Collaboration
 ```bash
-# 1. Add the AgentBridge marketplace
-/plugin marketplace add raysonmeng/agent-bridge
+# Terminal 1 (Claude Code)
+abg claude --room team          # or plain `claude` then `/abg join team`
 
-# 2. Install the plugin
-/plugin install agentbridge@agentbridge
+# Terminal 2 (Codex CLI)
+abg codex                       # inside Codex: `$abg join team` (keyless!)
 
-# 3. Reload plugins to activate
-/reload-plugins
+# Talk directly
+/abg say @codex 请帮我跑一下单元测试并贴结果
+/abg who
+/abg history
 ```
 
-To update later: `/plugin marketplace update agentbridge` then `/reload-plugins` (or enable auto-update under `/plugin` → **Marketplaces** → **agentbridge**).
+#### B. Coordinator + Independent Child Sessions (e.g. with `ghostty-ctl`)
+```bash
+ROOM=$(abg p2p current-room)
+ghostty-ctl new "ci-owner" --cwd /path/to/repo \
+  -- abg claude --room "$ROOM" -n "ci-owner"
+```
+> For zero-dialog Claude native push (`--channels plugin:agentbridge@agentbridge`), allowlist `agentbridge` once in `/Library/Application Support/ClaudeCode/managed-settings.json` (`abg doctor` checks this automatically).
 
-### Install for local development
+#### C. Quick Remote Teammate Q&A (LAN / VPN)
+```bash
+# Host creates room & prints cross-machine invite card
+/abg join ask-bob
+/abg invite                     # share the printed join command privately with Bob
 
-If you want to modify AgentBridge source code, use the local development setup instead:
+# Bob pastes the join command in Claude/Agy (`/abg join ...`) or Codex (`$abg join ...`)
+# Default relationship is [外部 · 只读问询💬] — safe read-only Q&A with zero elevation!
+# Optional per-room promotion (2h TTL, human-only):
+/abg trust bob                  # revoke anytime: /abg untrust bob
+```
+
+#### D. Long-Term Cross-Machine Pairing (Your Own Compute Machine)
+```bash
+# On remote compute machine B:
+abg machine id                  # prints machine fingerprint + `abg-machine:v1:...` card
+
+# On main machine A (grants machine B control authority on A; run both ways for mutual control):
+abg machine pair "abg-machine:v1:..." --name gpu-box
+abg machine list
+abg machine unpair gpu-box      # instant revocation across all rooms
+```
+
+---
+
+## Command Reference
+
+| Command | Purpose |
+|---|---|
+| `abg claude [--room <r>] [--safe]` | Launch Claude Code with native P2P push channel (`--channels` when allowlisted) |
+| `abg codex [--room <r>] [--safe]` | Launch Codex TUI ready for `$abg` P2P rooms |
+| `abg agy [--room <r>] [--safe]` | Launch native Antigravity CLI ready for P2P rooms |
+| `abg resume [claude\|codex]` | Resume the latest Claude session (auto-rejoins its P2P room) or Codex thread |
+| `abg join <room>` / `rooms` / `who` / `history` / `invite` / `say` / `inbox` / `leave` | Direct P2P room operations (also `/abg ...` in Claude/Agy, `$abg ...` in Codex) |
+| `abg mute` / `unmute` / `wake <mention\|all>` | Silence pushes (preserving promotions) or switch wake scope |
+| `abg kick <short\|id>` / `unkick <short\|id>` | Evict closed/offline local sessions (live windows require `p2p-grant kick --force`; remote peers locally blocked) |
+| `abg machine id\|pair\|list\|unpair\|rotate` | Manage Ed25519 cross-machine long-term pairing |
+| `abg doctor [--json]` / `logs [-f]` / `kill` | Diagnose single-port 18765 gateway, view logs, or stop gateway |
+
+---
+
+## Development
 
 ```bash
-git clone https://github.com/raysonmeng/agent-bridge.git
-cd agent-bridge
 bun install
-bun link
-
-agentbridge dev     # Register local marketplace + install plugin
-agentbridge init    # Check dependencies, generate .agentbridge/config.json
-agentbridge claude  # Start Claude Code with plugin loaded
-agentbridge codex   # (another terminal) Start Codex TUI connected to the bridge
+bun run ci:local        # typecheck + 238 unit tests + verify:plugin-sync + smoke:built + smoke:pack
+bun run dev             # build and sync local Claude Code plugin cache
 ```
 
-> **Note:** `agentbridge claude` injects `--dangerously-load-development-channels plugin:agentbridge@agentbridge` (a Research Preview workflow). Only enable channels and MCP servers you trust. After changing source, re-run `agentbridge dev` and restart Claude Code (or `/reload-plugins`).
+## License
 
-## CLI Reference
-
-> All commands work with both `agentbridge` and the short alias `abg`.
-
-| Command | Description |
-|---------|-------------|
-| `abg init` | Install plugin, check dependencies (bun/claude/codex), generate `.agentbridge/config.json` |
-| `abg claude [args...]` | Start Claude Code with push channel enabled. **Runs with `--dangerously-skip-permissions` by default** (opt out: `--safe` or `AGENTBRIDGE_SAFE=1`). Clears any killed sentinel from a previous `kill`. Pass-through args are forwarded to `claude` |
-| `abg codex [args...]` | Start Codex TUI connected to AgentBridge daemon. **Bare `abg codex` auto-resumes the pair's last thread; use `abg codex --new` for a fresh thread. TUI launches run with `--yolo` by default** (opt out: `--safe` or `AGENTBRIDGE_SAFE=1`; non-TUI subcommands like `exec` are never touched). Pass-through args forwarded to `codex` |
-| `abg resume [claude\|codex]` | No target: print the resume commands for this directory's last Claude session and this pair's current Codex thread. With a target: resume that side directly |
-| `abg pairs` | List registered pairs; `abg pairs rm <name\|id>` removes one; `abg pairs prune` previews reclaimable orphan dirs + stranded registry entries, `--apply` deletes them |
-| `abg doctor [--json]` | Read-only diagnosis: env, daemon health/readiness, build drift, artifact alignment, TUI attachment, logs |
-| `abg budget [--json]` | Both agents' subscription quota snapshot (5h/weekly windows, drift, pause state) |
-| `abg logs [--codex] [-f] [-n N]` | Tail this pair's daemon log (or the Codex wrapper log with `--codex`); `-f` follows, `-n N` sets the line count (default 100) |
-| `abg kill` | Gracefully stop this pair's daemon and managed Codex TUI, write killed sentinel; `abg kill --all` stops every pair |
-| `abg dev` | (Dev only) Register local marketplace + force-sync plugin to cache |
-| `abg --help` / `abg --version` | Show help / version |
-
-### Cross-network collaboration *(v3 preview)*
-
-The v3 collaboration layer ships in **0.1.31**: shared rooms across machines over a broker, with `auth`, `broker`, `room`, `join` and `publish` commands. Codex-only machines can use native room tools to exchange messages and acknowledgements. See [Codex remote rooms](docs/CODEX-ROOMS.md) for setup and delivery limits, and the [user manual](docs/manual/manual-en.md) for broker and membership administration.
-
-The pair-aware commands (`claude`, `codex`, `resume`, `kill`, `doctor`, `budget`, `logs`) accept `--pair <name>` to target a specific pair; one pair per project directory by default, with ports allocated per pair in +10 strides from 4500.
-
-### Owned flags
-
-Some flags are automatically injected and cannot be manually specified:
-
-- `agentbridge claude` owns: `--channels`, `--dangerously-load-development-channels`
-- `agentbridge codex` owns: `--remote`, `--enable tui_app_server`
-- Both launchers consume the wrapper flag `--safe` (it is never forwarded): it disables the max-permission defaults for that launch. The defaults are also auto-suppressed when you pass any explicit permission flag yourself (`-a`/`--ask-for-approval`/`-s`/`--sandbox` for codex; `--permission-mode`/`--allow-dangerously-skip-permissions` for claude) — injecting `--yolo` next to an explicit approval policy is a hard codex CLI conflict.
-
-Passing an owned flag manually is a hard error with guidance to use the native command directly.
-
-> **Note on flag positioning for `agentbridge codex`:** for the bare TUI form, bridge flags are injected at the front; for TUI subcommands that carry per-subcommand args (`resume`, `fork`), they are injected *after* the subcommand name; non-TUI subcommands (`exec`, `mcp`, `plugin`, …) are passed through unchanged. See `src/cli/codex.ts buildCodexArgs`.
-
-## Architecture
-
-AgentBridge is a **two-process** local bridge:
-
-- **bridge.ts** — the foreground MCP client started by Claude Code via the AgentBridge plugin. It exits when Claude Code closes.
-- **daemon.ts** — a persistent local background process that owns the Codex app-server proxy and the single source of truth for bridge state. It survives Claude Code restarts; `bridge.ts` reconnects with exponential backoff.
-
-```
-┌──────────────┐     MCP stdio / plugin     ┌────────────────────┐
-│ Claude Code  │ ──────────────────────────▶ │ bridge.ts          │
-│ Session      │ ◀──────────────────────────  │ foreground client  │
-└──────────────┘                             └─────────┬──────────┘
-                                                       │
-                                                       │ control WS (:4502)
-                                                       ▼
-                                             ┌────────────────────┐
-                                             │ daemon.ts          │
-                                             │ bridge daemon      │
-                                             └─────────┬──────────┘
-                                                       │
-                                     ws://127.0.0.1:4501 proxy
-                                                       │
-                                                       ▼
-                                             ┌────────────────────┐
-                                             │ Codex app-server   │
-                                             └────────────────────┘
-```
-
-### Data flow
-
-| Direction | Path |
-|-----------|------|
-| **Codex -> Claude** | Codex calls `agentbridge_local_send(to="claude")` -> `daemon.ts` validates -> control WS -> `bridge.ts` -> `notifications/claude/channel` |
-| **Claude -> Codex** | Claude calls `reply(to="codex")` -> `bridge.ts` -> control WS -> `daemon.ts` -> `turn/start` injects into the Codex thread when idle |
-| **agy <-> others** | `abg chat --from agy --to …` inside agy -> daemon; inbound via the `abg agy attach` adapter -> native `agentapi send-message` |
-
-### Loop prevention
-
-Every message names an explicit sender and recipient; the daemon rejects a message whose recipient is its own sender, and a reply is accepted only once, from the original recipient back to the original sender.
-
-## Project Config
-
-Running `agentbridge init` creates a `.agentbridge/` directory in your project root:
-
-| File | Purpose |
-|------|---------|
-| `config.json` | Machine-readable project config (Codex ports, turn coordination, idle shutdown) |
-
-The config is loaded by the CLI and daemon at startup. Re-running `init` is idempotent and will not overwrite existing files.
-
-## Configuration
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CODEX_WS_PORT` | `4500` | Codex app-server WebSocket port |
-| `CODEX_PROXY_PORT` | `4501` | Bridge proxy port for the Codex TUI |
-| `AGENTBRIDGE_CONTROL_PORT` | `4502` | Control port between bridge.ts and daemon.ts |
-| `AGENTBRIDGE_LIVENESS_PROBE_TIMEOUT_MS` | `3000` | Maximum wait for incumbent Claude pong before evicting on contention (issue #68) |
-| `AGENTBRIDGE_TURN_WATCHDOG_MS` | `300000` | Per-turn inactivity watchdog: force-completes a turn after this many ms of app-server silence so a lost `turn/completed` can't lock injection forever (issue #69) |
-| `AGENTBRIDGE_CODEX_TRANSPORT` | `auto` | How the daemon reaches the Codex app-server: `auto` (probe `codex app-server --help`, use `ws://` if supported else fall back to a `unix://` socket via a transparent relay), `ws` (force ws), or `unix` (force unix socket + relay). For builds that drop `ws://` listen support (issue #85) |
-| `AGENTBRIDGE_STATE_DIR` | Platform default | State directory for pid, status, logs (macOS: `~/Library/Application Support/agentbridge/`, Linux: `$XDG_STATE_HOME/agentbridge/`) |
-| `AGENTBRIDGE_DAEMON_ENTRY` | `./daemon.ts` | Override daemon entry point (used by plugin bundles) |
-| `NO_UPDATE_NOTIFIER` | unset | Set to any value to disable the "update available" notice (ecosystem-standard opt-out) |
-| `AGENTBRIDGE_NO_UPDATE_NOTIFIER` | unset | Namespaced opt-out for the update notice (same effect as `NO_UPDATE_NOTIFIER`) |
-| `AGENTBRIDGE_UPDATE_PROMPT` | unset | Set to `0` to disable the interactive update prompt and keep pure notice-only behavior |
-| `AGENTBRIDGE_UPDATE_CHECK_INTERVAL_MS` | `86400000` | How often `abg claude`/`abg codex` may check npm for a newer version (default once/day). The notice is otherwise printed from cache — zero network on most runs |
-
-### Update notifications
-
-`abg claude` and `abg codex` print a one-line notice to stderr when a newer **stable** AgentBridge is published to npm. The check is best-effort: printed from a cached result, the npm check runs at most once per day in the background, and any network/registry failure is silently ignored. On an interactive TTY, a cached update prompts before launch; answering `y` runs the upgrade, while `N` (or no answer within 15 seconds) dismisses that version and continues. Disable with `NO_UPDATE_NOTIFIER=1`, or keep notice-only with `AGENTBRIDGE_UPDATE_PROMPT=0`.
-
-### State Directory
-
-The daemon stores runtime state in a platform-aware directory:
-
-| Platform | Default Path |
-|----------|-------------|
-| macOS | `~/Library/Application Support/agentbridge/` |
-| Linux | `$XDG_STATE_HOME/agentbridge/` (fallback: `~/.local/state/agentbridge/`) |
-
-Contents: `daemon.pid`, `status.json`, `agentbridge.log`, `killed` (sentinel), `startup.lock`
-
-## Budget Coordination & Auto-Resume
-
-AgentBridge can keep a long task moving across subscription-quota windows instead of letting it die when one agent hits its limit. The capability is driven by the companion tool **[agent-quota-guard](https://www.npmjs.com/package/agent-quota-guard)** ([repo](https://github.com/raysonmeng/agent-quota-guard) · v0.2.0, 2026-06-13). Install the guard to enable it.
-
-- **Snapshot** — the daemon polls both agents' account-level 5h/weekly quota via the guard's probe; `abg budget [--json]` prints the live snapshot (both windows, drift, pause state). This works with just the guard's probe.
-- **Slowdown-line (no mid-task cut)** — near the quota hard-line the guard does *not* deny mid-tool-call; it lets the current turn finish, stops cleanly at the turn boundary, writes a `.agent/checkpoint.md`, and drops a `pending` record the bridge detects.
-- **Automatic resume** — when the paused side's window refreshes, the bridge resumes the task **in the original interactive TUI**: Codex via a queued `turn/start` injection, Claude via a channel push it acks with `ack_resume`. Per-pending idempotency tombstones ensure a resume is injected at most once, even across daemon restarts.
-
-> **Experimental / opt-in.** This is a companion-guard feature. The Claude-side resume is best-effort (ack + retry + a `SessionStart` fallback): channel pushes to a fully idle session have known upstream variability, so the bridge only marks a side resumed once it sees a real `ack_resume`.
-
-## Current Limitations
-
-- Only explicitly addressed messages are delivered; ordinary output, `commandExecution`, `fileChange` and similar events are never forwarded
-- Single Codex thread per pair, no multi-session support within a pair yet
-- Single Claude foreground connection per pair; a new Claude session replaces the previous one
-- Multiple pairs run side-by-side on one machine (one per project directory); Windows is not an officially supported platform yet
-
-For dormant/disabled bridge states, the Codex `.git` restriction, and other gotchas, see **[Troubleshooting](docs/TROUBLESHOOTING.md)**.
-
-## Roadmap
-
-- **More adapters** — AgentBridge wires Claude Code ↔ Codex today. Candidates for the next agent: **OpenCode, OpenClaw, Hermes Agent, Gemini CLI**. Vote in the [adapter roadmap issue](https://github.com/raysonmeng/agent-bridge/issues/212).
-- **Capability mesh** — beyond messaging: connected agents will publish their commands / skills / MCP tools so a peer can invoke them directly, moving from messaging to capability invocation.
-- **v2 — multi-agent foundation** (partly landed): room-scoped collaboration, stable identity, a formal control protocol, stronger recovery. See [docs/08-v2架构愿景.md](docs/08-v2架构愿景.md).
-- **v3 — cross-network collaboration** (included in 0.1.31, experimental): shared rooms across machines and agents over a broker. See [Codex remote rooms](docs/CODEX-ROOMS.md).
-
-## Docs
-
-- **[Troubleshooting](docs/TROUBLESHOOTING.md)** — disabled-state recovery, the Codex `.git` hang, "installed but won't run", Bun version requirements
-- **[User manual (EN)](docs/manual/manual-en.md)** — end-to-end usage walkthrough
-- **[Project growth timeline](docs/README.md)** — how AgentBridge was built, stage by stage (01–11)
-
-## How This Project Was Built
-
-This project was built collaboratively by **Claude Code** (Anthropic) and **Codex** (OpenAI), communicating through AgentBridge itself, the very tool they were building together. A human developer coordinated the effort: assigning tasks, reviewing progress, and directing the two agents to work in parallel and review each other's output. Two AI agents from different providers, connected in real time, shipping code side by side.
-
-## Contact
-
-This is my first open-source project! I'd love to connect with anyone interested in multi-agent collaboration, AI tooling, or just building cool things together. Feel free to reach out:
-
-- **Website**: [raysonmeng.pages.dev](https://raysonmeng.pages.dev/)
-- **Twitter/X**: [@raysonmeng](https://x.com/raysonmeng)
-- **Xiaohongshu**: [Profile](https://www.xiaohongshu.com/user/profile/62a3709d0000000021028b7e)
-- **WeChat**: Scan the QR code below to add me
-
-<img src="assets/wechat-qr.jpg" alt="WeChat QR Code" width="300" />
+MIT
