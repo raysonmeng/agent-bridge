@@ -105,7 +105,7 @@ function readClaudeSessionTitle(cwd: string, env: NodeJS.ProcessEnv = process.en
 }
 
 function readAgyConversationHint(conversationId: string): string {
-  if (!conversationId) return "";
+  if (!conversationId || !/^[0-9a-f-]{8,64}$/i.test(conversationId)) return "";
   try {
     const brainDir = join(homedir(), ".gemini", "antigravity", "brain", conversationId);
     if (existsSync(brainDir)) {

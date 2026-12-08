@@ -517,6 +517,7 @@ export function parsePeerUrls(raw: string | string[] | undefined): string[] {
     try {
       const u = new URL(normalized);
       if (u.protocol !== "ws:" && u.protocol !== "wss:") continue;
+      if (u.username || u.password) continue;
       const canonical = u.toString().replace(/\/$/, "");
       if (!seen.has(canonical)) {
         seen.add(canonical);

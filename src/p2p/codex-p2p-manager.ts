@@ -323,17 +323,19 @@ export class CodexP2PManager {
       } else if (grant.action === "mention") {
         policy.setMention();
       } else if (grant.action === "observe") {
-        policy.setObserve();
+        policy.setObserve(grant.peers, grant.wakeScope);
+      } else if (grant.action === "local-trust") {
+        policy.setLocalTrust(grant.wakeScope);
       } else if (grant.action === "watch" && grant.peerId) {
-        policy.watchPeer(grant.peerId);
+        policy.watchPeer(node.resolvePeerRef(grant.peerId), grant.wakeScope);
       } else if (grant.action === "unwatch" && grant.peerId) {
-        policy.unwatchPeer(grant.peerId);
+        policy.unwatchPeer(node.resolvePeerRef(grant.peerId));
       } else if (grant.action === "full-trust") {
-        policy.setFullTrust();
+        policy.setFullTrust(grant.wakeScope);
       } else if (grant.action === "trust" && grant.peerId) {
-        policy.grantTrust(grant.peerId);
+        policy.grantTrust(node.resolveTrustTarget(grant.peerId), grant.wakeScope);
       } else if (grant.action === "untrust" && grant.peerId) {
-        policy.revokeTrust(grant.peerId);
+        policy.revokeTrust(node.resolvePeerRef(grant.peerId));
       }
     });
     const summary = formatModeSummary(node.policy);
@@ -522,8 +524,8 @@ export class CodexP2PManager {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
           if (action.grant === "full-trust") node.commitPolicy((p) => p.setFullTrust(action.wakeScope));
-          else if (action.grant === "trust" && action.peerId) node.commitPolicy((p) => p.grantTrust(action.peerId!, action.wakeScope));
-          else if (action.grant === "untrust" && action.peerId) node.commitPolicy((p) => p.revokeTrust(action.peerId!));
+          else if (action.grant === "trust" && action.peerId) node.commitPolicy((p) => p.grantTrust(node.resolveTrustTarget(action.peerId!), action.wakeScope));
+          else if (action.grant === "untrust" && action.peerId) node.commitPolicy((p) => p.revokeTrust(node.resolvePeerRef(action.peerId!)));
           else return { ok: false, error: "缺少 peerId 参数" };
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }

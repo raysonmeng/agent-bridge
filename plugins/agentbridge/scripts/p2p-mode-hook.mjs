@@ -500,7 +500,7 @@ if (cmd.sub === "help") {
 }
 
 const cwd = payload.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
-const sessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
+const sessionId = hookSessionId || process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
 const grantDir = join(resolveRuntimeRoot(), "mode-grants");
 const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
 
@@ -603,6 +603,7 @@ if (cmd.sub === "mode") {
       ...parsedMode,
       issuedAt: Date.now(),
       cwd,
+      ...(sessionId ? { sessionId } : {}),
     });
     const label = parsedMode.peerId ? `${parsedMode.action} ${parsedMode.peerId}` : parsedMode.action;
     process.stdout.write(

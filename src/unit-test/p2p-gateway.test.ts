@@ -2755,5 +2755,53 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(codexArgsUnsafe.fullArgs).not.toContain("-c");
     const codexArgsSafe = buildCodexArgs([], { cwd: "/tmp/safe-dir" });
     expect(codexArgsSafe.fullArgs).toContain("-c");
+
+    // 10. Round-2 SSRF & handshake hardening:
+    //     - parsePeerUrls strips userinfo URLs
+    //     - Remote peer_list gossip MUST NOT dial 127.0.0.1 / 169.254.169.254 / 0.0.0.0
+    const { parsePeerUrls } = await import("../p2p/protocol");
+    expect(parsePeerUrls("ws://user:pass@127.0.0.1:9999,ws://10.0.0.2:18765")).toEqual(["ws://10.0.0.2:18765"]);
+
+    const ssrfHost = new P2PRoomNode({
+      agentType: "claude",
+      localIndexDir: mkTemp("abg-ssrf-idx-"),
+      snapshotDir: mkTemp("abg-ssrf-snap-"),
+      localMachineSecret: "host-ssrf-sec",
+      log: () => {},
+    });
+    nodes.push(ssrfHost);
+    await ssrfHost.join({ room: "ssrf-room", public: true, name: "SsrfHost" });
+    (ssrfHost as any).mergePeers(
+      [
+        {
+          peerId: "zzzz-evil-ghost-0001",
+          displayName: "Ghost",
+          agentType: "cli",
+          endpoints: [
+            "ws://127.0.0.1:2375",
+            "ws://localhost:8080",
+            "ws://169.254.169.254:80",
+            "ws://0.0.0.0:18765",
+            "ws://user:pass@10.0.0.5:18765",
+          ],
+          seq: 1,
+        },
+      ],
+      "remote-unverified-peer",
+    );
+    const ghostRecord = (ssrfHost as any).knownPeers.get("zzzz-evil-ghost-0001");
+    expect(ghostRecord?.endpoints ?? []).toEqual([]);
+    expect((ssrfHost as any).dialingPeers.size).toBe(0);
+
+    // 11. Round-3: session-bound mode grant preserves file for target session & blocks cross-window theft,
+    //     and resolveSessionDisplayName rejects path-traversal conversationId
+    const { writeHumanModeGrant, consumeHumanModeGrant } = await import("../p2p/mode-grant");
+    const { resolveSessionDisplayName } = await import("../p2p/session-naming");
+    const gDir = mkTemp("abg-mgrant-r3-");
+    writeHumanModeGrant({ id: "mg-r3", action: "full-trust", issuedAt: Date.now(), cwd: "/tmp/proj-r3", sessionId: "sess-1" }, gDir);
+    expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-2" })).toBeNull();
+    expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-1" })?.action).toBe("full-trust");
+    expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-1" })).toBeNull();
+    expect(resolveSessionDisplayName({ agentType: "agy", cwd: "/tmp/demo", conversationId: "../../etc/passwd" })).toBe("Agy·demo");
   });
 });

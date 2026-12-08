@@ -271,6 +271,35 @@ const MAX_OUTBOX = 50;
 const MAX_AUTH_FAILS = 5;
 const AUTH_LOCKOUT_MS = 60_000;
 const INBOUND_HANDSHAKE_TIMEOUT_MS = 10_000;
+const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+const MAX_UNAUTH_FRAME_BYTES = 16 * 1024;
+const MAX_INBOUND_UNAUTH_CONNS = 32;
+const MAX_CONCURRENT_MESH_DIALS = 8;
+
+function isForbiddenGossipEndpoint(urlStr: string, allowLoopback: boolean): boolean {
+  try {
+    const u = new URL(urlStr);
+    if (u.username || u.password) return true;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    // Always block cloud metadata / link-local (169.254.x.x, fe80::) and unspecified addresses (0.0.0.0, ::)
+    if (
+      host === "0.0.0.0" ||
+      host === "::" ||
+      host.startsWith("169.254.") ||
+      host.startsWith("fe80:")
+    ) {
+      return true;
+    }
+    if (!allowLoopback) {
+      if (host === "localhost" || host === "::1" || host.startsWith("127.") || host.startsWith("::ffff:127.")) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 function isLoopbackAddress(ip: string): boolean {
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost";
@@ -854,6 +883,7 @@ export class P2PRoomNode extends EventEmitter {
       if (p.peerId === snap.peerId) continue;
       for (const ep of p.endpoints ?? []) {
         const clean = ep.replace(/\/$/, "");
+        if (isForbiddenGossipEndpoint(clean, true)) continue;
         if (!selfEndpointSet.has(clean)) {
           seedSet.add(clean);
           try {
@@ -1323,6 +1353,7 @@ export class P2PRoomNode extends EventEmitter {
     this.peerPublicKeys.clear();
     this.verifiedLocalPeers.clear();
     this.verifiedPeerMachineKeys.clear();
+    this.handshakedDisplayNames.clear();
     if (opts.explicit) this.sessionToken = undefined;
     this.knownPeers.clear();
     this.offlinePeers.clear();
@@ -1372,6 +1403,13 @@ export class P2PRoomNode extends EventEmitter {
             return wsOriginRejectedResponse();
           }
           const remoteIp = srv.requestIP(req)?.address ?? "unknown";
+          let unauthCount = 0;
+          for (const s of self.inboundSessions.values()) {
+            if (s.data.state !== "authed") unauthCount++;
+          }
+          if (unauthCount >= MAX_INBOUND_UNAUTH_CONNS) {
+            return new Response("Too Many Concurrent Handshakes", { status: 429 });
+          }
           const connId = ++self.nextConnId;
           if (
             srv.upgrade(req, {
@@ -1389,6 +1427,7 @@ export class P2PRoomNode extends EventEmitter {
         return new Response("AgentBridge P2P node", { status: 200 });
       },
       websocket: {
+        maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
         open(ws) {
           self.attachInboundSession(ws.data.connId, {
             remoteIp: ws.data.remoteIp,
@@ -1445,6 +1484,11 @@ export class P2PRoomNode extends EventEmitter {
   private handleInboundFrameByConnId(connId: number, raw: string): void {
     const sess = this.inboundSessions.get(connId);
     if (!sess) return;
+    if (sess.data.state !== "authed" && raw.length > MAX_UNAUTH_FRAME_BYTES) {
+      this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "握手帧过大" });
+      sess.close(CLOSE_CODE_AUTH_FAILED);
+      return;
+    }
 
     let frame: P2PFrame;
     try {
@@ -1499,6 +1543,18 @@ export class P2PRoomNode extends EventEmitter {
       const peer = sanitizePeerInfo(frame.peer);
       if (!peer) {
         this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "invalid peer info" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+
+      if (peer.peerId === this.selfPeer.peerId) {
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "cannot connect to self" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+
+      if (typeof frame.clientNonce !== "string" || frame.clientNonce.length === 0 || frame.clientNonce.length > 128) {
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "invalid clientNonce" });
         sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
@@ -2158,7 +2214,7 @@ export class P2PRoomNode extends EventEmitter {
           if (!admitted) {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
           } else {
-            this.mergePeers(frame.peers);
+            this.mergePeers(frame.peers, remotePeer.peerId);
             this.flushPeerOfflineOutbox(remotePeer.peerId, link);
             this.scheduleGossip();
             this.flushOutbox();
@@ -2264,13 +2320,23 @@ export class P2PRoomNode extends EventEmitter {
     return true;
   }
 
-  private mergePeers(peers: PeerInfo[]): void {
+  private mergePeers(peers: PeerInfo[], sourcePeerId?: string): void {
     if (!this.selfPeer) return;
+    // SSRF guard: non-local remote peers MUST NEVER induce this machine to dial loopback
+    // (`127.0.0.1` / `localhost` / `::1`) or cloud metadata (`169.254.x.x`) endpoints via `peer_list` gossip!
+    // Loopback gossip endpoints are allowed only from cryptographically verified local peers
+    // (or in explicit loopback-only test mode `bindHost === "127.0.0.1"`).
+    const allowLoopbackGossip =
+      this.opts.bindHost === "127.0.0.1" ||
+      Boolean(sourcePeerId && this.verifiedLocalPeers.has(sourcePeerId));
     let changed = false;
-    for (const raw of peers) {
+    const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
+    for (const raw of boundedPeers) {
       const p = sanitizePeerInfo(raw);
       if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId)) continue;
+      p.endpoints = p.endpoints.filter((url) => !isForbiddenGossipEndpoint(url, allowLoopbackGossip));
       const existing = this.knownPeers.get(p.peerId);
+      if (!existing && this.knownPeers.size >= MAX_PEERS_PER_ROOM * 2) continue;
       if (!existing || p.seq > existing.seq) {
         this.knownPeers.set(p.peerId, p);
         changed = true;
@@ -2285,6 +2351,7 @@ export class P2PRoomNode extends EventEmitter {
         !this.links.has(p.peerId) &&
         !this.offlinePeers.has(p.peerId) &&
         !this.dialingPeers.has(p.peerId) &&
+        this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS &&
         p.endpoints.length > 0
       ) {
         this.dialPeerMesh(p);
@@ -2351,7 +2418,7 @@ export class P2PRoomNode extends EventEmitter {
     }
     if (frame.type === "peer_list") {
       if (frame.roomId === this.roomId && Array.isArray(frame.peers)) {
-        this.mergePeers(frame.peers);
+        this.mergePeers(frame.peers, fromPeerId);
       }
       return;
     }

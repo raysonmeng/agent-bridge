@@ -205,7 +205,9 @@ if (autoJoinRoom) {
 }
 
 function applyPendingHumanModeGrant(): void {
-  const grant = consumeHumanModeGrant(process.cwd());
+  const grant = consumeHumanModeGrant(process.cwd(), undefined, {
+    sessionId: boundClaudeSessionId || undefined,
+  });
   if (!grant) return;
   try {
     p2pNode.commitPolicy((policy) => {
@@ -213,11 +215,11 @@ function applyPendingHumanModeGrant(): void {
       else if (grant.action === "mention") policy.setMention();
       else if (grant.action === "observe") policy.setObserve(grant.peers, grant.wakeScope);
       else if (grant.action === "local-trust") policy.setLocalTrust(grant.wakeScope);
-      else if (grant.action === "watch" && grant.peerId) policy.watchPeer(grant.peerId, grant.wakeScope);
-      else if (grant.action === "unwatch" && grant.peerId) policy.unwatchPeer(grant.peerId);
+      else if (grant.action === "watch" && grant.peerId) policy.watchPeer(p2pNode.resolvePeerRef(grant.peerId), grant.wakeScope);
+      else if (grant.action === "unwatch" && grant.peerId) policy.unwatchPeer(p2pNode.resolvePeerRef(grant.peerId));
       else if (grant.action === "full-trust") policy.setFullTrust(grant.wakeScope);
-      else if (grant.action === "trust" && grant.peerId) policy.grantTrust(grant.peerId, grant.wakeScope);
-      else if (grant.action === "untrust" && grant.peerId) policy.revokeTrust(grant.peerId);
+      else if (grant.action === "trust" && grant.peerId) policy.grantTrust(p2pNode.resolveTrustTarget(grant.peerId), grant.wakeScope);
+      else if (grant.action === "untrust" && grant.peerId) policy.revokeTrust(p2pNode.resolvePeerRef(grant.peerId));
     });
     log(`[P2P] Applied human-authorized mode grant: ${grant.action}${grant.peerId ? ` (${grant.peerId})` : ""}`);
   } catch (err: any) {

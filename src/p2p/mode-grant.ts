@@ -18,6 +18,7 @@ export interface ModeCommandGrant {
   wakeScope?: WakeScope;
   issuedAt: number;
   cwd: string;
+  sessionId?: string;
 }
 
 export interface JoinPolicyGrant {
@@ -376,25 +377,35 @@ export function writeHumanModeGrant(grant: ModeCommandGrant, dir = p2pModeGrantD
 }
 
 /** Consume a pending human-issued mode grant for `cwd` (one-shot, max age 30s). */
-export function consumeHumanModeGrant(cwd: string, dir = p2pModeGrantDir()): ModeCommandGrant | null {
+export function consumeHumanModeGrant(
+  cwd: string,
+  dir = p2pModeGrantDir(),
+  opts: { sessionId?: string } = {},
+): ModeCommandGrant | null {
   const file = modeGrantPathForCwd(cwd, dir);
   if (!existsSync(file)) return null;
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8")) as Partial<ModeCommandGrant>;
-    rmSync(file, { force: true });
     if (
       typeof parsed.id !== "string" ||
       typeof parsed.issuedAt !== "number" ||
       Date.now() - parsed.issuedAt > MODE_GRANT_TTL_MS
     ) {
+      rmSync(file, { force: true });
       return null;
     }
+    // Preserve session-bound grants if another window in the same cwd polls first
+    if (parsed.sessionId && opts.sessionId !== parsed.sessionId) {
+      return null;
+    }
+    rmSync(file, { force: true });
     if (
       parsed.action === "silent" ||
       parsed.action === "mention" ||
       parsed.action === "watch" ||
       parsed.action === "unwatch" ||
       parsed.action === "observe" ||
+      parsed.action === "local-trust" ||
       parsed.action === "trust" ||
       parsed.action === "untrust" ||
       parsed.action === "full-trust"
@@ -403,8 +414,11 @@ export function consumeHumanModeGrant(cwd: string, dir = p2pModeGrantDir()): Mod
         id: parsed.id,
         action: parsed.action,
         ...(typeof parsed.peerId === "string" ? { peerId: parsed.peerId } : {}),
+        ...(Array.isArray(parsed.peers) ? { peers: parsed.peers.filter((x): x is string => typeof x === "string") } : {}),
+        ...(parsed.wakeScope === "all" || parsed.wakeScope === "mention-only" ? { wakeScope: parsed.wakeScope } : {}),
         issuedAt: parsed.issuedAt,
         cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd,
+        ...(typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}),
       };
     }
     return null;

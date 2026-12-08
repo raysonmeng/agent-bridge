@@ -13849,6 +13849,8 @@ function parsePeerUrls(raw) {
       const u = new URL(normalized);
       if (u.protocol !== "ws:" && u.protocol !== "wss:")
         continue;
+      if (u.username || u.password)
+        continue;
       const canonical = u.toString().replace(/\/$/, "");
       if (!seen.has(canonical)) {
         seen.add(canonical);
@@ -14482,23 +14484,30 @@ function joinGrantPathForCwd(cwd, dir = p2pModeGrantDir()) {
   const hash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
   return join2(dir, `join-${hash}.json`);
 }
-function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir()) {
+function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir(), opts = {}) {
   const file = modeGrantPathForCwd(cwd, dir);
   if (!existsSync3(file))
     return null;
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8"));
-    rmSync(file, { force: true });
     if (typeof parsed.id !== "string" || typeof parsed.issuedAt !== "number" || Date.now() - parsed.issuedAt > MODE_GRANT_TTL_MS) {
+      rmSync(file, { force: true });
       return null;
     }
-    if (parsed.action === "silent" || parsed.action === "mention" || parsed.action === "watch" || parsed.action === "unwatch" || parsed.action === "observe" || parsed.action === "trust" || parsed.action === "untrust" || parsed.action === "full-trust") {
+    if (parsed.sessionId && opts.sessionId !== parsed.sessionId) {
+      return null;
+    }
+    rmSync(file, { force: true });
+    if (parsed.action === "silent" || parsed.action === "mention" || parsed.action === "watch" || parsed.action === "unwatch" || parsed.action === "observe" || parsed.action === "local-trust" || parsed.action === "trust" || parsed.action === "untrust" || parsed.action === "full-trust") {
       return {
         id: parsed.id,
         action: parsed.action,
         ...typeof parsed.peerId === "string" ? { peerId: parsed.peerId } : {},
+        ...Array.isArray(parsed.peers) ? { peers: parsed.peers.filter((x) => typeof x === "string") } : {},
+        ...parsed.wakeScope === "all" || parsed.wakeScope === "mention-only" ? { wakeScope: parsed.wakeScope } : {},
         issuedAt: parsed.issuedAt,
-        cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd : cwd,
+        ...typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}
       };
     }
     return null;
@@ -15556,10 +15565,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("3df00c0", "source"),
+  commit: defineString("e86b429", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("3758a0aacf59", "source")
+  codeHash: defineString("dfd70adad3b0", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -16265,6 +16274,29 @@ var MAX_OUTBOX = 50;
 var MAX_AUTH_FAILS = 5;
 var AUTH_LOCKOUT_MS = 60000;
 var INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4;
+var MAX_WS_PAYLOAD_BYTES2 = 64 * 1024;
+var MAX_UNAUTH_FRAME_BYTES2 = 16 * 1024;
+var MAX_INBOUND_UNAUTH_CONNS = 32;
+var MAX_CONCURRENT_MESH_DIALS = 8;
+function isForbiddenGossipEndpoint(urlStr, allowLoopback) {
+  try {
+    const u = new URL(urlStr);
+    if (u.username || u.password)
+      return true;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "0.0.0.0" || host === "::" || host.startsWith("169.254.") || host.startsWith("fe80:")) {
+      return true;
+    }
+    if (!allowLoopback) {
+      if (host === "localhost" || host === "::1" || host.startsWith("127.") || host.startsWith("::ffff:127.")) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
 function isLoopbackAddress(ip) {
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost";
 }
@@ -16683,6 +16715,8 @@ class P2PRoomNode extends EventEmitter2 {
         continue;
       for (const ep of p.endpoints ?? []) {
         const clean = ep.replace(/\/$/, "");
+        if (isForbiddenGossipEndpoint(clean, true))
+          continue;
         if (!selfEndpointSet.has(clean)) {
           seedSet.add(clean);
           try {
@@ -17081,6 +17115,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.peerPublicKeys.clear();
     this.verifiedLocalPeers.clear();
     this.verifiedPeerMachineKeys.clear();
+    this.handshakedDisplayNames.clear();
     if (opts.explicit)
       this.sessionToken = undefined;
     this.knownPeers.clear();
@@ -17127,6 +17162,14 @@ class P2PRoomNode extends EventEmitter2 {
             return wsOriginRejectedResponse();
           }
           const remoteIp = srv.requestIP(req)?.address ?? "unknown";
+          let unauthCount = 0;
+          for (const s of self.inboundSessions.values()) {
+            if (s.data.state !== "authed")
+              unauthCount++;
+          }
+          if (unauthCount >= MAX_INBOUND_UNAUTH_CONNS) {
+            return new Response("Too Many Concurrent Handshakes", { status: 429 });
+          }
           const connId = ++self.nextConnId;
           if (srv.upgrade(req, {
             data: {
@@ -17142,6 +17185,7 @@ class P2PRoomNode extends EventEmitter2 {
         return new Response("AgentBridge P2P node", { status: 200 });
       },
       websocket: {
+        maxPayloadLength: MAX_WS_PAYLOAD_BYTES2,
         open(ws) {
           self.attachInboundSession(ws.data.connId, {
             remoteIp: ws.data.remoteIp,
@@ -17193,6 +17237,11 @@ class P2PRoomNode extends EventEmitter2 {
     const sess = this.inboundSessions.get(connId);
     if (!sess)
       return;
+    if (sess.data.state !== "authed" && raw.length > MAX_UNAUTH_FRAME_BYTES2) {
+      this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "\u63E1\u624B\u5E27\u8FC7\u5927" });
+      sess.close(CLOSE_CODE_AUTH_FAILED);
+      return;
+    }
     let frame;
     try {
       frame = JSON.parse(raw);
@@ -17239,6 +17288,16 @@ class P2PRoomNode extends EventEmitter2 {
       const peer = sanitizePeerInfo(frame.peer);
       if (!peer) {
         this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "invalid peer info" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+      if (peer.peerId === this.selfPeer.peerId) {
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "cannot connect to self" });
+        sess.close(CLOSE_CODE_AUTH_FAILED);
+        return;
+      }
+      if (typeof frame.clientNonce !== "string" || frame.clientNonce.length === 0 || frame.clientNonce.length > 128) {
+        this.sendInboundSession(sess, { type: "auth_error", code: "bad_frame", reason: "invalid clientNonce" });
         sess.close(CLOSE_CODE_AUTH_FAILED);
         return;
       }
@@ -17786,7 +17845,7 @@ class P2PRoomNode extends EventEmitter2 {
           if (!admitted) {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
           } else {
-            this.mergePeers(frame.peers);
+            this.mergePeers(frame.peers, remotePeer.peerId);
             this.flushPeerOfflineOutbox(remotePeer.peerId, link);
             this.scheduleGossip();
             this.flushOutbox();
@@ -17870,20 +17929,25 @@ class P2PRoomNode extends EventEmitter2 {
     this.persistSnapshotNow();
     return true;
   }
-  mergePeers(peers) {
+  mergePeers(peers, sourcePeerId) {
     if (!this.selfPeer)
       return;
+    const allowLoopbackGossip = this.opts.bindHost === "127.0.0.1" || Boolean(sourcePeerId && this.verifiedLocalPeers.has(sourcePeerId));
     let changed = false;
-    for (const raw of peers) {
+    const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
+    for (const raw of boundedPeers) {
       const p = sanitizePeerInfo(raw);
       if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId))
         continue;
+      p.endpoints = p.endpoints.filter((url) => !isForbiddenGossipEndpoint(url, allowLoopbackGossip));
       const existing = this.knownPeers.get(p.peerId);
+      if (!existing && this.knownPeers.size >= MAX_PEERS_PER_ROOM * 2)
+        continue;
       if (!existing || p.seq > existing.seq) {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
-      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
+      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS && p.endpoints.length > 0) {
         this.dialPeerMesh(p);
       }
     }
@@ -17942,7 +18006,7 @@ class P2PRoomNode extends EventEmitter2 {
     }
     if (frame.type === "peer_list") {
       if (frame.roomId === this.roomId && Array.isArray(frame.peers)) {
-        this.mergePeers(frame.peers);
+        this.mergePeers(frame.peers, fromPeerId);
       }
       return;
     }
@@ -19008,7 +19072,7 @@ function readClaudeSessionTitle(cwd, env = process.env) {
   return "";
 }
 function readAgyConversationHint(conversationId) {
-  if (!conversationId)
+  if (!conversationId || !/^[0-9a-f-]{8,64}$/i.test(conversationId))
     return "";
   try {
     const brainDir = join10(homedir3(), ".gemini", "antigravity", "brain", conversationId);
@@ -19221,7 +19285,9 @@ if (autoJoinRoom) {
   })();
 }
 function applyPendingHumanModeGrant() {
-  const grant = consumeHumanModeGrant(process.cwd());
+  const grant = consumeHumanModeGrant(process.cwd(), undefined, {
+    sessionId: boundClaudeSessionId || undefined
+  });
   if (!grant)
     return;
   try {
@@ -19235,15 +19301,15 @@ function applyPendingHumanModeGrant() {
       else if (grant.action === "local-trust")
         policy.setLocalTrust(grant.wakeScope);
       else if (grant.action === "watch" && grant.peerId)
-        policy.watchPeer(grant.peerId, grant.wakeScope);
+        policy.watchPeer(p2pNode.resolvePeerRef(grant.peerId), grant.wakeScope);
       else if (grant.action === "unwatch" && grant.peerId)
-        policy.unwatchPeer(grant.peerId);
+        policy.unwatchPeer(p2pNode.resolvePeerRef(grant.peerId));
       else if (grant.action === "full-trust")
         policy.setFullTrust(grant.wakeScope);
       else if (grant.action === "trust" && grant.peerId)
-        policy.grantTrust(grant.peerId, grant.wakeScope);
+        policy.grantTrust(p2pNode.resolveTrustTarget(grant.peerId), grant.wakeScope);
       else if (grant.action === "untrust" && grant.peerId)
-        policy.revokeTrust(grant.peerId);
+        policy.revokeTrust(p2pNode.resolvePeerRef(grant.peerId));
     });
     log(`[P2P] Applied human-authorized mode grant: ${grant.action}${grant.peerId ? ` (${grant.peerId})` : ""}`);
   } catch (err) {

@@ -44,7 +44,7 @@ const HELP_CHEATSHEET = [
   "  $abg kick <短名|id> [--force] [原因]          # 踢出本机离线/僵尸会话（活窗口需加 --force；远程仅本机屏蔽）",
   "  $abg unkick <peerId>                         # 解除对远程节点的本机屏蔽",
   "  $abg gateway [status|start|stop|install|uninstall] # 管理本机 18765 单端口常驻网关",
-  "  abg machine id | trust <卡片> | list | untrust <id> # 跨机长期绑定（绑定后所有房间等同本机）",
+  "  abg machine id | pair <卡片> | list | unpair <id> | rotate # 跨机长期绑定（绑定后所有房间等同本机）",
 ].join("\n");
 
 function resolveRuntimeRoot() {
