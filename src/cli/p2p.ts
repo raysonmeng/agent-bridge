@@ -791,6 +791,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       popped?: boolean;
       remaining?: number;
       maxSize?: number;
+      filteredBystanderCount?: number;
       countOnly?: boolean;
       updatedMaxSize?: boolean;
     };
@@ -803,7 +804,11 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
     if (data.countOnly) {
-      console.log(`📬 房间「${data.roomId}」消息盒子：${remStr} · ${data.mode}`);
+      const filteredStr =
+        typeof data.filteredBystanderCount === "number" && data.filteredBystanderCount > 0
+          ? ` · 已略过他人定向消息 ${data.filteredBystanderCount} 条`
+          : "";
+      console.log(`📬 房间「${data.roomId}」消息盒子：${remStr}${filteredStr} · ${data.mode}`);
       return;
     }
     const sideLabel = data.side === "bottom" ? "底部最新" : "顶部最旧";

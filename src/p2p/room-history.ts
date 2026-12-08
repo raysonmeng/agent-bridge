@@ -5,7 +5,7 @@ import { atomicWriteJson } from "../atomic-json";
 import { StateDirResolver } from "../state-dir";
 import { normalizeRoomName, type P2PAgentType } from "./protocol";
 
-export type RoomVisitLeaveReason = "leave" | "window_closed" | "kicked" | "timeout";
+export type RoomVisitLeaveReason = "leave" | "window_closed" | "kicked" | "timeout" | "offline_expired";
 
 export interface RoomVisitRecord {
   peerId: string;
@@ -206,6 +206,8 @@ export function formatRoomHistoryText(
         return "被移出";
       case "timeout":
         return "掉线移出";
+      case "offline_expired":
+        return "离线超24h移出";
       case "leave":
       default:
         return "主动退房";

@@ -96,6 +96,8 @@ export interface InboxItem {
 export interface PolicyEvaluation {
   trusted: boolean;
   shouldWake: boolean;
+  /** True when the message was stored in this session's inbox; false when skipped as another peer's directed @mention. */
+  storedInInbox: boolean;
   renderedText: string;
   item: InboxItem;
 }
@@ -186,6 +188,7 @@ export class SessionPolicy {
   private readonly inbox: InboxItem[] = [];
   private inboxMaxItems: number = DEFAULT_INBOX_MAX_ITEMS;
   private droppedOverflow = 0;
+  private filteredBystanderCount = 0;
   private readonly wakeTimestamps = new Map<string, number[]>();
 
   getMode(): SessionAuthMode {
@@ -261,6 +264,10 @@ export class SessionPolicy {
 
   getInboxCount(): number {
     return this.inbox.length;
+  }
+
+  getFilteredBystanderCount(): number {
+    return this.filteredBystanderCount;
   }
 
   setInboxMaxItems(maxItems: number): number {
@@ -479,6 +486,7 @@ export class SessionPolicy {
 
   clearInbox(): void {
     this.inbox.length = 0;
+    this.filteredBystanderCount = 0;
     this.wakeTimestamps.clear();
   }
 
@@ -738,13 +746,24 @@ export class SessionPolicy {
       wokeSession: shouldWake,
     };
 
-    this.inbox.push(item);
-    while (this.inbox.length > this.inboxMaxItems) {
-      this.inbox.shift();
-      this.droppedOverflow++;
+    // Inbox write guard: do NOT let unrelated peer-to-peer directed `@mention` chatter
+    // (`A @B ...`, where `mentions` is non-empty and does NOT include `selfPeerId` or `*`)
+    // flood bystander C's 100-item inbox when C is in `mention-only` scope!
+    // Invariant: if a message wakes C (`shouldWake === true`), it is ALWAYS stored in inbox;
+    // ambient room broadcasts (no mentions), `@all`, `@me`, DM, and `--all` scope are ALWAYS stored.
+    const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
+    const storeInInbox = shouldWake || !isDirectedToOthersOnly || !mentionOnly;
+    if (storeInInbox) {
+      this.inbox.push(item);
+      while (this.inbox.length > this.inboxMaxItems) {
+        this.inbox.shift();
+        this.droppedOverflow++;
+      }
+    } else {
+      this.filteredBystanderCount++;
     }
 
-    return { trusted, shouldWake, renderedText, item };
+    return { trusted, shouldWake, storedInInbox: storeInInbox, renderedText, item };
   }
 
   private allowUntrustedWake(senderId: string, now: number): boolean {

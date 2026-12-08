@@ -27,6 +27,8 @@ export interface P2PRoomSnapshot {
   knownPeers: PeerInfo[];
   /** PeerIds currently offline (stopped dialing after grace window, still in room awaiting return). */
   offlinePeerIds?: string[];
+  /** Timestamps (epoch ms) when each offline peer transitioned to offline (used for 24h TTL eviction). */
+  offlinePeerSince?: Record<string, number>;
   /** Per-peer offline outbox (held on sender when target machine itself is unreachable; flushed on target reconnect). */
   offlineOutboxByPeer?: Record<string, ChatPayload[]>;
   /** Remote peerIds locally blocked on this node (cannot reconnect or deliver messages until unblocked). */
@@ -142,6 +144,15 @@ function parseSnapshotRaw(
     knownPeers: Array.isArray(raw.knownPeers) ? (raw.knownPeers as PeerInfo[]) : [],
     ...(Array.isArray(raw.offlinePeerIds)
       ? { offlinePeerIds: raw.offlinePeerIds.filter((x): x is string => typeof x === "string" && x.length > 0) }
+      : {}),
+    ...(raw.offlinePeerSince && typeof raw.offlinePeerSince === "object" && !Array.isArray(raw.offlinePeerSince)
+      ? {
+          offlinePeerSince: Object.fromEntries(
+            Object.entries(raw.offlinePeerSince).filter(
+              ([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "number" && Number.isFinite(v),
+            ),
+          ),
+        }
       : {}),
     ...(raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer)
       ? {

@@ -1636,11 +1636,24 @@ describe("Restart persistence with exact authorization restoration", () => {
       return Boolean(pA && pA.offline === true && pA.reconnecting === false && pA.connected === false);
     });
 
-    // B sends a room broadcast (C is online, A is offline) AND a DM directly to offline A
-    const send1 = b.send({ text: "broadcast-while-A-offline" });
+    // B sends:
+    //  1) a directed @C message -> delivered to online C, MUST NOT pollute offline A's outbox!
+    //  2) a plain unmentioned broadcast -> delivered to C, MUST NOT spam offline A's outbox!
+    //  3) a directed @A mention -> queued for offline A!
+    //  4) a DM directly to offline A -> queued for offline A!
+    const sendToC = b.send({ text: "only-for-online-C", mentions: ["PeerC"] });
+    expect(sendToC.ok).toBe(true);
+    expect(sendToC.deliveredPeers).toBeGreaterThanOrEqual(1);
+    expect(sendToC.queued).toBe(false); // MUST NOT queue for unrelated offline A!
+    expect(sendToC.info).not.toContain("PeerA");
+
+    const sendBroadcast = b.send({ text: "ambient-broadcast-not-queued" });
+    expect(sendBroadcast.ok).toBe(true);
+    expect(sendBroadcast.queued).toBe(false);
+
+    const send1 = b.send({ text: "mention-while-A-offline", mentions: [resA.peerId] });
     expect(send1.ok).toBe(true);
-    expect(send1.deliveredPeers).toBeGreaterThanOrEqual(1); // delivered to C
-    expect(send1.queued).toBe(true); // ALSO queued for offline A!
+    expect(send1.queued).toBe(true); // queued for mentioned offline A!
 
     const send2 = b.send({ text: "dm-while-A-offline", dmTo: resA.peerId });
     expect(send2.ok).toBe(true);
@@ -1661,11 +1674,13 @@ describe("Restart persistence with exact authorization restoration", () => {
     const restoredA = await aReturned.restore({ timeoutMs: 2_000 });
     expect(restoredA?.peerId).toBe(resA.peerId);
 
-    // B immediately flushes BOTH offline messages to A upon reconnect, and A transitions back to online!
+    // B immediately flushes ONLY A's addressed messages (mention + DM) upon reconnect — NEVER C's private chatter!
     await waitFor(() =>
-      receivedAfterReturn.includes("broadcast-while-A-offline") &&
+      receivedAfterReturn.includes("mention-while-A-offline") &&
       receivedAfterReturn.includes("dm-while-A-offline"),
     );
+    expect(receivedAfterReturn).not.toContain("only-for-online-C");
+    expect(receivedAfterReturn).not.toContain("ambient-broadcast-not-queued");
     await waitFor(() => {
       const pA = b.getStatus().peers.find((p) => p.peerId === resA.peerId);
       return Boolean(pA && pA.connected === true && !pA.offline);
@@ -2926,5 +2941,114 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-1" })?.action).toBe("full-trust");
     expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-1" })).toBeNull();
     expect(resolveSessionDisplayName({ agentType: "agy", cwd: "/tmp/demo", conversationId: "../../etc/passwd" })).toBe("Agy·demo");
+  });
+
+  test("targeted offline outbox, bystander inbox filtering, reconnecting queue, 24h offline TTL preserving TOFU keys, and seenMessages warmup", async () => {
+    const idxDir = mkTemp("abg-qfix-idx-");
+    const snapDirA = mkTemp("abg-qfix-sa-");
+    const snapDirB = mkTemp("abg-qfix-sb-");
+    const snapDirC = mkTemp("abg-qfix-sc-");
+    const histDir = mkTemp("abg-qfix-hist-");
+    const sec = "qfix-local-sec";
+
+    const a = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "qfix:a",
+      snapshotDir: snapDirA,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      reconnectGraceMs: 600,
+      offlinePeerTtlMs: 500, // short TTL to test 24h eviction deterministically
+      log: () => {},
+    });
+    const b = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "qfix:b",
+      snapshotDir: snapDirB,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      reconnectGraceMs: 600,
+      log: () => {},
+    });
+    const c = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "qfix:c",
+      snapshotDir: snapDirC,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      reconnectGraceMs: 600,
+      log: () => {},
+    });
+    nodes.push(a, b, c);
+
+    const rA = await a.join({ room: "qfix-room", name: "Alpha" });
+    const rB = await b.join({ room: "qfix-room", name: "Beta", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    const rC = await c.join({ room: "qfix-room", name: "Gamma", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    await waitFor(() => a.getStatus().peers.length === 3 && b.getStatus().peers.length === 3 && c.getStatus().peers.length === 3);
+
+    // 1. Bystander inbox filter: A sends directed `@Beta` -> Beta receives it in inbox,
+    //    bystander Gamma (default mention-only) skips writing to inbox and increments filteredBystanderCount!
+    a.send({ text: "private task for Beta", mentions: [rB.peerId] });
+    await waitFor(() => b.getInbox(10).length === 1);
+    await waitFor(() => c.getInboxStats().filteredBystanderCount === 1);
+    expect(c.getInbox(10).length).toBe(0);
+
+    // But when Gamma switches to `--all`, Gamma DOES store directed `@Beta` messages in inbox (consistent with wake!)
+    c.commitPolicy((p) => p.setWakeScope("all"));
+    a.send({ text: "visible under all scope", mentions: [rB.peerId] });
+    await waitFor(() => c.getInbox(10).some((i) => i.text === "visible under all scope"));
+
+    // 2. Beta enters `reconnecting` (suspend without leave) -> `@Beta` MUST still queue for reconnecting Beta!
+    const pinnedBetaPub = (a as any).peerPublicKeys.get(rB.peerId);
+    expect(pinnedBetaPub).toBeTruthy();
+    await b.suspend();
+    await waitFor(() => a.getStatus().peers.find((p) => p.peerId === rB.peerId)?.reconnecting === true);
+
+    const recSend = a.send({ text: "for-reconnecting-beta", mentions: [rB.peerId] });
+    expect(recSend.ok).toBe(true);
+    expect(recSend.queued).toBe(true);
+    expect(recSend.info).toContain("Beta");
+
+    // Meanwhile `@Gamma` does NOT queue into Beta's outbox!
+    const toGamma = a.send({ text: "only-for-gamma", mentions: [rC.peerId] });
+    expect(toGamma.ok).toBe(true);
+    expect(toGamma.queued).toBe(false);
+
+    // 3. After reconnectGraceMs (600ms), Beta transitions to `offline`; then after offlinePeerTtlMs (500ms),
+    //    evictExpiredOfflinePeers removes Beta from knownPeers/offlinePeers/offlineOutbox AND records `offline_expired`
+    //    in history — while PRESERVING Beta's TOFU `peerPublicKeys` pin!
+    await waitFor(() => a.getStatus().peers.find((p) => p.peerId === rB.peerId)?.offline === true);
+    const evicted = a.evictExpiredOfflinePeers(Date.now() + 1_000);
+    expect(evicted).toContain(rB.peerId);
+    expect(a.getStatus().peers.find((p) => p.peerId === rB.peerId)).toBeUndefined();
+    expect((a as any).peerPublicKeys.get(rB.peerId)).toBe(pinnedBetaPub); // TOFU pin MUST survive!
+
+    // Sending to expired Beta now fails loudly with `离线超24h被自动移出` history reason!
+    const failExpired = a.send({ text: "still there?", mentions: ["Beta"] });
+    expect(failExpired.ok).toBe(false);
+    expect(failExpired.info).toContain("离线超24h被自动移出");
+
+    // 4. seenMessages warmup on restore(): restoring Gamma from snapshot pre-populates seenMessages from snap.inbox
+    const existingMsgId = c.getInbox(10)[0]!.messageId;
+    await c.suspend();
+    const cRestored = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "qfix:c",
+      snapshotDir: snapDirC,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(cRestored);
+    await cRestored.restore({ timeoutMs: 2_000 });
+    expect((cRestored as any).seenMessages.has(existingMsgId)).toBe(true);
   });
 });

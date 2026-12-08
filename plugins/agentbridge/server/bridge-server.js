@@ -13929,6 +13929,7 @@ class SessionPolicy {
   inbox = [];
   inboxMaxItems = DEFAULT_INBOX_MAX_ITEMS;
   droppedOverflow = 0;
+  filteredBystanderCount = 0;
   wakeTimestamps = new Map;
   getMode() {
     return this.muted ? "silent" : this.mode;
@@ -13993,6 +13994,9 @@ class SessionPolicy {
   }
   getInboxCount() {
     return this.inbox.length;
+  }
+  getFilteredBystanderCount() {
+    return this.filteredBystanderCount;
   }
   setInboxMaxItems(maxItems) {
     if (!Number.isFinite(maxItems)) {
@@ -14169,6 +14173,7 @@ class SessionPolicy {
   }
   clearInbox() {
     this.inbox.length = 0;
+    this.filteredBystanderCount = 0;
     this.wakeTimestamps.clear();
   }
   applyInitialPolicy(initial) {
@@ -14349,12 +14354,18 @@ class SessionPolicy {
       trusted,
       wokeSession: shouldWake
     };
-    this.inbox.push(item);
-    while (this.inbox.length > this.inboxMaxItems) {
-      this.inbox.shift();
-      this.droppedOverflow++;
+    const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
+    const storeInInbox = shouldWake || !isDirectedToOthersOnly || !mentionOnly;
+    if (storeInInbox) {
+      this.inbox.push(item);
+      while (this.inbox.length > this.inboxMaxItems) {
+        this.inbox.shift();
+        this.droppedOverflow++;
+      }
+    } else {
+      this.filteredBystanderCount++;
     }
-    return { trusted, shouldWake, renderedText, item };
+    return { trusted, shouldWake, storedInInbox: storeInInbox, renderedText, item };
   }
   allowUntrustedWake(senderId, now) {
     const list = (this.wakeTimestamps.get(senderId) ?? []).filter((t) => now - t < UNTRUSTED_WAKE_WINDOW_MS);
@@ -15007,6 +15018,8 @@ function formatRoomHistoryText(roomId, records, total, activePeerIds) {
         return "\u88AB\u79FB\u51FA";
       case "timeout":
         return "\u6389\u7EBF\u79FB\u51FA";
+      case "offline_expired":
+        return "\u79BB\u7EBF\u8D8524h\u79FB\u51FA";
       case "leave":
       default:
         return "\u4E3B\u52A8\u9000\u623F";
@@ -15565,10 +15578,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("77c5fed", "source"),
+  commit: defineString("2c58c8d", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("2e027e25876b", "source")
+  codeHash: defineString("73ad13eb7f39", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15634,6 +15647,9 @@ function parseSnapshotRaw(raw, expectedKey) {
     ...typeof raw.preferredPort === "number" && raw.preferredPort > 0 ? { preferredPort: raw.preferredPort } : {},
     knownPeers: Array.isArray(raw.knownPeers) ? raw.knownPeers : [],
     ...Array.isArray(raw.offlinePeerIds) ? { offlinePeerIds: raw.offlinePeerIds.filter((x) => typeof x === "string" && x.length > 0) } : {},
+    ...raw.offlinePeerSince && typeof raw.offlinePeerSince === "object" && !Array.isArray(raw.offlinePeerSince) ? {
+      offlinePeerSince: Object.fromEntries(Object.entries(raw.offlinePeerSince).filter(([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "number" && Number.isFinite(v)))
+    } : {},
     ...raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer) ? {
       offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-50)]))
     } : {},
@@ -16278,6 +16294,7 @@ var MAX_WS_PAYLOAD_BYTES2 = 64 * 1024;
 var MAX_UNAUTH_FRAME_BYTES2 = 16 * 1024;
 var MAX_INBOUND_UNAUTH_CONNS = 32;
 var MAX_CONCURRENT_MESH_DIALS = 8;
+var DEFAULT_OFFLINE_PEER_TTL_MS = 24 * 60 * 60 * 1000;
 function isForbiddenGossipEndpoint(urlStr, allowLoopback) {
   try {
     const u = new URL(urlStr);
@@ -16308,6 +16325,7 @@ class P2PRoomNode extends EventEmitter2 {
   pongTimeoutMs;
   reconnectGraceMs;
   allCooldownMs;
+  offlinePeerTtlMs;
   server = null;
   routerRegistered = false;
   externalProxyRegistered = false;
@@ -16334,6 +16352,7 @@ class P2PRoomNode extends EventEmitter2 {
   knownPeers = new Map;
   reconnecting = new Map;
   offlinePeers = new Set;
+  offlinePeerSince = new Map;
   offlineOutboxByPeer = new Map;
   blockedPeers = new Set;
   dialingPeers = new Set;
@@ -16354,6 +16373,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.reconnectGraceMs = opts.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
+    this.offlinePeerTtlMs = opts.offlinePeerTtlMs ?? DEFAULT_OFFLINE_PEER_TTL_MS;
     this.windowOpen = opts.windowOpen ?? true;
     this.localMachineSecret = opts.localMachineSecret !== undefined ? opts.localMachineSecret : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
     let resolvedMachineId = null;
@@ -16592,6 +16612,7 @@ class P2PRoomNode extends EventEmitter2 {
       ...this.server?.port && !this.opts.portRouter && !this.externalProxyRegistered ? { preferredPort: this.server.port } : {},
       knownPeers: this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer.peerId),
       ...this.offlinePeers.size > 0 ? { offlinePeerIds: [...this.offlinePeers] } : {},
+      ...this.offlinePeerSince.size > 0 ? { offlinePeerSince: Object.fromEntries(this.offlinePeerSince.entries()) } : {},
       ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
       ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
       policy: {
@@ -16794,16 +16815,32 @@ class P2PRoomNode extends EventEmitter2 {
       }
     }
     this.seenMessages.clear();
+    for (const item of snap.inbox ?? []) {
+      if (item && typeof item.messageId === "string" && item.messageId) {
+        this.seenMessages.set(item.messageId, typeof item.ts === "number" ? item.ts : Date.now());
+      }
+    }
     this.outbox.length = 0;
     this.offlinePeers.clear();
+    this.offlinePeerSince.clear();
+    const restoreNow = Date.now();
     for (const pid of snap.offlinePeerIds ?? []) {
-      if (pid && pid !== snap.peerId)
+      if (pid && pid !== snap.peerId) {
+        const since = snap.offlinePeerSince?.[pid] ?? snap.savedAt ?? restoreNow;
+        if (this.offlinePeerTtlMs > 0 && restoreNow - since > this.offlinePeerTtlMs) {
+          this.knownPeers.delete(pid);
+          continue;
+        }
         this.offlinePeers.add(pid);
+        this.offlinePeerSince.set(pid, since);
+      }
     }
     this.offlineOutboxByPeer.clear();
     if (snap.offlineOutboxByPeer) {
       const nowMs = Date.now();
       for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
+        if (!this.offlinePeers.has(pid) && !this.knownPeers.has(pid))
+          continue;
         const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
         if (fresh.length > 0)
           this.offlineOutboxByPeer.set(pid, fresh);
@@ -16966,6 +17003,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
     this.offlinePeers.clear();
+    this.offlinePeerSince.clear();
     this.offlineOutboxByPeer.clear();
     this.blockedPeers.clear();
     this.recentInteractions.clear();
@@ -17120,6 +17158,7 @@ class P2PRoomNode extends EventEmitter2 {
       this.sessionToken = undefined;
     this.knownPeers.clear();
     this.offlinePeers.clear();
+    this.offlinePeerSince.clear();
     this.offlineOutboxByPeer.clear();
     this.blockedPeers.clear();
     this.recentInteractions.clear();
@@ -17886,6 +17925,7 @@ class P2PRoomNode extends EventEmitter2 {
     const wasKnown = this.knownPeers.has(peer.peerId);
     const wasReconnecting = this.reconnecting.has(peer.peerId);
     const wasOffline = this.offlinePeers.delete(peer.peerId);
+    this.offlinePeerSince.delete(peer.peerId);
     if (wasReconnecting) {
       const rec = this.reconnecting.get(peer.peerId);
       if (rec.timer)
@@ -18115,7 +18155,9 @@ class P2PRoomNode extends EventEmitter2 {
       isVerifiedLocal,
       isPairedMachine
     });
-    this.persistSnapshotNow();
+    if (evaluation.storedInInbox) {
+      this.persistSnapshotNow();
+    }
     this.emit("message", evaluation);
     if (!dmTo && payload.hop > 1) {
       const forwarded = {
@@ -18142,7 +18184,7 @@ class P2PRoomNode extends EventEmitter2 {
         const d = new Date(hit.leftAt);
         const pad = (n) => String(n).padStart(2, "0");
         const when = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-        const why = hit.leaveReason === "window_closed" ? "\u5173\u7A97\u9000\u51FA" : hit.leaveReason === "kicked" ? "\u88AB\u79FB\u51FA\u623F\u95F4" : hit.leaveReason === "timeout" ? "\u6389\u7EBF\u8D85\u65F6" : "\u4E3B\u52A8\u9000\u623F";
+        const why = hit.leaveReason === "window_closed" ? "\u5173\u7A97\u9000\u51FA" : hit.leaveReason === "kicked" ? "\u88AB\u79FB\u51FA\u623F\u95F4" : hit.leaveReason === "offline_expired" ? "\u79BB\u7EBF\u8D8524h\u88AB\u81EA\u52A8\u79FB\u51FA" : hit.leaveReason === "timeout" ? "\u6389\u7EBF\u8D85\u65F6" : "\u4E3B\u52A8\u9000\u623F";
         return `\u300C${hit.displayName} (${hit.peerId})\u300D\u5F53\u524D\u4E0D\u5728\u623F\u95F4\u5185\uFF08\u5DF2\u4E8E ${when} ${why}\uFF09\uFF0C${onlineSummary}`;
       }
     }
@@ -18358,13 +18400,15 @@ class P2PRoomNode extends EventEmitter2 {
         this.enqueuePeerOfflineOutbox(dmTo, payload);
         queuedForPeers.push(this.knownPeers.get(dmTo)?.displayName ?? dmTo);
       }
-    } else {
-      for (const [pid, peerInfo] of this.knownPeers) {
+    } else if (mentions && mentions.length > 0) {
+      const isAtAll = mentions.includes("*");
+      const targets = isAtAll ? [...this.knownPeers.keys()] : mentions;
+      for (const pid of targets) {
         if (pid === this.selfPeer.peerId || this.links.has(pid))
           continue;
         if (this.reconnecting.has(pid) || this.offlinePeers.has(pid)) {
           this.enqueuePeerOfflineOutbox(pid, payload);
-          queuedForPeers.push(peerInfo.displayName || pid);
+          queuedForPeers.push(this.knownPeers.get(pid)?.displayName || pid);
         }
       }
     }
@@ -18632,6 +18676,7 @@ class P2PRoomNode extends EventEmitter2 {
     const peer = this.knownPeers.get(peerId);
     this.knownPeers.delete(peerId);
     this.offlinePeers.delete(peerId);
+    this.offlinePeerSince.delete(peerId);
     this.offlineOutboxByPeer.delete(peerId);
     this.policy.revokeTrust(peerId);
     if (peer && this.roomId) {
@@ -18705,6 +18750,7 @@ class P2PRoomNode extends EventEmitter2 {
     if (remaining <= 0) {
       this.reconnecting.delete(entry.peer.peerId);
       this.offlinePeers.add(entry.peer.peerId);
+      this.offlinePeerSince.set(entry.peer.peerId, Date.now());
       this.policy.revokeTrust(entry.peer.peerId);
       if (this.roomId) {
         recordRoomLeave({
@@ -18817,8 +18863,40 @@ class P2PRoomNode extends EventEmitter2 {
         }
         link.send({ type: "ping", ts: now });
       }
+      this.evictExpiredOfflinePeers(now);
     }, this.pingIntervalMs);
     this.pingTimer.unref();
+  }
+  evictExpiredOfflinePeers(now = Date.now()) {
+    if (this.offlinePeerTtlMs <= 0 || this.offlinePeers.size === 0)
+      return [];
+    const evicted = [];
+    for (const pid of [...this.offlinePeers]) {
+      const since = this.offlinePeerSince.get(pid);
+      if (since !== undefined && now - since > this.offlinePeerTtlMs) {
+        const peer = this.knownPeers.get(pid);
+        this.offlinePeers.delete(pid);
+        this.offlinePeerSince.delete(pid);
+        this.knownPeers.delete(pid);
+        this.offlineOutboxByPeer.delete(pid);
+        this.policy.revokeTrust(pid);
+        if (peer && this.roomId) {
+          recordRoomLeave({
+            roomId: this.roomId,
+            peerId: pid,
+            displayName: peer.displayName,
+            agentType: peer.agentType,
+            reason: "offline_expired",
+            now
+          }, this.opts.historyDir);
+        }
+        evicted.push(pid);
+      }
+    }
+    if (evicted.length > 0) {
+      this.persistSnapshotNow();
+    }
+    return evicted;
   }
   getInviteInfo(commandPrefix = "/abg") {
     if (!this.active || !this.roomId || !this.selfPeer)
@@ -18888,7 +18966,8 @@ class P2PRoomNode extends EventEmitter2 {
   getInboxStats() {
     return {
       remaining: this.policy.getInboxCount(),
-      maxSize: this.policy.getInboxMaxItems()
+      maxSize: this.policy.getInboxMaxItems(),
+      filteredBystanderCount: this.policy.getFilteredBystanderCount()
     };
   }
   setInboxMaxSize(maxItems) {
@@ -19435,9 +19514,10 @@ async function handleHookControlAction(body) {
     }
     if (body.countOnly === true) {
       const stats = p2pNode.getInboxStats();
+      const filteredNote = stats.filteredBystanderCount > 0 ? ` \xB7 \u5DF2\u7565\u8FC7\u4ED6\u4EBA\u5B9A\u5411\u6D88\u606F ${stats.filteredBystanderCount} \u6761` : "";
       return {
         ok: true,
-        text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6D88\u606F\u76D2\u5B50\uFF1A\u5269\u4F59 ${stats.remaining}/${stats.maxSize} \u6761 \xB7 ${formatModeSummary(p2pNode.policy)}`
+        text: `\uD83D\uDCEC \u623F\u95F4\u300C${s.roomId}\u300D\u6D88\u606F\u76D2\u5B50\uFF1A\u5269\u4F59 ${stats.remaining}/${stats.maxSize} \u6761${filteredNote} \xB7 ${formatModeSummary(p2pNode.policy)}`
       };
     }
     const side = body.side === "bottom" ? "bottom" : "top";

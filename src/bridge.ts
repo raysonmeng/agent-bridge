@@ -339,9 +339,10 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
     }
     if (body.countOnly === true) {
       const stats = p2pNode.getInboxStats();
+      const filteredNote = stats.filteredBystanderCount > 0 ? ` · 已略过他人定向消息 ${stats.filteredBystanderCount} 条` : "";
       return {
         ok: true,
-        text: `📬 房间「${s.roomId}」消息盒子：剩余 ${stats.remaining}/${stats.maxSize} 条 · ${formatModeSummary(p2pNode.policy)}`,
+        text: `📬 房间「${s.roomId}」消息盒子：剩余 ${stats.remaining}/${stats.maxSize} 条${filteredNote} · ${formatModeSummary(p2pNode.policy)}`,
       };
     }
     const side: "top" | "bottom" = body.side === "bottom" ? "bottom" : "top";

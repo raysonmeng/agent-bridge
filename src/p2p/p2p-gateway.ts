@@ -1336,6 +1336,7 @@ export class P2PGatewayServer {
                 items: [],
                 remaining: stats.remaining,
                 maxSize: stats.maxSize,
+                filteredBystanderCount: stats.filteredBystanderCount,
                 countOnly: true,
               },
             });
