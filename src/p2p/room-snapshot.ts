@@ -159,7 +159,7 @@ function parseSnapshotRaw(
           offlineOutboxByPeer: Object.fromEntries(
             Object.entries(raw.offlineOutboxByPeer)
               .filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0)
-              .map(([k, v]) => [k, (v as ChatPayload[]).slice(-50)]),
+              .map(([k, v]) => [k, (v as ChatPayload[]).slice(-1000)]),
           ),
         }
       : {}),

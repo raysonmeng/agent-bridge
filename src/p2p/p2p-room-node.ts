@@ -269,7 +269,9 @@ interface ReconnectEntry {
 
 const MAX_SEEN_IDS = 2048;
 const SEEN_TTL_MS = 20 * 60 * 1000;
-const MAX_OUTBOX = 50;
+const MAX_OUTBOX = 1000;
+const MAX_OFFLINE_OUTBOX_PER_PEER = 1000;
+const RECENT_INTERACTION_ALERT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const MAX_AUTH_FAILS = 5;
 const AUTH_LOCKOUT_MS = 60_000;
 const INBOUND_HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -378,7 +380,7 @@ export class P2PRoomNode extends EventEmitter {
   private readonly offlinePeers = new Set<string>();
   /** Epoch ms when each peer transitioned into `offlinePeers` (for 24h auto-eviction). */
   private readonly offlinePeerSince = new Map<string, number>();
-  /** Per-peer offline outbox (max 50 msgs / 24h TTL per offline/reconnecting target peer, persisted in snapshot). */
+  /** Per-peer offline outbox (max 1000 msgs / 24h TTL per offline/reconnecting target peer, persisted in snapshot). */
   private readonly offlineOutboxByPeer = new Map<string, ChatPayload[]>();
   /** Remote peerIds locally blocked by human/leader kick (cannot reconnect or deliver chat until unblocked). */
   private readonly blockedPeers = new Set<string>();
@@ -712,7 +714,7 @@ export class P2PRoomNode extends EventEmitter {
     const offlineOutboxRecord: Record<string, ChatPayload[]> = {};
     const nowMs = Date.now();
     for (const [pid, msgs] of this.offlineOutboxByPeer) {
-      const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-50);
+      const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-MAX_OFFLINE_OUTBOX_PER_PEER);
       if (fresh.length > 0) offlineOutboxRecord[pid] = fresh;
     }
     const record: P2PRoomSnapshot = {
@@ -1003,7 +1005,9 @@ export class P2PRoomNode extends EventEmitter {
       const nowMs = Date.now();
       for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
         if (!this.offlinePeers.has(pid) && !this.knownPeers.has(pid)) continue;
-        const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
+        const fresh = msgs
+          .filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000)
+          .slice(-MAX_OFFLINE_OUTBOX_PER_PEER);
         if (fresh.length > 0) this.offlineOutboxByPeer.set(pid, fresh);
       }
     }
@@ -2867,7 +2871,7 @@ export class P2PRoomNode extends EventEmitter {
       mentions = resolvedMentions.slice(0, 20);
     }
 
-    // Record direct interaction targets so if any of them leaves within 15 minutes we alert THIS session!
+    // Record direct interaction targets so if any of them leaves within 1 hour we alert THIS session!
     const nowTs = Date.now();
     if (dmTo) {
       this.recentInteractions.set(dmTo, nowTs);
@@ -2995,7 +2999,7 @@ export class P2PRoomNode extends EventEmitter {
   private enqueuePeerOfflineOutbox(peerId: string, payload: ChatPayload): void {
     const nowMs = Date.now();
     const list = (this.offlineOutboxByPeer.get(peerId) ?? []).filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
-    if (list.length >= 50) list.shift();
+    if (list.length >= MAX_OFFLINE_OUTBOX_PER_PEER) list.shift();
     list.push(payload);
     this.offlineOutboxByPeer.set(peerId, list);
   }
@@ -3268,11 +3272,10 @@ export class P2PRoomNode extends EventEmitter {
         this.opts.historyDir,
       );
       // Targeted leave alert: ONLY wake THIS session if we directly interacted (`@mention` or DM)
-      // with the departing peer within the last 15 minutes (never spam unrelated peers!).
+      // with the departing peer within the last 1 hour (never spam unrelated peers!).
       const lastInteract = this.recentInteractions.get(peerId);
       this.recentInteractions.delete(peerId);
-      const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
-      if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+      if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
         const why =
           leaveReason === "window_closed"
             ? "已关窗退出房间"
@@ -3360,8 +3363,7 @@ export class P2PRoomNode extends EventEmitter {
         );
         const lastInteract = this.recentInteractions.get(entry.peer.peerId);
         this.recentInteractions.delete(entry.peer.peerId);
-        const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
-        if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && !this.policy.isMuted()) {
+        if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && !this.policy.isMuted()) {
           const noticeText = `你近期对话的成员 ${entry.peer.displayName} (${entry.peer.peerId}) 已掉线超时，暂无法实时接收消息`;
           const notice: SystemNoticeEvaluation = {
             messageId: randomUUID(),

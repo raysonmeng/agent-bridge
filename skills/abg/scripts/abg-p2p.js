@@ -1305,7 +1305,7 @@ function formatModeSummary(policy) {
       return `observe\uFF08\u8F6C\u8FF0\u4E0D\u6267\u884C\xB7${scopeTag}\uFF1A${snap.wakeScope === "mention-only" ? "\u4EC5 @\u4F60/@\u6240\u6709\u4EBA/\u79C1\u4FE1 \u63A8\u9001\u8F6C\u8FF0\uFF0C\u5176\u4F59\u9759\u9ED8\u5B58 inbox" : "\u5168\u623F\u6D88\u606F\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\uFF0C\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B"}\uFF1B\u6D88\u606F\u76D2\u5B50 [${snap.inboxCount}/${snap.inboxMaxItems}]\uFF09`;
   }
 }
-var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]", P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]", P2P_SYSTEM_MARKER = "\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4]", DEFAULT_INBOX_MAX_ITEMS = 100, MIN_INBOX_MAX_ITEMS = 10, MAX_INBOX_MAX_ITEMS = 1000, MAX_BODY_CHARS = 4000, UNTRUSTED_WAKE_WINDOW_MS = 1e4, UNTRUSTED_WAKE_MAX_PER_WINDOW = 8, DEFAULT_PEER_TRUST_TTL_MS;
+var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]", P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]", P2P_SYSTEM_MARKER = "\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4]", DEFAULT_INBOX_MAX_ITEMS = 1000, MIN_INBOX_MAX_ITEMS = 10, MAX_INBOX_MAX_ITEMS = 1000, MAX_BODY_CHARS = 4000, UNTRUSTED_WAKE_WINDOW_MS = 1e4, UNTRUSTED_WAKE_MAX_PER_WINDOW = 8, DEFAULT_PEER_TRUST_TTL_MS;
 var init_session_policy = __esm(() => {
   init_protocol();
   DEFAULT_PEER_TRUST_TTL_MS = 2 * 60 * 60 * 1000;
@@ -3549,10 +3549,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("2c58c8d", "source"),
+    commit: defineString("3796ed1", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("73ad13eb7f39", "source")
+    codeHash: defineString("8cca0d6bda84", "source")
   });
 });
 
@@ -3618,7 +3618,7 @@ function parseSnapshotRaw(raw, expectedKey) {
       offlinePeerSince: Object.fromEntries(Object.entries(raw.offlinePeerSince).filter(([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "number" && Number.isFinite(v)))
     } : {},
     ...raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer) ? {
-      offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-50)]))
+      offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-1000)]))
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     policy: {
@@ -4739,7 +4739,7 @@ function sanitizePeerInfo(raw) {
     ...windowOpen !== undefined ? { windowOpen } : {}
   };
 }
-var MAX_SEEN_IDS = 2048, SEEN_TTL_MS, MAX_OUTBOX = 50, MAX_AUTH_FAILS = 5, AUTH_LOCKOUT_MS2 = 60000, INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4, MAX_WS_PAYLOAD_BYTES2, MAX_UNAUTH_FRAME_BYTES2, MAX_INBOUND_UNAUTH_CONNS = 32, MAX_CONCURRENT_MESH_DIALS = 8, DEFAULT_OFFLINE_PEER_TTL_MS, P2PRoomNode;
+var MAX_SEEN_IDS = 2048, SEEN_TTL_MS, MAX_OUTBOX = 1000, MAX_OFFLINE_OUTBOX_PER_PEER = 1000, RECENT_INTERACTION_ALERT_WINDOW_MS, MAX_AUTH_FAILS = 5, AUTH_LOCKOUT_MS2 = 60000, INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4, MAX_WS_PAYLOAD_BYTES2, MAX_UNAUTH_FRAME_BYTES2, MAX_INBOUND_UNAUTH_CONNS = 32, MAX_CONCURRENT_MESH_DIALS = 8, DEFAULT_OFFLINE_PEER_TTL_MS, P2PRoomNode;
 var init_p2p_room_node = __esm(() => {
   init_protocol();
   init_session_policy();
@@ -4750,6 +4750,7 @@ var init_p2p_room_node = __esm(() => {
   init_mode_grant();
   init_machine_trust();
   SEEN_TTL_MS = 20 * 60 * 1000;
+  RECENT_INTERACTION_ALERT_WINDOW_MS = 60 * 60 * 1000;
   MAX_WS_PAYLOAD_BYTES2 = 64 * 1024;
   MAX_UNAUTH_FRAME_BYTES2 = 16 * 1024;
   DEFAULT_OFFLINE_PEER_TTL_MS = 24 * 60 * 60 * 1000;
@@ -5029,7 +5030,7 @@ var init_p2p_room_node = __esm(() => {
       const offlineOutboxRecord = {};
       const nowMs = Date.now();
       for (const [pid, msgs] of this.offlineOutboxByPeer) {
-        const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-50);
+        const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-MAX_OFFLINE_OUTBOX_PER_PEER);
         if (fresh.length > 0)
           offlineOutboxRecord[pid] = fresh;
       }
@@ -5277,7 +5278,7 @@ var init_p2p_room_node = __esm(() => {
         for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
           if (!this.offlinePeers.has(pid) && !this.knownPeers.has(pid))
             continue;
-          const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
+          const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-MAX_OFFLINE_OUTBOX_PER_PEER);
           if (fresh.length > 0)
             this.offlineOutboxByPeer.set(pid, fresh);
         }
@@ -6897,7 +6898,7 @@ var init_p2p_room_node = __esm(() => {
     enqueuePeerOfflineOutbox(peerId, payload) {
       const nowMs = Date.now();
       const list = (this.offlineOutboxByPeer.get(peerId) ?? []).filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
-      if (list.length >= 50)
+      if (list.length >= MAX_OFFLINE_OUTBOX_PER_PEER)
         list.shift();
       list.push(payload);
       this.offlineOutboxByPeer.set(peerId, list);
@@ -7125,8 +7126,7 @@ var init_p2p_room_node = __esm(() => {
         }, this.opts.historyDir);
         const lastInteract = this.recentInteractions.get(peerId);
         this.recentInteractions.delete(peerId);
-        const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
-        if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+        if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
           const why = leaveReason === "window_closed" ? "\u5DF2\u5173\u7A97\u9000\u51FA\u623F\u95F4" : leaveReason === "kicked" ? "\u5DF2\u88AB\u79FB\u51FA\u623F\u95F4" : "\u5DF2\u4E3B\u52A8\u9000\u51FA\u623F\u95F4";
           const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
           const notice = {
@@ -7198,8 +7198,7 @@ var init_p2p_room_node = __esm(() => {
           }, this.opts.historyDir);
           const lastInteract = this.recentInteractions.get(entry.peer.peerId);
           this.recentInteractions.delete(entry.peer.peerId);
-          const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
-          if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && !this.policy.isMuted()) {
+          if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && !this.policy.isMuted()) {
             const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
             const notice = {
               messageId: randomUUID2(),
@@ -8823,7 +8822,7 @@ async function runP2PGateway(args) {
     console.error(`[abg-p2p-gateway] uncaughtException: ${err?.stack ?? String(err)}`);
   });
 }
-var AGY_BATCH_WINDOW_MS = 300, AGY_MAX_BATCH_CHARS = 5500, MAX_PENDING_BACKLOG = 32, DEFAULT_SESSION_IDLE_TTL_MS;
+var AGY_BATCH_WINDOW_MS = 300, AGY_MAX_BATCH_CHARS = 5500, MAX_PENDING_BACKLOG = 1000, DEFAULT_SESSION_IDLE_TTL_MS;
 var init_p2p_gateway = __esm(() => {
   init_atomic_json();
   init_antigravity_transport();
@@ -9622,7 +9621,7 @@ async function runP2P(rawArgs) {
     } else if (first === "max" || first === "cap" || first === "limit") {
       const n = Number.parseInt(filtered[1] ?? "", 10);
       if (!Number.isFinite(n) || n < 10 || n > 1000) {
-        console.error("\u7528\u6CD5\uFF1Aabg p2p inbox max <\u4E0A\u9650>\uFF08\u8303\u56F4 10\u20131000\uFF0C\u9ED8\u8BA4 100\uFF09");
+        console.error("\u7528\u6CD5\uFF1Aabg p2p inbox max <\u4E0A\u9650>\uFF08\u8303\u56F4 10\u20131000\uFF0C\u9ED8\u8BA4 1000\uFF09");
         process.exitCode = 1;
         return;
       }

@@ -231,7 +231,7 @@ export class ClaudeAdapter extends EventEmitter {
               limit: { type: "number", description: "Number of messages to pull (default 1)." },
               keep: { type: "boolean", description: "Set true to peek without popping from the deque." },
               count_only: { type: "boolean", description: "Set true to only check remaining/max message count." },
-              set_max_size: { type: "number", description: "Set bounded deque max size (10–1000, default 100)." },
+              set_max_size: { type: "number", description: "Set bounded deque max size (10–1000, default 1000)." },
             },
             required: [],
           },

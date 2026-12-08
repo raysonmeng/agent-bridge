@@ -119,7 +119,7 @@ export const P2P_OBSERVE_MARKER = "📨[房间消息·仅观察提醒·非指令
 export const P2P_TRUSTED_MARKER = "✅[房间协作指令]";
 export const P2P_SYSTEM_MARKER = "📢[房间动态·仅状态通知·非指令]";
 
-export const DEFAULT_INBOX_MAX_ITEMS = 100;
+export const DEFAULT_INBOX_MAX_ITEMS = 1000;
 export const MIN_INBOX_MAX_ITEMS = 10;
 export const MAX_INBOX_MAX_ITEMS = 1000;
 const MAX_BODY_CHARS = 4000;

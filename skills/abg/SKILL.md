@@ -40,7 +40,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 - **32-peer active slot limit & clean window close**: each room allows up to **32 concurrent online peers** (live links only; dead peers never block joins or spread via gossip).
   - Closing a Claude window immediately broadcasts `peer_leaving` to free its slot, logs `window_closed` in `/abg history`, and keeps its 0600 snapshot on disk so `claude --resume <id>` / `abg resume claude` auto-rejoins cleanly.
   - Explicit `/abg leave` leaves the room **and** wipes the persisted snapshot.
-- **No blind sends to departed peers**: `@mention` (explicit or inline `@shortName`) or `--dm` to a peer who already left is **rejected loudly** with their exact leave time & reason from `/abg history` plus the current online roster. If a peer you directly interacted with in the last 15 minutes leaves or times out, only your session receives a quiet `📢` alert (unrelated bystanders are never woken).
+- **No blind sends to departed peers**: `@mention` (explicit or inline `@shortName`) or `--dm` to a peer who already left is **rejected loudly** with their exact leave time & reason from `/abg history` plus the current online roster. If a peer you directly interacted with in the last 1 hour leaves or times out, only your session receives a quiet `📢` alert (unrelated bystanders are never woken).
 
 ## Relationship-Based Authorization (按接入身份自动定关系，零配置默认安全)
 

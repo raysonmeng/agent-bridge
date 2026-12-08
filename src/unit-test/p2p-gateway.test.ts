@@ -3050,5 +3050,6 @@ describe("Restart persistence with exact authorization restoration", () => {
     nodes.push(cRestored);
     await cRestored.restore({ timeoutMs: 2_000 });
     expect((cRestored as any).seenMessages.has(existingMsgId)).toBe(true);
+    expect(cRestored.getInboxStats().maxSize).toBe(1000);
   });
 });

@@ -68,7 +68,7 @@ interface HostedSession {
 
 const AGY_BATCH_WINDOW_MS = 300;
 const AGY_MAX_BATCH_CHARS = 5500;
-const MAX_PENDING_BACKLOG = 32;
+const MAX_PENDING_BACKLOG = 1000;
 const DEFAULT_SESSION_IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 export function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()): string {

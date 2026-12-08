@@ -13882,7 +13882,7 @@ function initialPolicyRequiresGrant(policy) {
 var P2P_OBSERVE_MARKER = "\uD83D\uDCE8[\u623F\u95F4\u6D88\u606F\xB7\u4EC5\u89C2\u5BDF\u63D0\u9192\xB7\u975E\u6307\u4EE4]";
 var P2P_TRUSTED_MARKER = "\u2705[\u623F\u95F4\u534F\u4F5C\u6307\u4EE4]";
 var P2P_SYSTEM_MARKER = "\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4]";
-var DEFAULT_INBOX_MAX_ITEMS = 100;
+var DEFAULT_INBOX_MAX_ITEMS = 1000;
 var MIN_INBOX_MAX_ITEMS = 10;
 var MAX_INBOX_MAX_ITEMS = 1000;
 var MAX_BODY_CHARS = 4000;
@@ -15186,7 +15186,7 @@ class ClaudeAdapter extends EventEmitter {
               limit: { type: "number", description: "Number of messages to pull (default 1)." },
               keep: { type: "boolean", description: "Set true to peek without popping from the deque." },
               count_only: { type: "boolean", description: "Set true to only check remaining/max message count." },
-              set_max_size: { type: "number", description: "Set bounded deque max size (10\u20131000, default 100)." }
+              set_max_size: { type: "number", description: "Set bounded deque max size (10\u20131000, default 1000)." }
             },
             required: []
           }
@@ -15578,10 +15578,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("2c58c8d", "source"),
+  commit: defineString("3796ed1", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("73ad13eb7f39", "source")
+  codeHash: defineString("8cca0d6bda84", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15651,7 +15651,7 @@ function parseSnapshotRaw(raw, expectedKey) {
       offlinePeerSince: Object.fromEntries(Object.entries(raw.offlinePeerSince).filter(([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "number" && Number.isFinite(v)))
     } : {},
     ...raw.offlineOutboxByPeer && typeof raw.offlineOutboxByPeer === "object" && !Array.isArray(raw.offlineOutboxByPeer) ? {
-      offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-50)]))
+      offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-1000)]))
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     policy: {
@@ -16286,7 +16286,9 @@ function verifyMachineProof(params) {
 // src/p2p/p2p-room-node.ts
 var MAX_SEEN_IDS = 2048;
 var SEEN_TTL_MS = 20 * 60 * 1000;
-var MAX_OUTBOX = 50;
+var MAX_OUTBOX = 1000;
+var MAX_OFFLINE_OUTBOX_PER_PEER = 1000;
+var RECENT_INTERACTION_ALERT_WINDOW_MS = 60 * 60 * 1000;
 var MAX_AUTH_FAILS = 5;
 var AUTH_LOCKOUT_MS = 60000;
 var INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4;
@@ -16593,7 +16595,7 @@ class P2PRoomNode extends EventEmitter2 {
     const offlineOutboxRecord = {};
     const nowMs = Date.now();
     for (const [pid, msgs] of this.offlineOutboxByPeer) {
-      const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-50);
+      const fresh = msgs.filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000).slice(-MAX_OFFLINE_OUTBOX_PER_PEER);
       if (fresh.length > 0)
         offlineOutboxRecord[pid] = fresh;
     }
@@ -16841,7 +16843,7 @@ class P2PRoomNode extends EventEmitter2 {
       for (const [pid, msgs] of Object.entries(snap.offlineOutboxByPeer)) {
         if (!this.offlinePeers.has(pid) && !this.knownPeers.has(pid))
           continue;
-        const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-50);
+        const fresh = msgs.filter((m) => m && typeof m.messageId === "string" && nowMs - (m.ts ?? 0) < 24 * 60 * 60 * 1000).slice(-MAX_OFFLINE_OUTBOX_PER_PEER);
         if (fresh.length > 0)
           this.offlineOutboxByPeer.set(pid, fresh);
       }
@@ -18461,7 +18463,7 @@ class P2PRoomNode extends EventEmitter2 {
   enqueuePeerOfflineOutbox(peerId, payload) {
     const nowMs = Date.now();
     const list = (this.offlineOutboxByPeer.get(peerId) ?? []).filter((m) => nowMs - m.ts < 24 * 60 * 60 * 1000);
-    if (list.length >= 50)
+    if (list.length >= MAX_OFFLINE_OUTBOX_PER_PEER)
       list.shift();
     list.push(payload);
     this.offlineOutboxByPeer.set(peerId, list);
@@ -18689,8 +18691,7 @@ class P2PRoomNode extends EventEmitter2 {
       }, this.opts.historyDir);
       const lastInteract = this.recentInteractions.get(peerId);
       this.recentInteractions.delete(peerId);
-      const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
-      if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+      if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
         const why = leaveReason === "window_closed" ? "\u5DF2\u5173\u7A97\u9000\u51FA\u623F\u95F4" : leaveReason === "kicked" ? "\u5DF2\u88AB\u79FB\u51FA\u623F\u95F4" : "\u5DF2\u4E3B\u52A8\u9000\u51FA\u623F\u95F4";
         const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
         const notice = {
@@ -18762,8 +18763,7 @@ class P2PRoomNode extends EventEmitter2 {
         }, this.opts.historyDir);
         const lastInteract = this.recentInteractions.get(entry.peer.peerId);
         this.recentInteractions.delete(entry.peer.peerId);
-        const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
-        if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && !this.policy.isMuted()) {
+        if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && !this.policy.isMuted()) {
           const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
           const notice = {
             messageId: randomUUID3(),

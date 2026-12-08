@@ -745,7 +745,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     } else if (first === "max" || first === "cap" || first === "limit") {
       const n = Number.parseInt(filtered[1] ?? "", 10);
       if (!Number.isFinite(n) || n < 10 || n > 1000) {
-        console.error("用法：abg p2p inbox max <上限>（范围 10–1000，默认 100）");
+        console.error("用法：abg p2p inbox max <上限>（范围 10–1000，默认 1000）");
         process.exitCode = 1;
         return;
       }
