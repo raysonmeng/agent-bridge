@@ -78,6 +78,13 @@ import {
 } from "./gateway-client";
 import { isAllowedWsUpgrade, wsOriginRejectedResponse } from "../ws-origin-guard";
 import { ensureLocalMachineSecret } from "./mode-grant";
+import {
+  ensureMachineIdentity,
+  isTrustedMachinePublicKey,
+  signMachineProof,
+  verifyMachineProof,
+  type MachineIdentity,
+} from "./machine-trust";
 
 export interface P2PRoomNodeOptions {
   agentType: P2PAgentType;
@@ -106,6 +113,10 @@ export interface P2PRoomNodeOptions {
   historyDir?: string;
   /** Optional override for the per-machine secret used for `localProof` verification (for unit testing remote machines). */
   localMachineSecret?: string;
+  /** Optional directory storing `machine-identity.json` and `trusted-machines.json` (for cross-machine pairing & tests). */
+  machineDir?: string;
+  /** Optional explicit machine identity override (for unit testing paired machines). */
+  machineIdentity?: MachineIdentity;
   /** Initial window-open liveness flag advertised to peers (default true for live host windows, false for parked/offline mailboxes). */
   windowOpen?: boolean;
   pingIntervalMs?: number;
@@ -201,6 +212,8 @@ export interface RoomStatusSnapshot {
       reconnecting: boolean;
       offline?: boolean;
       local?: boolean;
+      pairedMachine?: boolean;
+      pairedMachineLabel?: string;
       watched: boolean;
       trusted: boolean;
     }
@@ -223,6 +236,7 @@ interface InboundSocketData {
   serverNonce?: string;
   peer?: PeerInfo;
   peerIdentityPubKey?: string;
+  peerMachinePubKey?: string;
   lastPongAt: number;
 }
 
@@ -300,6 +314,10 @@ export class P2PRoomNode extends EventEmitter {
   private readonly peerPublicKeys = new Map<string, string>();
   /** PeerIds verified via direct cryptographic `localProof` handshake as running on THIS machine under THIS OS user (never propagated via gossip!). */
   private readonly verifiedLocalPeers = new Set<string>();
+  /** PeerIds whose machine Ed25519 signature was cryptographically verified during direct handshake (`peerId -> machinePublicKey`). */
+  private readonly verifiedPeerMachineKeys = new Map<string, string>();
+  /** Persistent Ed25519 machine identity for cross-machine pairing (`machine-identity.json`). */
+  private readonly machineIdentity: MachineIdentity | null;
   /** Ephemeral per-machine 0600 secret under `/tmp/abg-p2p-<uid>/local-machine-secret`. */
   private readonly localMachineSecret: string;
   /** Display names authenticated during direct handshake (never overwritten by unverified peer_list gossip). */
@@ -356,6 +374,17 @@ export class P2PRoomNode extends EventEmitter {
       opts.localMachineSecret !== undefined
         ? opts.localMachineSecret
         : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
+    let resolvedMachineId: MachineIdentity | null = null;
+    if (opts.machineIdentity) {
+      resolvedMachineId = opts.machineIdentity;
+    } else {
+      try {
+        resolvedMachineId = ensureMachineIdentity(opts.machineDir);
+      } catch {
+        resolvedMachineId = null;
+      }
+    }
+    this.machineIdentity = resolvedMachineId;
   }
 
   get active(): boolean {
@@ -1260,6 +1289,7 @@ export class P2PRoomNode extends EventEmitter {
     this.identity = null;
     this.peerPublicKeys.clear();
     this.verifiedLocalPeers.clear();
+    this.verifiedPeerMachineKeys.clear();
     if (opts.explicit) this.sessionToken = undefined;
     this.knownPeers.clear();
     this.offlinePeers.clear();
@@ -1497,6 +1527,10 @@ export class P2PRoomNode extends EventEmitter {
         typeof frame.identityPubKey === "string" && frame.identityPubKey.length > 0 && frame.identityPubKey.length <= 256
           ? frame.identityPubKey
           : undefined;
+      sess.data.peerMachinePubKey =
+        typeof frame.machinePubKey === "string" && frame.machinePubKey.length > 0 && frame.machinePubKey.length <= 256
+          ? frame.machinePubKey
+          : undefined;
       sess.data.state = "await_auth";
 
       // Anti-spoofing TOFU check: if we already pinned an Ed25519 public key for this peerId,
@@ -1543,6 +1577,17 @@ export class P2PRoomNode extends EventEmitter {
           })
         : undefined;
 
+      const serverMachineProof = this.machineIdentity
+        ? signMachineProof({
+            privateKeyBase64: this.machineIdentity.privateKey,
+            role: "server",
+            roomId: this.roomId,
+            clientNonce: frame.clientNonce,
+            serverNonce,
+            peerId: this.selfPeer.peerId,
+          })
+        : undefined;
+
       this.sendInboundSession(sess, {
         type: "challenge",
         proto: P2P_PROTO_VERSION,
@@ -1553,6 +1598,9 @@ export class P2PRoomNode extends EventEmitter {
         peer: this.selfPeer,
         ...(this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {}),
         ...(serverLocalProof ? { serverLocalProof } : {}),
+        ...(this.machineIdentity && serverMachineProof
+          ? { machinePubKey: this.machineIdentity.publicKey, serverMachineProof }
+          : {}),
       });
       return;
     }
@@ -1634,6 +1682,27 @@ export class P2PRoomNode extends EventEmitter {
         }
       } else {
         this.verifiedLocalPeers.delete(sess.data.peer.peerId);
+      }
+
+      // Verify cross-machine Ed25519 machineProof (checked dynamically against `trusted-machines.json` on each message/status!)
+      const clientMachinePub = sess.data.peerMachinePubKey;
+      if (
+        clientMachinePub &&
+        typeof frame.clientMachineProof === "string" &&
+        frame.clientMachineProof &&
+        verifyMachineProof({
+          publicKeyBase64: clientMachinePub,
+          signatureBase64: frame.clientMachineProof,
+          role: "client",
+          roomId: this.roomId,
+          clientNonce: sess.data.clientNonce,
+          serverNonce: sess.data.serverNonce,
+          peerId: sess.data.peer.peerId,
+        })
+      ) {
+        this.verifiedPeerMachineKeys.set(sess.data.peer.peerId, clientMachinePub);
+      } else {
+        this.verifiedPeerMachineKeys.delete(sess.data.peer.peerId);
       }
 
       if (sess.handshakeTimer) {
@@ -1846,6 +1915,7 @@ export class P2PRoomNode extends EventEmitter {
         clientNonce,
         peer: selfPeer,
         ...(selfIdentity ? { identityPubKey: selfIdentity.publicKey } : {}),
+        ...(this.machineIdentity ? { machinePubKey: this.machineIdentity.publicKey } : {}),
       };
       try {
         socket.send(JSON.stringify(hello));
@@ -1944,6 +2014,30 @@ export class P2PRoomNode extends EventEmitter {
             this.verifiedLocalPeers.delete(serverPeer.peerId);
           }
 
+          // Verify server cross-machine Ed25519 machineProof
+          const serverMachinePub =
+            typeof frame.machinePubKey === "string" && frame.machinePubKey.length > 0 && frame.machinePubKey.length <= 256
+              ? frame.machinePubKey
+              : undefined;
+          if (
+            serverMachinePub &&
+            typeof frame.serverMachineProof === "string" &&
+            frame.serverMachineProof &&
+            verifyMachineProof({
+              publicKeyBase64: serverMachinePub,
+              signatureBase64: frame.serverMachineProof,
+              role: "server",
+              roomId,
+              clientNonce,
+              serverNonce: frame.serverNonce,
+              peerId: serverPeer.peerId,
+            })
+          ) {
+            this.verifiedPeerMachineKeys.set(serverPeer.peerId, serverMachinePub);
+          } else {
+            this.verifiedPeerMachineKeys.delete(serverPeer.peerId);
+          }
+
           remotePeer = serverPeer;
           const clientProof = computeHandshakeProof({
             key: roomKey,
@@ -1973,12 +2067,23 @@ export class P2PRoomNode extends EventEmitter {
                 peerId: selfPeer.peerId,
               })
             : undefined;
+          const clientMachineProof = this.machineIdentity
+            ? signMachineProof({
+                privateKeyBase64: this.machineIdentity.privateKey,
+                role: "client",
+                roomId,
+                clientNonce,
+                serverNonce: frame.serverNonce,
+                peerId: selfPeer.peerId,
+              })
+            : undefined;
           socket.send(
             JSON.stringify({
               type: "auth",
               clientProof,
               ...(clientIdentitySig ? { clientIdentitySig } : {}),
               ...(clientLocalProof ? { clientLocalProof } : {}),
+              ...(clientMachineProof ? { clientMachineProof } : {}),
             }),
           );
           return;
@@ -2270,6 +2375,10 @@ export class P2PRoomNode extends EventEmitter {
     // NEVER the relaying node `ingressPeerId`!
     const isVerifiedLocal =
       allowExecutionTrust && this.verifiedLocalPeers.has(payload.originPeerId);
+    const originMachinePub = allowExecutionTrust ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
+    const isPairedMachine = Boolean(
+      originMachinePub && isTrustedMachinePublicKey(originMachinePub, this.opts.machineDir),
+    );
 
     // System presence/mode broadcasts (`kind === "system"`) emit on a dedicated `systemNotice` channel
     // so they surface to live sessions (even under `--mention-only`, except `silent`) WITHOUT polluting
@@ -2294,6 +2403,7 @@ export class P2PRoomNode extends EventEmitter {
     const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
       allowExecutionTrust,
       isVerifiedLocal,
+      isPairedMachine,
     });
     this.persistSnapshotNow();
     this.emit("message", evaluation);
@@ -3000,14 +3110,18 @@ export class P2PRoomNode extends EventEmitter {
     const peers = this.listKnownPeers().map((p) => {
       const isSelf = p.peerId === this.selfPeer?.peerId;
       const isLocal = isSelf || this.verifiedLocalPeers.has(p.peerId);
+      const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(p.peerId) : undefined;
+      const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
+      const isPaired = Boolean(pairedEntry);
       return {
         ...p,
         connected: isSelf || this.links.has(p.peerId),
         reconnecting: this.reconnecting.has(p.peerId),
         offline: this.offlinePeers.has(p.peerId),
         local: isLocal,
+        ...(isPaired ? { pairedMachine: true, pairedMachineLabel: pairedEntry!.label } : {}),
         watched: watched.has(p.peerId),
-        trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal }),
+        trusted: this.policy.isPeerTrusted(p.peerId, { isVerifiedLocal: isLocal, isPairedMachine: isPaired }),
       };
     });
     return {

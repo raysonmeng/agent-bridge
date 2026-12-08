@@ -27,14 +27,17 @@ const HELP_CHEATSHEET = [
   "  /abg say @对方 <内容>                         # 定向 @ 发言（正文 @短名 自动识别；另支持 --all / --dm <短名>）",
   "  /abg rooms                                   # 查看本机活跃房间列表",
   "  /abg leave                                   # 退出当前房间并清除快照",
-  "快捷口令：/abg 全信任 | 信任本机 | 只读 | 免打扰 | 谁在 | 来过谁 | 踢出 <短名> | 退房",
-  "进阶管理：",
+  "快捷口令：/abg 提级 <短名> | 降级 <短名> | 免打扰 | 恢复 | 谁在 | 来过谁 | 踢出 <短名> | 退房",
+  "关系与进阶管理（默认按接入身份自动定权：本机/绑定机→协作，外部→只读问询）：",
+  "  /abg trust <短名|id>                         # 本房内临时提级某个外部对话为协作权限（/abg untrust 撤销）",
+  "  /abg mute | /abg unmute                      # 静音免打扰（收进消息盒子）/ 恢复默认关系自动授权",
+  "  /abg mode [local-trust|observe|silent] [--all|--mention-only] # 高级模式与唤醒范围切换",
   "  /abg invite                                  # 打印带局域网地址+密钥的跨机邀请卡",
   "  /abg history [房名] [条数]                    # 查看来过房间的历史成员（关窗退房释放名额后仍可查）",
   "  /abg inbox [top|bottom [N]] [--keep]         # 消息盒子（默认拉顶部最旧 1 条；另支持 peek/count/max <N>）",
-  "  /abg mode [local-trust|observe [id]|silent|trust <id>|untrust <id>|full-trust] [--all|--mention-only]",
   "  /abg kick <短名|id> [--force] [原因]          # 踢出本机离线/僵尸会话（活窗口需加 --force；远程仅本机屏蔽）",
   "  /abg unkick <peerId>                         # 解除对远程节点的本机屏蔽",
+  "  abg machine id | trust <卡片> | list | untrust <id>  # 跨机长期绑定（绑定后所有房间等同本机）",
 ].join("\n");
 
 function resolveRuntimeRoot() {
@@ -306,6 +309,10 @@ function parseAbgPrompt(prompt) {
   if (!m) return null;
   const sub = m[1].toLowerCase();
   const rest = (m[2] ?? "").trim();
+  if (sub === "trust") return { sub: "mode", rest: `trust ${rest}`.trim() };
+  if (sub === "untrust") return { sub: "mode", rest: `untrust ${rest}`.trim() };
+  if (sub === "mute") return { sub: "mode", rest: "silent" };
+  if (sub === "unmute") return { sub: "mode", rest: `local-trust ${rest}`.trim() };
   if (
     ["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
   ) {
@@ -350,6 +357,17 @@ function parseAbgPrompt(prompt) {
   const kickZh = /^(?:踢[出掉]?|移出)\s+(.+)$/.exec(fullRest);
   if (kickZh) {
     return { sub: "kick", rest: kickZh[1].trim() };
+  }
+  const promoteZh = /^(?:提级|授权|信任)\s+(.+)$/.exec(fullRest);
+  if (promoteZh) {
+    return { sub: "mode", rest: `trust ${promoteZh[1].trim()}` };
+  }
+  const demoteZh = /^(?:降级|撤销|取消信任)\s+(.+)$/.exec(fullRest);
+  if (demoteZh) {
+    return { sub: "mode", rest: `untrust ${demoteZh[1].trim()}` };
+  }
+  if (/^(?:恢复|取消静音|取消免打扰)$/.test(fullRest)) {
+    return { sub: "mode", rest: "local-trust" };
   }
   return null;
 }

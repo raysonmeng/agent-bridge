@@ -2289,4 +2289,100 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(rec2!.joinCount).toBeGreaterThanOrEqual(2);
     expect(rec2!.leftAt).toBeUndefined();
   });
+
+  test("relationship-based trust: paired remote machine auto-executes like local, unpaired remote stays external Q&A unless promoted per-peer in this room, and untrustMachine revokes immediately", async () => {
+    const { ensureMachineIdentity, formatMachinePairingCard, trustMachineCard, untrustMachine } = await import("../p2p/machine-trust");
+    const idxDir = mkTemp("abg-rel-idx-");
+    const dirA = mkTemp("abg-rel-mA-");
+    const dirPaired = mkTemp("abg-rel-mB-");
+    const dirGuest = mkTemp("abg-rel-mC-");
+
+    const idA = ensureMachineIdentity(dirA);
+    const idPaired = ensureMachineIdentity(dirPaired);
+    const idGuest = ensureMachineIdentity(dirGuest);
+
+    // Pair Machine B onto Machine A (`abg machine trust <card>`)
+    const cardPaired = formatMachinePairingCard(idPaired);
+    const trustedEntry = trustMachineCard(cardPaired, { dir: dirA, labelOverride: "gpu-box" });
+    expect(trustedEntry.machineId).toBe(idPaired.machineId);
+
+    // Three nodes on THREE DIFFERENT machines (different localMachineSecret!)
+    const hostA = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: "secret-machine-A",
+      machineDir: dirA,
+      machineIdentity: idA,
+      log: () => {},
+    });
+    const pairedB = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: "secret-machine-B",
+      machineDir: dirPaired,
+      machineIdentity: idPaired,
+      log: () => {},
+    });
+    const guestC = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: "secret-machine-C",
+      machineDir: dirGuest,
+      machineIdentity: idGuest,
+      log: () => {},
+    });
+    nodes.push(hostA, pairedB, guestC);
+
+    const rA = await hostA.join({ room: "rel-room", name: "HostA" });
+    const rB = await pairedB.join({ room: "rel-room", name: "PairedGpu", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    const rC = await guestC.join({ room: "rel-room", name: "GuestBob", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    await waitFor(() => hostA.getStatus().peers.length === 3);
+
+    // 1. Status immediately reflects paired machine vs external guest!
+    const st1 = hostA.getStatus();
+    const pB = st1.peers.find((p) => p.peerId === rB.peerId);
+    const pC = st1.peers.find((p) => p.peerId === rC.peerId);
+    expect(pB?.local).toBe(false);
+    expect(pB?.pairedMachine).toBe(true);
+    expect(pB?.pairedMachineLabel).toBe("gpu-box");
+    expect(pB?.trusted).toBe(true);
+    expect(pC?.local).toBe(false);
+    expect(pC?.pairedMachine).toBeUndefined();
+    expect(pC?.trusted).toBe(false);
+
+    const events: any[] = [];
+    hostA.on("message", (ev) => events.push(ev));
+
+    // 2. Paired machine `@HostA` -> automatically trusted (`✅[房间协作指令]`)!
+    pairedB.send({ text: "run build on A", mentions: [rA.peerId] });
+    await waitFor(() => events.length === 1);
+    expect(events[0]!.trusted).toBe(true);
+    expect(events[0]!.renderedText).toContain("✅[房间协作指令]");
+
+    // 3. Unpaired external guest `@HostA` -> read-only Q&A (`📨`, external Q&A guidance, NOT trusted)!
+    guestC.send({ text: "how is auth designed?", mentions: [rA.peerId] });
+    await waitFor(() => events.length === 2);
+    expect(events[1]!.trusted).toBe(false);
+    expect(events[1]!.shouldWake).toBe(true);
+    expect(events[1]!.renderedText).toContain("外部问询·只读上下文");
+
+    // 4. Promote ONLY GuestBob in THIS room (`grantTrust`), keeping local-trust mode intact!
+    hostA.commitPolicy((p) => p.grantTrust(rC.peerId));
+    expect(hostA.policy.getMode()).toBe("local-trust");
+    guestC.send({ text: "now run tests with me", mentions: [rA.peerId] });
+    await waitFor(() => events.length === 3);
+    expect(events[2]!.trusted).toBe(true);
+    expect(events[2]!.renderedText).toContain("✅[房间协作指令]");
+
+    // 5. Revoke GuestBob's per-room promotion AND unpair gpu-box -> both immediately drop back to read-only Q&A!
+    hostA.commitPolicy((p) => p.revokeTrust(rC.peerId));
+    expect(untrustMachine("gpu-box", dirA)?.machineId).toBe(idPaired.machineId);
+    pairedB.send({ text: "after unpair attempt", mentions: [rA.peerId] });
+    await waitFor(() => events.length === 4);
+    expect(events[3]!.trusted).toBe(false);
+    expect(events[3]!.renderedText).toContain("外部问询·只读上下文");
+  });
 });

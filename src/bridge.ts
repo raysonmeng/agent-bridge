@@ -254,12 +254,14 @@ function formatQuickStatusText(): string {
       const tags: string[] = [p.agentType];
       if (p.peerId === s.peerId) tags.push("你");
       else if (p.local === true) tags.push("本机");
-      else if (p.local === false) tags.push("远程");
+      else if (p.pairedMachine === true) tags.push(`绑定机${p.pairedMachineLabel ? `:${p.pairedMachineLabel}` : ""}`);
+      else if (p.local === false) tags.push("外部");
       if (p.reconnecting) tags.push("重连中");
       else if (p.offline) tags.push("离线");
       else if (!p.connected) tags.push("经中继");
-      if (p.trusted) tags.push("已授信✅");
+      if (p.trusted) tags.push("协作✅");
       else if (p.watched) tags.push("定向接收👁️");
+      else if (p.peerId !== s.peerId) tags.push("只读问询💬");
       if (p.modeTag) tags.push(`模式:${p.modeTag}`);
       return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
     }),

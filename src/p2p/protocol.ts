@@ -76,6 +76,8 @@ export type P2PFrame =
       peer: PeerInfo;
       /** Optional Ed25519 SPKI public key (base64) for anti-spoofing peerId binding (TOFU). */
       identityPubKey?: string;
+      /** Optional persistent Ed25519 machine public key (base64) for cross-machine paired trust (`[绑定机]`). */
+      machinePubKey?: string;
     }
   | {
       type: "challenge";
@@ -91,6 +93,10 @@ export type P2PFrame =
       serverIdentitySig?: string;
       /** Optional same-machine proof (HMAC with owner-only 0600 local machine secret). */
       serverLocalProof?: string;
+      /** Optional persistent Ed25519 machine public key (base64) of the server machine. */
+      machinePubKey?: string;
+      /** Optional Ed25519 signature by the server's machine key over the handshake transcript. */
+      serverMachineProof?: string;
     }
   | {
       type: "auth";
@@ -99,6 +105,8 @@ export type P2PFrame =
       clientIdentitySig?: string;
       /** Optional same-machine proof (HMAC with owner-only 0600 local machine secret). */
       clientLocalProof?: string;
+      /** Optional Ed25519 signature by the client's machine key over the handshake transcript. */
+      clientMachineProof?: string;
     }
   | {
       type: "welcome";

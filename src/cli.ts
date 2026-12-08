@@ -70,6 +70,9 @@ async function main(command: string | undefined, restArgs: string[]) {
     case "skill":
       await (await import("./cli/p2p")).runSkill(restArgs);
       break;
+    case "machine":
+      await (await import("./cli/machine")).runMachine(restArgs);
+      break;
     case "join":
       await (await import("./cli/p2p")).runP2P(["join", ...restArgs]);
       break;
@@ -129,6 +132,7 @@ P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
   p2p gateway [status | start | stop | install | uninstall]
   p2p leave
   p2p-grant <join ... --full-trust|--trust <id> | trust <id> | untrust <id> | full-trust | kick <id> --force | unpin <id>>
+  machine id | trust <card> | list | untrust <id>   Long-term Ed25519 pairing for your own remote machines
 
 Setup & Diagnostics:
   init               Install global /abg skill, Claude plugin, and start 18765 P2P gateway
