@@ -3637,10 +3637,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("d5f2bd8", "source"),
+    commit: defineString("b9aec8b", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("e5fe55c6a1f0", "source")
+    codeHash: defineString("7d59f6fcda3e", "source")
   });
 });
 
@@ -11242,6 +11242,9 @@ async function main(command, restArgs) {
     case "wake":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["wake", ...restArgs]);
       break;
+    case "leader":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["leader", ...restArgs]);
+      break;
     case "kick":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["kick", ...restArgs]);
       break;
@@ -11279,9 +11282,9 @@ Launchers (all backed by the single 18765 P2P kernel):
   resume [claude|codex]                       Resume the latest Claude session or Codex thread here
 
 P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
-  join <room> [--name <name>] [--key <key>|--public] [--peer <url,...>]
+  join <room> [--name <name>] [--notify <peer,...>] [--leader] [--key <key>|--public] [--peer <url,...>]
   rooms | who | history [room] [N] | invite | say <text> | inbox
-  mute | unmute | wake <mention|all> | kick <short|id> [reason] | unkick <short|id>
+  mute | unmute | wake <mention|all> | leader [on|off] | kick <short|id> [reason] | unkick <short|id>
   p2p current-room | gateway [status | start | stop | install | uninstall]
   leave
   p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>

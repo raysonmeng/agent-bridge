@@ -108,10 +108,10 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 3. **默认即安全问答**：对方自动标为 `[外部 · 只读问询💬]`，可安全互相查资料答疑，绝不会自动改你文件；若确需临时结对干活，人类手动 `/abg trust bob`（2h 自动过期，随时 `/abg untrust bob`）；问完 `/abg leave` 清钥退房。
 
 ## Locate the Runner (Agy / Codex / CLI)
-Prefer global `abg` when available (`abg join` / `abg say` / `abg who` / `abg p2p ...` / `abg p2p-grant ...` / `abg machine ...`).
-If `abg` is not in `PATH`, fall back to the bundled runtime relative to `SKILL_DIR`:
-- macOS / Linux: `node "$SKILL_DIR/scripts/run-with-bun.mjs" "$SKILL_DIR/scripts/abg-p2p.js"`
-- Windows: `node "$SKILL_DIR\scripts\run-with-bun.mjs" "$SKILL_DIR\scripts\abg-p2p.js"`
+- **ALWAYS try global `abg` first** (short commands work directly: `abg join <room>`, `abg who`, `abg say @peer <text>`, `abg leader`, `abg rooms`, `abg history`, `abg inbox`, `abg leave`, `abg p2p-grant ...`, `abg machine ...`).
+- **Fallback ONLY if `abg` is not found in `PATH`** (`command not found`): use the bundled runtime relative to `SKILL_DIR`:
+  - macOS / Linux: `node "$SKILL_DIR/scripts/run-with-bun.mjs" "$SKILL_DIR/scripts/abg-p2p.js" p2p <subcommand> ...`
+  - Windows: `node "$SKILL_DIR\scripts\run-with-bun.mjs" "$SKILL_DIR\scripts\abg-p2p.js" p2p <subcommand> ...`
 
 ## Host-Specific Execution Rules
 1. **Claude Code**:
