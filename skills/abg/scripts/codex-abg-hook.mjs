@@ -146,6 +146,10 @@ function parseCodexAbgPrompt(prompt) {
   if (/^(?:恢复|取消静音|取消免打扰)$/.test(fullRest)) {
     return { sub: "unmute", tokens: [] };
   }
+  const oldTrustZh = /^(?:信任|授权)\s+(.+)$/.exec(fullRest);
+  if (oldTrustZh) {
+    return { sub: "migrate_trust", tokens: [oldTrustZh[1].trim()] };
+  }
   return null;
 }
 
@@ -166,9 +170,7 @@ function isCodexDesktopEnv(env = process.env) {
   return Boolean(
     orig.includes("codex desktop") ||
       env.CODEX_APP_RUNTIME_CLI_PATH ||
-      env.CODEX_APP_TOOLS_PIPE_PATH ||
-      env.BROWSER_USE_CODEX_APP_VERSION ||
-      env.BROWSER_USE_CODEX_APP_BUILD_FLAVOR,
+      env.CODEX_APP_TOOLS_PIPE_PATH,
   );
 }
 
@@ -232,6 +234,9 @@ if (!cmd) process.exit(0);
 
 if (cmd.sub === "help") {
   stopWithOutput(HELP_CHEATSHEET);
+}
+if (cmd.sub === "migrate_trust") {
+  stopWithOutput(`ℹ️ 快捷口令已升级为「提级」以防与「信任本机」误触：请改为输入 \`$abg 提级 ${cmd.tokens[0] ?? ""}\` 或 \`$abg trust ${cmd.tokens[0] ?? ""}\`。`);
 }
 
 const threadId = typeof payload.session_id === "string" && payload.session_id.trim() ? payload.session_id.trim() : "";

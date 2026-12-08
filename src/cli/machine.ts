@@ -9,13 +9,14 @@ import {
 import { rmSync } from "node:fs";
 
 /**
- * Security boundary: mutating cross-machine Ed25519 trust (`pair` / `unpair` / `rotate`)
- * grants or revokes machine-wide control across ALL rooms. Refuse silent execution when
- * invoked from inside an AI agent's tool shell (Claude Code / Antigravity / Codex) so an
- * indirect prompt injection cannot permanently pair an attacker's machine.
+ * Workflow guardrail: mutating cross-machine Ed25519 trust (`pair` / `unpair` / `rotate`)
+ * grants or revokes machine-wide control across ALL rooms. Refuse execution when invoked
+ * from inside an AI agent's tool shell (Claude Code / Antigravity / Codex) so accidental or
+ * prompt-injected agent calls do not pair a remote machine silently.
+ * Note: under the same OS UID this is a workflow/injection guardrail, not an OS privilege
+ * boundary against an unrestricted local shell; keep `abg machine` OFF Always Allow!
  */
 export function detectAgentSessionHost(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env.AGENTBRIDGE_ALLOW_AGENT_MACHINE_MUTATION === "1") return null;
   if (env.CLAUDECODE === "1" || env.CLAUDE_CODE_ENTRYPOINT) return "Claude Code";
   if (env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN) return "Antigravity";
   if (env.CODEX_THREAD_ID || env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE) return "Codex";
@@ -25,7 +26,7 @@ export function detectAgentSessionHost(env: NodeJS.ProcessEnv = process.env): st
 function assertHumanTerminalForMachineMutation(sub: string, jsonOutput: boolean): boolean {
   const agentHost = detectAgentSessionHost();
   if (!agentHost) return true;
-  const msg = `⛔ 安全策略拒绝：禁止在 ${agentHost} 代理会话内执行 \`abg machine ${sub}\`（跨机配对/解绑/轮换属于机器级最高授权，请用户亲自在本地终端执行）。`;
+  const msg = `⛔ 拒绝在 ${agentHost} 代理会话内执行 \`abg machine ${sub}\`（跨机配对/解绑/轮换属于机器级最高授权，请用户亲自在本地终端执行）。`;
   if (jsonOutput) {
     console.log(JSON.stringify({ ok: false, error: msg }));
   } else {

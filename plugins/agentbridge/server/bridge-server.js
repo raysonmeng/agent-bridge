@@ -6507,7 +6507,7 @@ var require_dist = __commonJS(function(exports, module) {
 });
 
 // src/bridge.ts
-import { chmodSync as chmodSync7, existsSync as existsSync12, mkdirSync as mkdirSync11, readFileSync as readFileSync8, rmSync as rmSync5, writeFileSync as writeFileSync4 } from "fs";
+import { chmodSync as chmodSync7, existsSync as existsSync12, mkdirSync as mkdirSync11, readdirSync as readdirSync4, readFileSync as readFileSync8, rmSync as rmSync5, writeFileSync as writeFileSync4 } from "fs";
 import { randomBytes as randomBytes3, timingSafeEqual as timingSafeEqual2 } from "crypto";
 import { execFileSync as execFileSync3 } from "child_process";
 import { join as join11 } from "path";
@@ -15565,10 +15565,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("e86b429", "source"),
+  commit: defineString("77c5fed", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("dfd70adad3b0", "source")
+  codeHash: defineString("2e027e25876b", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -19476,6 +19476,20 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
     if (!p2pNode.active) {
       return { ok: false, text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\uFF0C\u65E0\u6CD5\u5207\u6362\u6A21\u5F0F\u3002\u8BF7\u5148 `/abg join <\u623F\u95F4\u540D>`\u3002" };
     }
+    const isPrivilegedModeAction = modeAction === "trust" || modeAction === "untrust" || modeAction === "full-trust";
+    if (isPrivilegedModeAction) {
+      const grant = consumeHumanModeGrant(process.cwd(), undefined, {
+        sessionId: boundClaudeSessionId || undefined
+      });
+      const actionMatches = grant && grant.action === modeAction;
+      const peerMatches = modeAction === "full-trust" || !grant?.peerId || grant.peerId === peerId;
+      if (!actionMatches || !peerMatches) {
+        return {
+          ok: false,
+          text: "\u26D4 \u5B89\u5168\u7B56\u7565\u62D2\u7EDD\uFF1A\u63D0\u6743\u64CD\u4F5C\u5FC5\u987B\u901A\u8FC7\u4EBA\u7C7B\u5728\u804A\u5929\u6846\u8F93\u5165 `/abg trust <\u77ED\u540D>` / `/abg untrust <\u77ED\u540D>` \u89E6\u53D1\uFF08\u7F3A\u5C11\u4E00\u6B21\u6027 Hook \u6388\u6743\u51ED\u8BC1\uFF09"
+        };
+      }
+    }
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent")
         policy.setSilent();
@@ -19510,6 +19524,18 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
   }
   if (action === "join") {
     const rawOptions = body.options ?? {};
+    if (initialPolicyRequiresGrant(rawOptions.initialPolicy)) {
+      const consumed = consumeHumanJoinPolicyGrant(process.cwd(), rawOptions.room, {
+        sessionId: boundClaudeSessionId || undefined
+      });
+      if (!consumed.grant) {
+        return {
+          ok: false,
+          text: consumed.warning ?? "\u26D4 \u5B89\u5168\u7B56\u7565\u62D2\u7EDD\uFF1A\u8FDB\u623F\u63D0\u6743\u7F3A\u5C11\u4E00\u6B21\u6027 Hook \u6388\u6743\u51ED\u8BC1\uFF0C\u8BF7\u5728\u804A\u5929\u6846\u76F4\u63A5\u8F93\u5165 `/abg join ...`\u3002"
+        };
+      }
+      rawOptions.initialPolicy = consumed.grant.policy;
+    }
     const options = rawOptions.name ? rawOptions : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
     const res = await p2pNode.join(options);
     const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
@@ -19670,6 +19696,37 @@ function ensureMonitorStreamServer() {
   });
   return { port: monitorStreamServer.port, streamSecret: monitorStreamSecret, controlSecret: bridgeControlSecret };
 }
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+function pruneStaleBridgeControlFiles(dir) {
+  try {
+    for (const entry of readdirSync4(dir)) {
+      if (!entry.endsWith(".json"))
+        continue;
+      const full = join11(dir, entry);
+      try {
+        const rec = JSON.parse(readFileSync8(full, "utf-8"));
+        const claudeDead = typeof rec.claudePid === "number" && !isPidAlive(rec.claudePid);
+        const bridgeDead = typeof rec.bridgePid === "number" && !isPidAlive(rec.bridgePid);
+        if (claudeDead || bridgeDead) {
+          rmSync5(full, { force: true });
+        }
+      } catch {
+        try {
+          rmSync5(full, { force: true });
+        } catch {}
+      }
+    }
+  } catch {}
+}
 function registerClaudeBridgeControl() {
   if (!hostClaudePid)
     return;
@@ -19680,7 +19737,9 @@ function registerClaudeBridgeControl() {
     try {
       chmodSync7(dir, 448);
     } catch {}
+    pruneStaleBridgeControlFiles(dir);
     const file = join11(dir, `${hostClaudePid}.json`);
+    rmSync5(file, { force: true });
     writeFileSync4(file, JSON.stringify({
       claudePid: hostClaudePid,
       bridgePid: process.pid,

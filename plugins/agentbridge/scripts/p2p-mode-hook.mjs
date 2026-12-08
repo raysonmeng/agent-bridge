@@ -16,7 +16,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -376,7 +376,21 @@ function parseAbgPrompt(prompt) {
   if (/^(?:恢复|取消静音|取消免打扰)$/.test(fullRest)) {
     return { sub: "mode", rest: "unmute" };
   }
+  const oldTrustZh = /^(?:信任|授权)\s+(.+)$/.exec(fullRest);
+  if (oldTrustZh) {
+    return { sub: "migrate_trust", rest: oldTrustZh[1].trim() };
+  }
   return null;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
 }
 
 function findClaudeBridgeControl() {
@@ -390,7 +404,16 @@ function findClaudeBridgeControl() {
       if (existsSync(candidate)) {
         const rec = JSON.parse(readFileSync(candidate, "utf-8"));
         if (rec && typeof rec.port === "number" && typeof rec.secret === "string") {
-          return rec;
+          // Guard against PID reuse / crashed old bridge records: verify bridgePid is still alive!
+          if (typeof rec.bridgePid === "number" && !isPidAlive(rec.bridgePid)) {
+            try {
+              rmSync(candidate, { force: true });
+            } catch {
+              /* ignore */
+            }
+          } else {
+            return rec;
+          }
         }
       }
       const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
@@ -498,6 +521,9 @@ if (!cmd) {
 if (cmd.sub === "help") {
   stopWithOutput(HELP_CHEATSHEET);
 }
+if (cmd.sub === "migrate_trust") {
+  stopWithOutput(`ℹ️ 快捷口令已升级为「提级」以防与「信任本机」误触：请改为输入 \`/abg 提级 ${cmd.rest}\` 或 \`/abg trust ${cmd.rest}\`。`);
+}
 
 const cwd = payload.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const sessionId = hookSessionId || process.env.AGENTBRIDGE_CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID || undefined;
@@ -564,6 +590,17 @@ if (bridgeRec) {
     } else if (cmd.sub === "mode") {
       const parsedMode = parseModeArgs(cmd.rest);
       if (parsedMode) {
+        // Security: privileged trust elevation (`trust` / `untrust` / `full-trust`) MUST mint a
+        // fresh one-shot 0600 mode-grant file BEFORE calling `/control`, which verifies & consumes it!
+        if (parsedMode.action === "trust" || parsedMode.action === "untrust" || parsedMode.action === "full-trust") {
+          writeGrantFile(grantDir, `${hash}.json`, {
+            id: randomUUID(),
+            ...parsedMode,
+            issuedAt: Date.now(),
+            cwd,
+            ...(sessionId ? { sessionId } : {}),
+          });
+        }
         const r = await callBridgeControl(
           bridgeRec,
           withSid({
@@ -581,6 +618,17 @@ if (bridgeRec) {
       // plain unwrapped `claude` still needs one model turn on `join` so it can arm built-in `Monitor`.
       const parsedJoin = parseJoinFull(cmd.rest);
       if (parsedJoin) {
+        if (parsedJoin.initialPolicy) {
+          writeGrantFile(grantDir, `join-${hash}.json`, {
+            id: randomUUID(),
+            kind: "join",
+            expectedRoom: parsedJoin.expectedRoom,
+            policy: parsedJoin.initialPolicy,
+            issuedAt: Date.now(),
+            cwd,
+            ...(sessionId ? { sessionId } : {}),
+          });
+        }
         const r = await callBridgeControl(bridgeRec, withSid({ action: "join", options: parsedJoin.options }));
         if (r?.text) stopWithOutput(r.text);
       }

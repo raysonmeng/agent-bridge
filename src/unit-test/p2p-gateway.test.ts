@@ -2458,11 +2458,11 @@ describe("Restart persistence with exact authorization restoration", () => {
     // 1. Leader directly @mentions ci-owner (creating recent interaction); bystander never interacted with ci-owner
     const firstSend = leader.send({ text: "跑一下流水线", mentions: ["ci-owner"] });
     expect(firstSend.ok).toBe(true);
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => worker.getInbox(5).length >= 1, 5_000);
 
     // 2. ci-owner closes its window (`leaveForResume`) -> Leader gets targeted wake alert, bystander stays completely quiet!
     await worker.leaveForResume();
-    await waitFor(() => leader.getStatus().peers.length === 2 && leaderAlerts.length === 1);
+    await waitFor(() => leader.getStatus().peers.length === 2 && leaderAlerts.length === 1, 8_000);
     expect(leaderAlerts[0]!.text).toContain("ci-owner");
     expect(leaderAlerts[0]!.text).toContain("已关窗退出房间");
     expect(bystanderAlerts.length).toBe(0);
@@ -2729,13 +2729,136 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(codexSent[0]).toContain("房间成员动态通知");
     expect(codexSent[1]).toContain("严禁自动干活");
 
-    // 6c. Verify bridge.ts `/control` strictly checks `X-ABG-Control-Secret` (never accepts `X-ABG-Stream-Secret` or `monitorStreamSecret`)
-    const { readFileSync: readSrc } = await import("node:fs");
-    const bridgeSrc = readSrc(join(process.cwd(), "src/bridge.ts"), "utf-8");
-    const controlBlockMatch = /url\.pathname === "\/control"[\s\S]{0,600}verifySecret\(bridgeControlSecret/.exec(bridgeSrc);
-    expect(controlBlockMatch).not.toBeNull();
-    expect(controlBlockMatch![0]).toContain("x-abg-control-secret");
-    expect(controlBlockMatch![0]).not.toContain("x-abg-stream-secret");
+    // 6c. Behavioral HTTP test on a real spawned `bridge.ts` control/stream server:
+    //     - Wrong secret (or `X-ABG-Stream-Secret`) on `/control` MUST return 401
+    //     - Valid `X-ABG-Control-Secret` on `/control` `modeAction=full-trust` WITHOUT one-shot hook grant MUST be rejected
+    //     - With a real one-shot hook grant file, `/control` `modeAction=full-trust` succeeds AND consumes the grant (replay rejected!)
+    const { spawn: spawnChild } = await import("node:child_process");
+    const { existsSync: pathExists, readdirSync: lsDir, readFileSync: readUtf8, writeFileSync: writeF, chmodSync: chmodF } = await import("node:fs");
+    const fakeBinDir = mkTemp("abg-fake-claude-");
+    const fakeClaudePath = join(fakeBinDir, "claude");
+    const bridgeRt2 = mkTemp("abg-bridge2-rt-");
+    const bridgeState2 = mkTemp("abg-bridge2-st-");
+    const bridgeCwd2 = mkTemp("abg-bridge2-cwd-");
+    // Spawn bridge as a CHILD of a `claude`-named shell script (without `exec`) so `ps -o comm=` sees `claude` as parent!
+    writeF(
+      fakeClaudePath,
+      `#!/bin/sh\n"${process.execPath}" run "${join(process.cwd(), "src/bridge.ts")}"\n`,
+      { mode: 0o755 },
+    );
+    chmodF(fakeClaudePath, 0o755);
+    const bridgeProc2 = spawnChild(fakeClaudePath, [], {
+      cwd: bridgeCwd2,
+      env: {
+        ...process.env,
+        AGENTBRIDGE_P2P_RUNTIME_ROOT: bridgeRt2,
+        AGENTBRIDGE_STATE_DIR: bridgeState2,
+        AGENTBRIDGE_P2P_SNAPSHOT_DIR: mkTemp("abg-bridge2-snap-"),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    try {
+      const bridgesDir2 = join(bridgeRt2, "claude-bridges");
+      await waitFor(() => pathExists(bridgesDir2) && lsDir(bridgesDir2).some((f) => f.endsWith(".json")), 6_000);
+      const recFile2 = lsDir(bridgesDir2).find((f) => f.endsWith(".json"))!;
+      const rec2 = JSON.parse(readUtf8(join(bridgesDir2, recFile2), "utf-8")) as { port: number; secret: string; bridgePid: number };
+
+      // 1) Presenting `X-ABG-Stream-Secret` (even with the real control secret!) MUST return 401
+      const badHdr = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Stream-Secret": rec2.secret },
+        body: JSON.stringify({ action: "status" }),
+      });
+      expect(badHdr.status).toBe(401);
+
+      // 2) Presenting wrong control secret (simulating leaked monitorStreamSecret) MUST return 401
+      const badSec = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": "00000000000000000000000000000000" },
+        body: JSON.stringify({ action: "status" }),
+      });
+      expect(badSec.status).toBe(401);
+
+      // 3) Valid `X-ABG-Control-Secret` works for non-privileged `status`
+      const okStatus = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": rec2.secret },
+        body: JSON.stringify({ action: "status" }),
+      });
+      expect(okStatus.status).toBe(200);
+      expect(((await okStatus.json()) as any).ok).toBe(true);
+
+      // 4) Join a room via `/control` with `initialPolicy: full-trust` WITHOUT one-shot join grant -> MUST be rejected!
+      const badJoin = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": rec2.secret },
+        body: JSON.stringify({
+          action: "join",
+          options: { room: "ctl-sec-room", public: true, initialPolicy: { mode: "full-trust" } },
+        }),
+      });
+      expect(((await badJoin.json()) as any).ok).toBe(false);
+
+      // 5) Non-elevating join succeeds, then `modeAction=full-trust` WITHOUT one-shot hook grant -> MUST be rejected!
+      const isoGw = new P2PGatewayServer({
+        bindHost: "127.0.0.1",
+        lanPort: 0,
+        runtimeRoot: bridgeRt2,
+        snapshotDir: mkTemp("abg-bridge2-gwsnap-"),
+        localIndexDir: mkTemp("abg-bridge2-gwidx-"),
+        awaitRestoreOnStart: true,
+        log: () => {},
+      });
+      gateways.push(isoGw);
+      await isoGw.start();
+
+      const okJoin = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": rec2.secret },
+        body: JSON.stringify({ action: "join", options: { room: "ctl-sec-room", public: true, name: "BridgeSec" } }),
+      });
+      expect(((await okJoin.json()) as any).ok).toBe(true);
+
+      const noGrantElev = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": rec2.secret },
+        body: JSON.stringify({ action: "mode", modeAction: "full-trust" }),
+      });
+      const noGrantBody = (await noGrantElev.json()) as any;
+      expect(noGrantBody.ok).toBe(false);
+      expect(noGrantBody.text).toContain("一次性 Hook 授权凭证");
+
+      // 6) With a real one-shot hook mode-grant file, `modeAction=full-trust` succeeds ONCE and replay fails!
+      //    Note: on macOS `/tmp` is a symlink to `/private/tmp`, so match bridge's real `process.cwd()` (`rec2.cwd`)!
+      const { writeHumanModeGrant: writeMG } = await import("../p2p/mode-grant");
+      writeMG(
+        { id: "beh-1", action: "full-trust", issuedAt: Date.now(), cwd: (rec2 as any).cwd || bridgeCwd2 },
+        join(bridgeRt2, "mode-grants"),
+      );
+      const withGrantElev = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": rec2.secret },
+        body: JSON.stringify({ action: "mode", modeAction: "full-trust" }),
+      });
+      expect(((await withGrantElev.json()) as any).ok).toBe(true);
+
+      // Replay MUST fail because the grant is strictly one-shot!
+      const replayElev = await fetch(`http://127.0.0.1:${rec2.port}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": rec2.secret },
+        body: JSON.stringify({ action: "mode", modeAction: "full-trust" }),
+      });
+      expect(((await replayElev.json()) as any).ok).toBe(false);
+
+      // Cleanly stop child bridge process
+      try {
+        process.kill(rec2.bridgePid, "SIGTERM");
+      } catch {
+        /* ignore */
+      }
+    } finally {
+      bridgeProc2.kill("SIGTERM");
+    }
 
     // 7. parseMachinePairingCard rejects non-Ed25519 SPKI public keys (e.g., ECDSA P-256)
     const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" });

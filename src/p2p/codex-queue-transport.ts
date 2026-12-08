@@ -24,9 +24,7 @@ export function isCodexDesktopHost(env: NodeJS.ProcessEnv = process.env): boolea
   return Boolean(
     orig.includes("codex desktop") ||
       env.CODEX_APP_RUNTIME_CLI_PATH ||
-      env.CODEX_APP_TOOLS_PIPE_PATH ||
-      env.BROWSER_USE_CODEX_APP_VERSION ||
-      env.BROWSER_USE_CODEX_APP_BUILD_FLAVOR,
+      env.CODEX_APP_TOOLS_PIPE_PATH,
   );
 }
 

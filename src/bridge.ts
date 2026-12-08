@@ -9,7 +9,7 @@
  * a loopback `/control` endpoint for zero-LLM UserPromptSubmit hook commands.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
@@ -378,6 +378,25 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
     if (!p2pNode.active) {
       return { ok: false, text: "当前未加入任何 P2P 房间，无法切换模式。请先 `/abg join <房间名>`。" };
     }
+    // Security (Contract #1): privileged execution-elevation actions on `/control`
+    // (`trust`, `untrust`, `full-trust`) additionally require a fresh one-shot mode-grant
+    // file written by the human `UserPromptSubmit` hook (matching action + sessionId),
+    // closing bare control-secret replay without a real human hook invocation.
+    const isPrivilegedModeAction = modeAction === "trust" || modeAction === "untrust" || modeAction === "full-trust";
+    if (isPrivilegedModeAction) {
+      const grant = consumeHumanModeGrant(process.cwd(), undefined, {
+        sessionId: boundClaudeSessionId || undefined,
+      });
+      const actionMatches = grant && grant.action === modeAction;
+      const peerMatches =
+        modeAction === "full-trust" || !grant?.peerId || grant.peerId === peerId;
+      if (!actionMatches || !peerMatches) {
+        return {
+          ok: false,
+          text: "⛔ 安全策略拒绝：提权操作必须通过人类在聊天框输入 `/abg trust <短名>` / `/abg untrust <短名>` 触发（缺少一次性 Hook 授权凭证）",
+        };
+      }
+    }
     p2pNode.commitPolicy((policy) => {
       if (modeAction === "silent") policy.setSilent();
       else if (modeAction === "mute") policy.setMuted(true);
@@ -400,6 +419,18 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
   }
   if (action === "join") {
     const rawOptions = (body.options ?? {}) as Parameters<P2PRoomNode["join"]>[0];
+    if (initialPolicyRequiresGrant(rawOptions.initialPolicy)) {
+      const consumed = consumeHumanJoinPolicyGrant(process.cwd(), rawOptions.room, {
+        sessionId: boundClaudeSessionId || undefined,
+      });
+      if (!consumed.grant) {
+        return {
+          ok: false,
+          text: consumed.warning ?? "⛔ 安全策略拒绝：进房提权缺少一次性 Hook 授权凭证，请在聊天框直接输入 `/abg join ...`。",
+        };
+      }
+      rawOptions.initialPolicy = consumed.grant.policy;
+    }
     const options = rawOptions.name
       ? rawOptions
       : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
@@ -576,6 +607,41 @@ function ensureMonitorStreamServer(): { port: number; streamSecret: string; cont
   return { port: monitorStreamServer.port!, streamSecret: monitorStreamSecret, controlSecret: bridgeControlSecret };
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+function pruneStaleBridgeControlFiles(dir: string): void {
+  try {
+    for (const entry of readdirSync(dir)) {
+      if (!entry.endsWith(".json")) continue;
+      const full = join(dir, entry);
+      try {
+        const rec = JSON.parse(readFileSync(full, "utf-8")) as { claudePid?: number; bridgePid?: number };
+        const claudeDead = typeof rec.claudePid === "number" && !isPidAlive(rec.claudePid);
+        const bridgeDead = typeof rec.bridgePid === "number" && !isPidAlive(rec.bridgePid);
+        if (claudeDead || bridgeDead) {
+          rmSync(full, { force: true });
+        }
+      } catch {
+        try {
+          rmSync(full, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 function registerClaudeBridgeControl(): void {
   if (!hostClaudePid) return;
   try {
@@ -587,7 +653,9 @@ function registerClaudeBridgeControl(): void {
     } catch {
       /* ignore */
     }
+    pruneStaleBridgeControlFiles(dir);
     const file = join(dir, `${hostClaudePid}.json`);
+    rmSync(file, { force: true });
     writeFileSync(
       file,
       JSON.stringify({

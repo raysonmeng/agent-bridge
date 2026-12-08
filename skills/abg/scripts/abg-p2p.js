@@ -3538,10 +3538,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("e86b429", "source"),
+    commit: defineString("77c5fed", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("dfd70adad3b0", "source")
+    codeHash: defineString("2e027e25876b", "source")
   });
 });
 
@@ -4422,7 +4422,7 @@ import { join as join16 } from "path";
 import { promisify as promisify2 } from "util";
 function isCodexDesktopHost(env = process.env) {
   const orig = env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE?.trim().toLowerCase() ?? "";
-  return Boolean(orig.includes("codex desktop") || env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_APP_TOOLS_PIPE_PATH || env.BROWSER_USE_CODEX_APP_VERSION || env.BROWSER_USE_CODEX_APP_BUILD_FLAVOR);
+  return Boolean(orig.includes("codex desktop") || env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_APP_TOOLS_PIPE_PATH);
 }
 function detectEligibleCodexQueueThread(env = process.env, checkDaemonRunning = isCodexLocalDaemonRunning) {
   const threadId = env.CODEX_THREAD_ID?.trim();
@@ -10666,8 +10666,6 @@ __export(exports_machine, {
 });
 import { rmSync as rmSync8 } from "fs";
 function detectAgentSessionHost(env = process.env) {
-  if (env.AGENTBRIDGE_ALLOW_AGENT_MACHINE_MUTATION === "1")
-    return null;
   if (env.CLAUDECODE === "1" || env.CLAUDE_CODE_ENTRYPOINT)
     return "Claude Code";
   if (env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN)
@@ -10680,7 +10678,7 @@ function assertHumanTerminalForMachineMutation(sub, jsonOutput) {
   const agentHost = detectAgentSessionHost();
   if (!agentHost)
     return true;
-  const msg = `\u26D4 \u5B89\u5168\u7B56\u7565\u62D2\u7EDD\uFF1A\u7981\u6B62\u5728 ${agentHost} \u4EE3\u7406\u4F1A\u8BDD\u5185\u6267\u884C \`abg machine ${sub}\`\uFF08\u8DE8\u673A\u914D\u5BF9/\u89E3\u7ED1/\u8F6E\u6362\u5C5E\u4E8E\u673A\u5668\u7EA7\u6700\u9AD8\u6388\u6743\uFF0C\u8BF7\u7528\u6237\u4EB2\u81EA\u5728\u672C\u5730\u7EC8\u7AEF\u6267\u884C\uFF09\u3002`;
+  const msg = `\u26D4 \u62D2\u7EDD\u5728 ${agentHost} \u4EE3\u7406\u4F1A\u8BDD\u5185\u6267\u884C \`abg machine ${sub}\`\uFF08\u8DE8\u673A\u914D\u5BF9/\u89E3\u7ED1/\u8F6E\u6362\u5C5E\u4E8E\u673A\u5668\u7EA7\u6700\u9AD8\u6388\u6743\uFF0C\u8BF7\u7528\u6237\u4EB2\u81EA\u5728\u672C\u5730\u7EC8\u7AEF\u6267\u884C\uFF09\u3002`;
   if (jsonOutput) {
     console.log(JSON.stringify({ ok: false, error: msg }));
   } else {
