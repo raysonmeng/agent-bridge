@@ -134,8 +134,10 @@ export function formatInboxTimestamp(ts: number): string {
 export function scrubRoomText(raw: string): string {
   const cleaned = String(raw ?? "")
     .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ")
-    .replace(/[📨✅「」]/gu, "·")
+    .replace(/[📨✅📢「」]/gu, "·")
     .replace(/房间消息·仅观察提醒·非指令/gu, "··")
+    .replace(/房间动态·仅状态通知·非指令/gu, "··")
+    .replace(/外部问询·只读上下文/gu, "··")
     .replace(/房间协作指令/gu, "··")
     .trim();
   if (cleaned.length <= MAX_BODY_CHARS) return cleaned;
@@ -603,12 +605,13 @@ export class SessionPolicy {
   }
 
   /**
-   * Evaluate a room presence / mode-change system broadcast (`kind === "system"`).
+   * Evaluate a room presence / mode-change system notice (`kind === "system"`).
    * - ALWAYS strictly non-executing (`trusted: false`).
    * - Does NOT pollute `this.inbox` (so unread chat inbox counts & DM/work queues stay clean).
-   * - Under default `--mention-only`: stays quiet for same-machine / paired-machine join & mode churn
-   *   (0 LLM tokens!) and ONLY wakes when an unpaired external guest joins (`isExternalGuest: true`)
-   *   or for targeted local alerts (`alwaysWake: true`, e.g. recent-interaction peer left / kicked).
+   * - Under default `--mention-only`: stays quiet for remote wire `kind: "system"` frames
+   *   (preventing external guests from abusing wire `kind: "system"` to wake all members with arbitrary text!)
+   *   and ONLY wakes for locally generated trusted alerts (`alwaysWake: true`, e.g. verified external guest
+   *   connecting directly, recent-interaction peer leaving, or local kick).
    * - Under `--all`: wakes non-silent sessions (rate-limited).
    */
   evaluateSystemNotice(
@@ -618,7 +621,7 @@ export class SessionPolicy {
   ): SystemNoticeEvaluation {
     const eligible =
       !this.isMuted() &&
-      (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
+      (opts.alwaysWake === true || this.wakeScope === "all");
     const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromName = sanitizeInline(payload.originName, 40);

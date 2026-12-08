@@ -13,6 +13,7 @@ import {
   shouldWarnMissingPluginCache,
 } from "./plugin-cache";
 import { ensureGatewayRunning } from "../p2p/gateway-client";
+import { normalizeRoomName } from "../p2p/protocol";
 
 /** Flags that AgentBridge owns and injects automatically. */
 const OWNED_FLAGS = ["--channels", "--dangerously-load-development-channels"];
@@ -47,7 +48,7 @@ export function isAgentBridgeChannelManagedAllowed(): boolean {
   return false;
 }
 
-/** Extract optional wrapper-owned `--room <name>` flag before forwarding args to native claude. */
+/** Extract & validate optional wrapper-owned `--room <name>` flag before forwarding args to native agent CLIs. */
 export function extractRoomFlag(args: string[]): { room?: string; rest: string[] } {
   const rest: string[] = [];
   let room: string | undefined;
@@ -58,14 +59,14 @@ export function extractRoomFlag(args: string[]): { room?: string; rest: string[]
       if (!next || next.startsWith("-")) {
         throw new Error("--room requires a room name (e.g. abg claude --room my-room)");
       }
-      room = next.trim();
+      room = normalizeRoomName(next);
       i++;
       continue;
     }
     if (a.startsWith("--room=")) {
       const val = a.slice("--room=".length).trim();
       if (!val) throw new Error("--room requires a room name");
-      room = val;
+      room = normalizeRoomName(val);
       continue;
     }
     rest.push(a);

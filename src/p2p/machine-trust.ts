@@ -119,10 +119,13 @@ export function parseMachinePairingCard(raw: string): { label: string; publicKey
   }
   const label = sanitizeInline(m[1]!, 48) || "machine";
   const publicKey = m[2]!;
-  // Validate that publicKey is a real Ed25519 SPKI DER public key
+  // Validate that publicKey is a real Ed25519 SPKI DER public key (reject RSA/EC/etc.)
   try {
     const pubDer = Buffer.from(publicKey, "base64");
-    createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    if (keyObj.asymmetricKeyType !== "ed25519") {
+      throw new Error("not ed25519");
+    }
   } catch {
     throw new Error("机器配对卡片中的 Ed25519 公钥无效");
   }

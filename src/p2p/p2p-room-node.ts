@@ -585,7 +585,7 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
-      payload.originSigV = 2;
+      payload.originSigV = 3;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
     this.rememberMessageId(payload.messageId);
@@ -2233,6 +2233,30 @@ export class P2PRoomNode extends EventEmitter {
 
     if (!wasKnown && !wasReconnecting && !wasOffline) {
       this.emit("peerJoined", peer);
+      // Security visibility: when an unpaired external guest establishes a direct connection,
+      // generate a LOCAL canonical system notice (never trusting arbitrary remote wire `kind: "system"` text!).
+      const isLocal = this.verifiedLocalPeers.has(peer.peerId);
+      const machinePub = this.verifiedPeerMachineKeys.get(peer.peerId);
+      const isPaired = Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
+      if (!isLocal && !isPaired && this.roomId) {
+        const modeInfo = peer.modeTag ? `，模式：${sanitizeInline(peer.modeTag, 40)}` : "";
+        const notice = this.policy.evaluateSystemNotice(
+          {
+            messageId: `local-ext-join:${peer.peerId}:${Date.now()}`,
+            roomId: this.roomId,
+            originPeerId: peer.peerId,
+            originName: peer.displayName,
+            originAgentType: peer.agentType,
+            kind: "system",
+            text: `外部节点加入了房间（只读问询${modeInfo}）`,
+            hop: 1,
+            ts: Date.now(),
+          },
+          Date.now(),
+          { alwaysWake: true },
+        );
+        this.emit("systemNotice", notice);
+      }
     } else if (wasReconnecting || wasOffline) {
       this.emit("peerReconnected", peer);
     }
@@ -2384,6 +2408,7 @@ export class P2PRoomNode extends EventEmitter {
     //    impersonate a trusted peer via relay frames.
     const pinnedOriginPub = this.peerPublicKeys.get(payload.originPeerId);
     let originCryptographicallyVerified = false;
+    let kindCryptographicallyVerified = false;
     let effectivePayload = payload;
     if (pinnedOriginPub) {
       const sigVerdict = payload.originSig ? verifyChatPayload(pinnedOriginPub, payload) : false;
@@ -2393,7 +2418,9 @@ export class P2PRoomNode extends EventEmitter {
         );
         return;
       }
-      if (sigVerdict === "v1") {
+      if (sigVerdict === "v3") {
+        kindCryptographicallyVerified = true;
+      } else if (sigVerdict === "v1") {
         // Legacy v1 signature did not cover originName/originAgentType: discard self-claimed name
         // and substitute our directly-handshaked displayName (or peerId) so M5 stays closed!
         const safeName = this.handshakedDisplayNames.get(payload.originPeerId) ?? payload.originPeerId;
@@ -2415,17 +2442,31 @@ export class P2PRoomNode extends EventEmitter {
       originMachinePub && isTrustedMachinePublicKey(originMachinePub, this.opts.machineDir),
     );
 
-    // System presence/mode broadcasts (`kind === "system"`) emit on a dedicated `systemNotice` channel
-    // so they surface to live sessions WITHOUT polluting chat inbox or triggering execution trust.
-    // Under default `--mention-only`, only unpaired external guests (security visibility) wake the model;
-    // same-machine & paired-machine join/mode churn stays quiet (0 LLM tokens) unless `--all` is set.
+    // Security: prevent 1-hop relay tampering of `payload.kind` (`"chat"` <-> `"system"`).
+    // Only honor wire `kind === "system"` when either signed under v3 (which binds `kind`)
+    // OR received directly from the origin without relay (`originPeerId === ingressPeerId`).
+    // Moreover, unpaired external guests are NEVER allowed to force-wake `--mention-only`
+    // sessions via arbitrary wire `kind: "system"` frames (external joins already emit a local
+    // canonical notice on handshake in `registerPeerLink`).
     if (effectivePayload.kind === "system") {
+      const isDirectOrigin = payload.originPeerId === ingressPeerId;
+      if (!kindCryptographicallyVerified && !isDirectOrigin) {
+        this.log(
+          `dropped relayed unsigned-kind system notice claiming origin=${payload.originPeerId} via ingress=${ingressPeerId}`,
+        );
+        return;
+      }
       const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
-      const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now(), {
+      // Truncate wire system notice text tightly and only honor `--all` wake (never bypass `--mention-only`)
+      const safeSystemPayload: ChatPayload = {
+        ...effectivePayload,
+        text: effectivePayload.text.slice(0, 240),
+      };
+      const notice = this.policy.evaluateSystemNotice(safeSystemPayload, Date.now(), {
         isExternalGuest,
       });
       this.emit("systemNotice", notice);
-      if (!dmTo && payload.hop > 1) {
+      if (!dmTo && payload.hop > 1 && !isExternalGuest) {
         const forwarded: P2PFrame = {
           type: "chat",
           payload: { ...payload, hop: payload.hop - 1 },
@@ -2605,13 +2646,20 @@ export class P2PRoomNode extends EventEmitter {
         info: `消息过长（${text.length} 字符，上限 ${MAX_MESSAGE_CHARS}）`,
       };
     }
-    // DLP guard: NEVER allow this OS user's local machine secret to be exfiltrated into any room message!
-    if (this.localMachineSecret && text.includes(this.localMachineSecret)) {
+    // DLP guard: NEVER allow this machine's local secret or Ed25519 private keys to be exfiltrated into any room message!
+    const sensitiveSecrets: string[] = [];
+    if (this.localMachineSecret) sensitiveSecrets.push(this.localMachineSecret);
+    if (this.machineIdentity?.privateKey) sensitiveSecrets.push(this.machineIdentity.privateKey);
+    if (this.identity?.privateKey) sensitiveSecrets.push(this.identity.privateKey);
+    if (
+      sensitiveSecrets.some((s) => s.length >= 16 && text.includes(s)) ||
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)
+    ) {
       return {
         ok: false,
         deliveredPeers: 0,
         queued: false,
-        info: "⛔ 安全拦截：消息包含本机身份密钥，已拒绝发送以防外泄",
+        info: "⛔ 安全拦截：消息包含本机身份私钥或敏感密钥，已拒绝发送以防外泄",
       };
     }
 
@@ -2742,7 +2790,7 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
-      payload.originSigV = 2;
+      payload.originSigV = 3;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
 

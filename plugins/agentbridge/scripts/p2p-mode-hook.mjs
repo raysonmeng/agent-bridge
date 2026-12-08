@@ -413,7 +413,7 @@ async function callBridgeControl(rec, payload) {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-ABG-Stream-Secret": rec.secret,
+      "X-ABG-Control-Secret": rec.secret,
     },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(4_000),

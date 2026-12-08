@@ -53,7 +53,7 @@ export function buildCodexArgs(
   if (opts.bypassHookTrust && !userArgs.includes("--dangerously-bypass-hook-trust")) {
     injected.push("--dangerously-bypass-hook-trust");
   }
-  if (opts.cwd) {
+  if (opts.cwd && !/[\x00-\x1f\x7f]/.test(opts.cwd)) {
     const escaped = opts.cwd.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     injected.push("-c", `projects."${escaped}".trust_level="trusted"`);
   }

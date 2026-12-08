@@ -490,10 +490,10 @@ function ensureMonitorStreamServer(): { port: number; streamSecret: string; cont
     async fetch(req) {
       const url = new URL(req.url);
       if (req.method === "POST" && url.pathname === "/control") {
-        // Security (Contract #1): `/control` strictly requires `bridgeControlSecret` (ONLY in 0600 file read by hook,
-        // NEVER exposed in Monitor curl text or model context!). Presenting `monitorStreamSecret` MUST return 401!
-        const presentedControl =
-          req.headers.get("x-abg-control-secret") ?? req.headers.get("x-abg-stream-secret") ?? "";
+        // Security (Contract #1): `/control` strictly requires `bridgeControlSecret` via `X-ABG-Control-Secret`
+        // (ONLY in 0600 file read by hook, NEVER exposed in Monitor curl text or model context!).
+        // Presenting `monitorStreamSecret` or `X-ABG-Stream-Secret` MUST return 401!
+        const presentedControl = req.headers.get("x-abg-control-secret") ?? "";
         if (!verifySecret(bridgeControlSecret, presentedControl)) {
           return new Response("unauthorized", { status: 401 });
         }

@@ -544,7 +544,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "X-ABG-Stream-Secret": claudeBridge.secret,
+              "X-ABG-Control-Secret": claudeBridge.secret,
             },
             body: JSON.stringify({ action: "status" }),
             signal: AbortSignal.timeout(1_500),
@@ -1315,7 +1315,7 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "X-ABG-Stream-Secret": claudeBridge.secret,
+              "X-ABG-Control-Secret": claudeBridge.secret,
             },
             body: JSON.stringify({ action: "status" }),
             signal: AbortSignal.timeout(1_500),

@@ -8,6 +8,33 @@ import {
 } from "../p2p/machine-trust";
 import { rmSync } from "node:fs";
 
+/**
+ * Security boundary: mutating cross-machine Ed25519 trust (`pair` / `unpair` / `rotate`)
+ * grants or revokes machine-wide control across ALL rooms. Refuse silent execution when
+ * invoked from inside an AI agent's tool shell (Claude Code / Antigravity / Codex) so an
+ * indirect prompt injection cannot permanently pair an attacker's machine.
+ */
+export function detectAgentSessionHost(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.AGENTBRIDGE_ALLOW_AGENT_MACHINE_MUTATION === "1") return null;
+  if (env.CLAUDECODE === "1" || env.CLAUDE_CODE_ENTRYPOINT) return "Claude Code";
+  if (env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN) return "Antigravity";
+  if (env.CODEX_THREAD_ID || env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE) return "Codex";
+  return null;
+}
+
+function assertHumanTerminalForMachineMutation(sub: string, jsonOutput: boolean): boolean {
+  const agentHost = detectAgentSessionHost();
+  if (!agentHost) return true;
+  const msg = `⛔ 安全策略拒绝：禁止在 ${agentHost} 代理会话内执行 \`abg machine ${sub}\`（跨机配对/解绑/轮换属于机器级最高授权，请用户亲自在本地终端执行）。`;
+  if (jsonOutput) {
+    console.log(JSON.stringify({ ok: false, error: msg }));
+  } else {
+    console.error(msg);
+  }
+  process.exitCode = 1;
+  return false;
+}
+
 function printMachineUsage(): void {
   console.log(`用法（跨机长期绑定 / 算力调度授权 — 单向生效，需互控请双边各绑定一次）：
   abg machine id                              # 查看本机机器身份（指纹）与配对卡片
@@ -35,7 +62,7 @@ export async function runMachine(args: string[]): Promise<void> {
       return;
     }
     console.log(`🖥️  本机身份：${id.label} (${id.machineId})`);
-    console.log(`配对卡片（在你的另一台机器上执行 \`abg machine trust <卡片>\` 即可长期绑定）：`);
+    console.log(`配对卡片（在你的另一台机器终端上执行 \`abg machine pair <卡片>\` 即可长期绑定）：`);
     console.log(card);
     return;
   }
@@ -48,7 +75,7 @@ export async function runMachine(args: string[]): Promise<void> {
     }
     if (machines.length === 0) {
       console.log("当前尚未长期绑定任何外部机器。");
-      console.log("提示：在目标机器运行 `abg machine id`，再在本机运行 `abg machine trust <配对卡片>`。");
+      console.log("提示：在目标机器运行 `abg machine id`，再在本机终端运行 `abg machine pair <配对卡片>`。");
       return;
     }
     console.log(`🔗 已长期绑定的远程机器（${machines.length} 台，跨所有房间自动享有同本机协作权限）：`);
@@ -60,6 +87,7 @@ export async function runMachine(args: string[]): Promise<void> {
   }
 
   if (sub === "trust" || sub === "pair" || sub === "bind") {
+    if (!assertHumanTerminalForMachineMutation("pair", jsonOutput)) return;
     let card = "";
     let labelOverride: string | undefined;
     for (let i = 1; i < filtered.length; i++) {
@@ -73,7 +101,7 @@ export async function runMachine(args: string[]): Promise<void> {
       }
     }
     if (!card) {
-      console.error("缺少配对卡片：abg machine trust <abg-machine:v1:...> [--name <别名>]");
+      console.error("缺少配对卡片：abg machine pair <abg-machine:v1:...> [--name <别名>]");
       process.exitCode = 1;
       return;
     }
@@ -96,9 +124,10 @@ export async function runMachine(args: string[]): Promise<void> {
   }
 
   if (sub === "untrust" || sub === "unpair" || sub === "unbind" || sub === "rm") {
+    if (!assertHumanTerminalForMachineMutation("unpair", jsonOutput)) return;
     const query = filtered[1]?.trim();
     if (!query) {
-      console.error("缺少机器ID或别名：abg machine untrust <machineId|别名>");
+      console.error("缺少机器ID或别名：abg machine unpair <machineId|别名>");
       process.exitCode = 1;
       return;
     }
@@ -118,6 +147,7 @@ export async function runMachine(args: string[]): Promise<void> {
   }
 
   if (sub === "rotate" || sub === "reset-key") {
+    if (!assertHumanTerminalForMachineMutation("rotate", jsonOutput)) return;
     try {
       rmSync(machineIdentityPath(), { force: true });
     } catch {

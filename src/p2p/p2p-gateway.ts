@@ -44,13 +44,13 @@ interface HostedSession {
   sessionToken: string;
   /** In-memory only Antigravity delivery context — NEVER persisted to disk. */
   agyContext: ReturnType<typeof antigravityContext> | null;
-  agyQueue: Array<{ text: string; trusted: boolean; originPeerId?: string; backlog?: boolean }>;
+  agyQueue: Array<{ text: string; trusted: boolean; originPeerId?: string; backlog?: boolean; system?: boolean }>;
   agyFlushTimer: ReturnType<typeof setTimeout> | null;
   agySending: boolean;
   agyDeliveryFailures: number;
   /** Native standalone Codex CLI `codex queue` wake channel (persisted implicitly via sessionKey `codex-queue:<threadId>`). */
   codexQueueContext: CodexQueueRegistration | null;
-  codexQueuePending: Array<{ text: string; trusted: boolean; originPeerId?: string }>;
+  codexQueuePending: Array<{ text: string; trusted: boolean; originPeerId?: string; system?: boolean }>;
   codexQueueFlushTimer: ReturnType<typeof setTimeout> | null;
   codexQueueSending: boolean;
   codexQueueFailures: number;
@@ -569,12 +569,12 @@ export class P2PGatewayServer {
       }
       if (hosted.codexQueueContext) {
         if (hosted.codexQueuePending.length >= 32) hosted.codexQueuePending.shift();
-        hosted.codexQueuePending.push({ text: ev.renderedText, trusted: false, originPeerId: ev.originPeerId });
+        hosted.codexQueuePending.push({ text: ev.renderedText, trusted: false, originPeerId: ev.originPeerId, system: true });
         this.scheduleCodexQueueFlush(hosted);
       }
       if (hosted.agentType === "agy" && hosted.agyContext) {
         if (hosted.agyQueue.length >= 32) hosted.agyQueue.shift();
-        hosted.agyQueue.push({ text: ev.renderedText, trusted: false, originPeerId: ev.originPeerId });
+        hosted.agyQueue.push({ text: ev.renderedText, trusted: false, originPeerId: ev.originPeerId, system: true });
         this.scheduleAgyFlush(hosted);
       }
     });
@@ -652,7 +652,12 @@ export class P2PGatewayServer {
         const batch: string[] = [first.text];
         let totalLen = first.text.length;
 
-        while (sess.codexQueuePending.length > 0 && sess.codexQueuePending[0]!.trusted === first.trusted) {
+        const firstIsSystem = first.system === true;
+        while (
+          sess.codexQueuePending.length > 0 &&
+          sess.codexQueuePending[0]!.trusted === first.trusted &&
+          Boolean(sess.codexQueuePending[0]!.system) === firstIsSystem
+        ) {
           const next = sess.codexQueuePending[0]!;
           if (totalLen + next.text.length + 2 > AGY_MAX_BATCH_CHARS) break;
           sess.codexQueuePending.shift();
@@ -661,7 +666,7 @@ export class P2PGatewayServer {
         }
 
         const replyTarget = first.originPeerId || "<对方peerId>";
-        const isSystemOnly = first.text.startsWith("📢[房间动态");
+        const isSystemOnly = firstIsSystem;
         const replyHint = first.trusted
           ? `（回复请尽量 @对方减少无谓广播：abg p2p say "<正文>" --mention ${replyTarget}；仅确需全员可见时才不带 --mention 或用 --all）`
           : isSystemOnly
@@ -709,7 +714,14 @@ export class P2PGatewayServer {
         const batch: string[] = [first.text];
         let totalLen = first.text.length;
 
-        while (sess.agyQueue.length > 0 && sess.agyQueue[0]!.trusted === first.trusted && !first.backlog && !sess.agyQueue[0]!.backlog) {
+        const firstIsSystem = first.system === true;
+        while (
+          sess.agyQueue.length > 0 &&
+          sess.agyQueue[0]!.trusted === first.trusted &&
+          Boolean(sess.agyQueue[0]!.system) === firstIsSystem &&
+          !first.backlog &&
+          !sess.agyQueue[0]!.backlog
+        ) {
           const next = sess.agyQueue[0]!;
           if (totalLen + next.text.length + 2 > AGY_MAX_BATCH_CHARS) break;
           sess.agyQueue.shift();
@@ -718,7 +730,7 @@ export class P2PGatewayServer {
         }
 
         const replyTarget = first.originPeerId || "<对方peerId>";
-        const isSystemOnly = first.text.startsWith("📢[房间动态");
+        const isSystemOnly = firstIsSystem;
         const replyHint = first.backlog
           ? "（以上为窗口离线/重启期间收到的积压消息，请先向用户汇报并确认，勿直接自动执行）"
           : first.trusted

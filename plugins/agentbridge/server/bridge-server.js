@@ -13643,7 +13643,7 @@ function generateNonce() {
   return randomBytes(16).toString("hex");
 }
 function generatePeerId(agentType, customName) {
-  const suffix = randomBytes(2).toString("hex");
+  const suffix = randomBytes(3).toString("hex");
   const clean = (s) => s.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20);
   const label = customName ? clean(customName) : "";
   if (label)
@@ -13729,6 +13729,12 @@ function verifyIdentityProof(params) {
     return false;
   }
 }
+function chatSignatureTranscriptV3(payload) {
+  const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
+  const dmTo = payload.dmTo ?? "";
+  const kind = payload.kind === "system" ? "system" : "chat";
+  return Buffer.from(`abg-p2p-chat-v3|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${kind}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
+}
 function chatSignatureTranscriptV2(payload) {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
@@ -13745,7 +13751,8 @@ function signChatPayload(privateKeyBase64, payload) {
     format: "der",
     type: "pkcs8"
   });
-  return cryptoSign(null, chatSignatureTranscriptV2(payload), keyObj).toString("base64");
+  const transcript = payload.originSigV === 2 ? chatSignatureTranscriptV2(payload) : chatSignatureTranscriptV3(payload);
+  return cryptoSign(null, transcript, keyObj).toString("base64");
 }
 function verifyChatPayload(publicKeyBase64, payload) {
   if (typeof publicKeyBase64 !== "string" || !publicKeyBase64)
@@ -13758,10 +13765,13 @@ function verifyChatPayload(publicKeyBase64, payload) {
     if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64)
       return false;
     const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
-    if (cryptoVerify(null, chatSignatureTranscriptV2(payload), keyObj, sig)) {
+    if (cryptoVerify(null, chatSignatureTranscriptV3(payload), keyObj, sig)) {
+      return "v3";
+    }
+    if (payload.originSigV !== 3 && cryptoVerify(null, chatSignatureTranscriptV2(payload), keyObj, sig)) {
       return "v2";
     }
-    if (payload.originSigV !== 2 && cryptoVerify(null, chatSignatureTranscriptV1(payload), keyObj, sig)) {
+    if (payload.originSigV !== 3 && payload.originSigV !== 2 && cryptoVerify(null, chatSignatureTranscriptV1(payload), keyObj, sig)) {
       return "v1";
     }
     return false;
@@ -13884,7 +13894,7 @@ function formatInboxTimestamp(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 function scrubRoomText(raw) {
-  const cleaned = String(raw ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/[\uD83D\uDCE8\u2705\u300C\u300D]/gu, "\xB7").replace(/\u623F\u95F4\u6D88\u606F\u00B7\u4EC5\u89C2\u5BDF\u63D0\u9192\u00B7\u975E\u6307\u4EE4/gu, "\xB7\xB7").replace(/\u623F\u95F4\u534F\u4F5C\u6307\u4EE4/gu, "\xB7\xB7").trim();
+  const cleaned = String(raw ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/[\uD83D\uDCE8\u2705\uD83D\uDCE2\u300C\u300D]/gu, "\xB7").replace(/\u623F\u95F4\u6D88\u606F\u00B7\u4EC5\u89C2\u5BDF\u63D0\u9192\u00B7\u975E\u6307\u4EE4/gu, "\xB7\xB7").replace(/\u623F\u95F4\u52A8\u6001\u00B7\u4EC5\u72B6\u6001\u901A\u77E5\u00B7\u975E\u6307\u4EE4/gu, "\xB7\xB7").replace(/\u5916\u90E8\u95EE\u8BE2\u00B7\u53EA\u8BFB\u4E0A\u4E0B\u6587/gu, "\xB7\xB7").replace(/\u623F\u95F4\u534F\u4F5C\u6307\u4EE4/gu, "\xB7\xB7").trim();
   if (cleaned.length <= MAX_BODY_CHARS)
     return cleaned;
   return Array.from(cleaned).slice(0, MAX_BODY_CHARS).join("") + "\u2026";
@@ -14258,7 +14268,7 @@ class SessionPolicy {
     };
   }
   evaluateSystemNotice(payload, now = Date.now(), opts = {}) {
-    const eligible = !this.isMuted() && (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
+    const eligible = !this.isMuted() && (opts.alwaysWake === true || this.wakeScope === "all");
     const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromName = sanitizeInline(payload.originName, 40);
@@ -15546,10 +15556,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("b22ce20", "source"),
+  commit: defineString("3df00c0", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("23d0f5c6ff16", "source")
+  codeHash: defineString("3758a0aacf59", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -16469,7 +16479,7 @@ class P2PRoomNode extends EventEmitter2 {
       ts: Date.now()
     };
     if (this.identity) {
-      payload.originSigV = 2;
+      payload.originSigV = 3;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
     this.rememberMessageId(payload.messageId);
@@ -17836,6 +17846,24 @@ class P2PRoomNode extends EventEmitter2 {
     }
     if (!wasKnown && !wasReconnecting && !wasOffline) {
       this.emit("peerJoined", peer);
+      const isLocal = this.verifiedLocalPeers.has(peer.peerId);
+      const machinePub = this.verifiedPeerMachineKeys.get(peer.peerId);
+      const isPaired = Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
+      if (!isLocal && !isPaired && this.roomId) {
+        const modeInfo = peer.modeTag ? `\uFF0C\u6A21\u5F0F\uFF1A${sanitizeInline(peer.modeTag, 40)}` : "";
+        const notice = this.policy.evaluateSystemNotice({
+          messageId: `local-ext-join:${peer.peerId}:${Date.now()}`,
+          roomId: this.roomId,
+          originPeerId: peer.peerId,
+          originName: peer.displayName,
+          originAgentType: peer.agentType,
+          kind: "system",
+          text: `\u5916\u90E8\u8282\u70B9\u52A0\u5165\u4E86\u623F\u95F4\uFF08\u53EA\u8BFB\u95EE\u8BE2${modeInfo}\uFF09`,
+          hop: 1,
+          ts: Date.now()
+        }, Date.now(), { alwaysWake: true });
+        this.emit("systemNotice", notice);
+      }
     } else if (wasReconnecting || wasOffline) {
       this.emit("peerReconnected", peer);
     }
@@ -17965,6 +17993,7 @@ class P2PRoomNode extends EventEmitter2 {
     }
     const pinnedOriginPub = this.peerPublicKeys.get(payload.originPeerId);
     let originCryptographicallyVerified = false;
+    let kindCryptographicallyVerified = false;
     let effectivePayload = payload;
     if (pinnedOriginPub) {
       const sigVerdict = payload.originSig ? verifyChatPayload(pinnedOriginPub, payload) : false;
@@ -17972,7 +18001,9 @@ class P2PRoomNode extends EventEmitter2 {
         this.log(`dropped spoofed chat claiming origin=${payload.originPeerId} via ingress=${ingressPeerId} (invalid/missing Ed25519 originSig)`);
         return;
       }
-      if (sigVerdict === "v1") {
+      if (sigVerdict === "v3") {
+        kindCryptographicallyVerified = true;
+      } else if (sigVerdict === "v1") {
         const safeName = this.handshakedDisplayNames.get(payload.originPeerId) ?? payload.originPeerId;
         effectivePayload = { ...payload, originName: safeName };
         this.log(`accepted legacy v1 originSig from ${payload.originPeerId} (displayName pinned to "${safeName}")`);
@@ -17984,12 +18015,21 @@ class P2PRoomNode extends EventEmitter2 {
     const originMachinePub = allowExecutionTrust ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
     const isPairedMachine = Boolean(originMachinePub && isTrustedMachinePublicKey(originMachinePub, this.opts.machineDir));
     if (effectivePayload.kind === "system") {
+      const isDirectOrigin = payload.originPeerId === ingressPeerId;
+      if (!kindCryptographicallyVerified && !isDirectOrigin) {
+        this.log(`dropped relayed unsigned-kind system notice claiming origin=${payload.originPeerId} via ingress=${ingressPeerId}`);
+        return;
+      }
       const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
-      const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now(), {
+      const safeSystemPayload = {
+        ...effectivePayload,
+        text: effectivePayload.text.slice(0, 240)
+      };
+      const notice = this.policy.evaluateSystemNotice(safeSystemPayload, Date.now(), {
         isExternalGuest
       });
       this.emit("systemNotice", notice);
-      if (!dmTo && payload.hop > 1) {
+      if (!dmTo && payload.hop > 1 && !isExternalGuest) {
         const forwarded = {
           type: "chat",
           payload: { ...payload, hop: payload.hop - 1 }
@@ -18114,12 +18154,19 @@ class P2PRoomNode extends EventEmitter2 {
         info: `\u6D88\u606F\u8FC7\u957F\uFF08${text.length} \u5B57\u7B26\uFF0C\u4E0A\u9650 ${MAX_MESSAGE_CHARS}\uFF09`
       };
     }
-    if (this.localMachineSecret && text.includes(this.localMachineSecret)) {
+    const sensitiveSecrets = [];
+    if (this.localMachineSecret)
+      sensitiveSecrets.push(this.localMachineSecret);
+    if (this.machineIdentity?.privateKey)
+      sensitiveSecrets.push(this.machineIdentity.privateKey);
+    if (this.identity?.privateKey)
+      sensitiveSecrets.push(this.identity.privateKey);
+    if (sensitiveSecrets.some((s) => s.length >= 16 && text.includes(s)) || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) {
       return {
         ok: false,
         deliveredPeers: 0,
         queued: false,
-        info: "\u26D4 \u5B89\u5168\u62E6\u622A\uFF1A\u6D88\u606F\u5305\u542B\u672C\u673A\u8EAB\u4EFD\u5BC6\u94A5\uFF0C\u5DF2\u62D2\u7EDD\u53D1\u9001\u4EE5\u9632\u5916\u6CC4"
+        info: "\u26D4 \u5B89\u5168\u62E6\u622A\uFF1A\u6D88\u606F\u5305\u542B\u672C\u673A\u8EAB\u4EFD\u79C1\u94A5\u6216\u654F\u611F\u5BC6\u94A5\uFF0C\u5DF2\u62D2\u7EDD\u53D1\u9001\u4EE5\u9632\u5916\u6CC4"
       };
     }
     const rawDmTo = options.dmTo?.trim() || undefined;
@@ -18236,7 +18283,7 @@ class P2PRoomNode extends EventEmitter2 {
       ts: Date.now()
     };
     if (this.identity) {
-      payload.originSigV = 2;
+      payload.originSigV = 3;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
     this.rememberMessageId(payload.messageId);
@@ -19476,7 +19523,7 @@ function ensureMonitorStreamServer() {
     async fetch(req) {
       const url = new URL(req.url);
       if (req.method === "POST" && url.pathname === "/control") {
-        const presentedControl = req.headers.get("x-abg-control-secret") ?? req.headers.get("x-abg-stream-secret") ?? "";
+        const presentedControl = req.headers.get("x-abg-control-secret") ?? "";
         if (!verifySecret(bridgeControlSecret, presentedControl)) {
           return new Response("unauthorized", { status: 401 });
         }

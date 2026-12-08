@@ -55,8 +55,8 @@ export interface ChatPayload {
   ts: number;
   /** Optional Ed25519 signature by originPeerId over immutable message fields (protects 1-hop relays & trust). */
   originSig?: string;
-  /** Signature transcript version: 2 (default for new nodes, covers originName & originAgentType); absent = legacy v1. */
-  originSigV?: 2;
+  /** Signature transcript version: 3 (covers kind + originName + originAgentType); 2 = legacy without kind; absent = legacy v1. */
+  originSigV?: 2 | 3;
 }
 
 export interface PeerIdentityKeypair {
@@ -197,7 +197,7 @@ export function generateNonce(): string {
 }
 
 export function generatePeerId(agentType: P2PAgentType, customName?: string): string {
-  const suffix = randomBytes(2).toString("hex");
+  const suffix = randomBytes(3).toString("hex");
   const clean = (s: string) =>
     s
       .toLowerCase()
@@ -347,6 +347,17 @@ export function verifyIdentityProof(params: {
   }
 }
 
+function chatSignatureTranscriptV3(payload: ChatPayload): Buffer {
+  const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
+  const dmTo = payload.dmTo ?? "";
+  const kind = payload.kind === "system" ? "system" : "chat";
+  return Buffer.from(
+    `abg-p2p-chat-v3|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.originName}|${payload.originAgentType}|${kind}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`,
+    "utf-8",
+  );
+}
+
+/** Legacy v2 signature transcript (covered originName/originAgentType, before `kind` was signed). */
 function chatSignatureTranscriptV2(payload: ChatPayload): Buffer {
   const mentions = Array.isArray(payload.mentions) ? payload.mentions.join(",") : "";
   const dmTo = payload.dmTo ?? "";
@@ -372,10 +383,11 @@ export function signChatPayload(privateKeyBase64: string, payload: ChatPayload):
     format: "der",
     type: "pkcs8",
   });
-  return cryptoSign(null, chatSignatureTranscriptV2(payload), keyObj).toString("base64");
+  const transcript = payload.originSigV === 2 ? chatSignatureTranscriptV2(payload) : chatSignatureTranscriptV3(payload);
+  return cryptoSign(null, transcript, keyObj).toString("base64");
 }
 
-export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload): "v2" | "v1" | false {
+export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload): "v3" | "v2" | "v1" | false {
   if (typeof publicKeyBase64 !== "string" || !publicKeyBase64) return false;
   if (typeof payload.originSig !== "string" || !payload.originSig) return false;
   try {
@@ -383,12 +395,17 @@ export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload)
     const sig = Buffer.from(payload.originSig, "base64");
     if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64) return false;
     const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
-    if (cryptoVerify(null, chatSignatureTranscriptV2(payload), keyObj, sig)) {
+    if (cryptoVerify(null, chatSignatureTranscriptV3(payload), keyObj, sig)) {
+      return "v3";
+    }
+    // Compatibility fallback for already-running v2 nodes (did not sign `payload.kind`).
+    // Callers MUST NOT allow unsigned `kind: "system"` promotion on a v2/v1 verdict!
+    if (payload.originSigV !== 3 && cryptoVerify(null, chatSignatureTranscriptV2(payload), keyObj, sig)) {
       return "v2";
     }
-    // Compatibility fallback for already-running pre-79a9f45 nodes (v1 did not cover originName/originAgentType).
-    // Callers MUST NOT trust payload.originName/originAgentType on a "v1" verdict!
-    if (payload.originSigV !== 2 && cryptoVerify(null, chatSignatureTranscriptV1(payload), keyObj, sig)) {
+    // Compatibility fallback for already-running pre-79a9f45 nodes (v1 did not cover originName/originAgentType or kind).
+    // Callers MUST NOT trust payload.originName/originAgentType or kind on a "v1" verdict!
+    if (payload.originSigV !== 3 && payload.originSigV !== 2 && cryptoVerify(null, chatSignatureTranscriptV1(payload), keyObj, sig)) {
       return "v1";
     }
     return false;
