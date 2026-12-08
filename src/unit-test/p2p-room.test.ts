@@ -213,10 +213,10 @@ describe("P2PRoomNode core mesh, security & lifecycle", () => {
     const a = track(new P2PRoomNode({ agentType: "codex", bindHost: "127.0.0.1", enableLocalIndex: false }));
     const c = track(new P2PRoomNode({ agentType: "agy", bindHost: "127.0.0.1", enableLocalIndex: false }));
 
-    // Join A and C to B; clear A's & C's direct links to each other to simulate asymmetric firewall
+    // Join A and C to B; wait until A learns about C via gossip, then clear direct links to simulate asymmetric firewall
     await a.join({ room: "relay-dm", peer: resB.endpoints[0]!, name: "sender" });
     const resC = await c.join({ room: "relay-dm", peer: resB.endpoints[0]!, name: "target" });
-    await waitFor(() => b.getStatus().peers.length === 3);
+    await waitFor(() => b.getStatus().peers.length === 3 && a.getStatus().peers.length === 3);
 
     // Remove direct link between A and C if gossip created one so DM MUST traverse B
     (a as any).links.delete(resC.peerId);

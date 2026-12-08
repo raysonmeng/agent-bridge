@@ -354,6 +354,8 @@ export class P2PRoomNode extends EventEmitter {
   private readonly outbox: ChatPayload[] = [];
   /** Per-IP brute-force throttle on inbound HMAC auth failures. */
   private readonly authThrottle = new Map<string, { fails: number; until: number }>();
+  /** Peers we directly interacted with recently (`@mention` or DM, sent or received) so we can alert ONLY relevant peers if they leave. */
+  private readonly recentInteractions = new Map<string, number>();
 
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private proxyKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -1113,6 +1115,7 @@ export class P2PRoomNode extends EventEmitter {
     this.offlinePeers.clear();
     this.offlineOutboxByPeer.clear();
     this.blockedPeers.clear();
+    this.recentInteractions.clear();
     this.policy.clearInbox();
     this.seenMessages.clear();
     this.outbox.length = 0;
@@ -1200,10 +1203,15 @@ export class P2PRoomNode extends EventEmitter {
     this.reconnecting.clear();
     this.dialingPeers.clear();
 
-    // Only notify peers of permanent leave on explicit `/abg leave`; on suspend/restart,
-    // close quietly so peers enter 60s reconnect grace instead of evicting us.
+    // Only notify peers of permanent leave on explicit `/abg leave` or `leaveForResume()`;
+    // on suspend/restart, close quietly so peers enter 60s reconnect grace instead of evicting us.
     if (opts.explicit && previousRoom && selfId) {
-      const leaving: P2PFrame = { type: "peer_leaving", roomId: previousRoom, peerId: selfId };
+      const leaving: P2PFrame = {
+        type: "peer_leaving",
+        roomId: previousRoom,
+        peerId: selfId,
+        ...(opts.leaveReason === "window_closed" ? { reason: "window_closed" } : { reason: "leave" }),
+      };
       for (const link of this.links.values()) {
         try {
           link.send(leaving);
@@ -1295,6 +1303,7 @@ export class P2PRoomNode extends EventEmitter {
     this.offlinePeers.clear();
     this.offlineOutboxByPeer.clear();
     this.blockedPeers.clear();
+    this.recentInteractions.clear();
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
@@ -2299,7 +2308,8 @@ export class P2PRoomNode extends EventEmitter {
     }
     if (frame.type === "peer_leaving") {
       if (frame.roomId === this.roomId && frame.peerId === fromPeerId) {
-        this.handlePeerLeaving(fromPeerId);
+        const leaveReason: RoomVisitLeaveReason = frame.reason === "window_closed" ? "window_closed" : "leave";
+        this.handlePeerLeaving(fromPeerId, leaveReason);
       }
       return;
     }
@@ -2381,10 +2391,14 @@ export class P2PRoomNode extends EventEmitter {
     );
 
     // System presence/mode broadcasts (`kind === "system"`) emit on a dedicated `systemNotice` channel
-    // so they surface to live sessions (even under `--mention-only`, except `silent`) WITHOUT polluting
-    // the chat `inbox` or triggering execution trust.
+    // so they surface to live sessions WITHOUT polluting chat inbox or triggering execution trust.
+    // Under default `--mention-only`, only unpaired external guests (security visibility) wake the model;
+    // same-machine & paired-machine join/mode churn stays quiet (0 LLM tokens) unless `--all` is set.
     if (effectivePayload.kind === "system") {
-      const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now());
+      const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
+      const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now(), {
+        isExternalGuest,
+      });
       this.emit("systemNotice", notice);
       if (!dmTo && payload.hop > 1) {
         const forwarded: P2PFrame = {
@@ -2397,6 +2411,12 @@ export class P2PRoomNode extends EventEmitter {
         }
       }
       return;
+    }
+
+    // Track recent direct interaction (they DM'd or directly @-mentioned us) so we can notify if they leave
+    const inboundMentions = Array.isArray(effectivePayload.mentions) ? effectivePayload.mentions : [];
+    if (dmTo === this.selfPeer.peerId || inboundMentions.includes(this.selfPeer.peerId)) {
+      this.recentInteractions.set(effectivePayload.originPeerId, Date.now());
     }
 
     // Deliver locally through SessionPolicy
@@ -2432,10 +2452,52 @@ export class P2PRoomNode extends EventEmitter {
    * - Ignores emails (preceded by `[A-Za-z0-9._+-]`) and unknown/ambiguous tokens so normal code/prose (`@decorator`, `foo@bar.com`)
    *   never breaks or falsely errors.
    */
-  private extractInlineMentions(text: string): { mentions: string[]; all: boolean } {
+  /**
+   * Look up a missing target query against this room's persistent visit history so we can tell
+   * the sender WHY & WHEN the peer left (e.g. "已于 18:20:15 关窗退出") instead of silently sending to air.
+   */
+  private describeMissingTarget(query: string): string {
+    const clean = query.trim();
+    const low = clean.toLowerCase();
+    const roomId = this.roomId;
+    const onlinePeers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId && !this.offlinePeers.has(p.peerId));
+    const onlineSummary =
+      onlinePeers.length > 0
+        ? `当前在线：${onlinePeers.map((p) => `${p.displayName} (${p.peerId})`).join("、")}`
+        : "当前房间暂无其他在线成员";
+
+    if (roomId) {
+      const hist = readRoomHistory(roomId, { dir: this.opts.historyDir, limit: 100 });
+      const hit = hist.records.find(
+        (r) =>
+          r.peerId.toLowerCase() === low ||
+          r.displayName.toLowerCase() === low ||
+          r.displayName.toLowerCase().includes(low) ||
+          r.peerId.toLowerCase().includes(low),
+      );
+      if (hit && hit.leftAt) {
+        const d = new Date(hit.leftAt);
+        const pad = (n: number) => String(n).padStart(2, "0");
+        const when = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        const why =
+          hit.leaveReason === "window_closed"
+            ? "关窗退出"
+            : hit.leaveReason === "kicked"
+              ? "被移出房间"
+              : hit.leaveReason === "timeout"
+                ? "掉线超时"
+                : "主动退房";
+        return `「${hit.displayName} (${hit.peerId})」当前不在房间内（已于 ${when} ${why}），${onlineSummary}`;
+      }
+    }
+    return `「${clean}」当前不在房间内，${onlineSummary}`;
+  }
+
+  private extractInlineMentions(text: string): { mentions: string[]; all: boolean; missingHistoryTargets: string[] } {
     const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
     let all = false;
     const found = new Set<string>();
+    const missingHistoryTargets = new Set<string>();
 
     // First match exact displayName or peerId prefixed by `@` (handles names with spaces/punctuation like `@Claude·tsdlc·#2 Agent`)
     const sortedPeers = [...peers].sort((a, b) => b.displayName.length - a.displayName.length);
@@ -2451,6 +2513,13 @@ export class P2PRoomNode extends EventEmitter {
       }
     }
 
+    // Load departed history peers once to catch `@departed-peer` stale targets
+    const historyRecords = this.roomId
+      ? readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit: 100 }).records.filter(
+          (r) => r.peerId !== this.selfPeer?.peerId && Boolean(r.leftAt),
+        )
+      : [];
+
     // Then scan general `@<token>` patterns (e.g. `@codex`, `@agy`, `@all`, `@所有人`, `@claude-tsdlc`)
     const tokenRe = /(?:^|[^A-Za-z0-9._+-])@([A-Za-z0-9\u4e00-\u9fa5_.:·-]{1,64})/g;
     let m: RegExpExecArray | null;
@@ -2462,7 +2531,6 @@ export class P2PRoomNode extends EventEmitter {
         all = true;
         continue;
       }
-      if (peers.length === 0) continue;
       const exactId = peers.find((p) => p.peerId.toLowerCase() === low);
       if (exactId) {
         found.add(exactId.peerId);
@@ -2481,10 +2549,19 @@ export class P2PRoomNode extends EventEmitter {
       );
       if (partial.length === 1) {
         found.add(partial[0]!.peerId);
+        continue;
+      }
+      if (partial.length === 0 && historyRecords.length > 0) {
+        const histHit = historyRecords.find(
+          (r) => r.peerId.toLowerCase() === low || r.displayName.toLowerCase() === low,
+        );
+        if (histHit) {
+          missingHistoryTargets.add(token);
+        }
       }
     }
 
-    return { mentions: [...found].slice(0, 20), all };
+    return { mentions: [...found].slice(0, 20), all, missingHistoryTargets: [...missingHistoryTargets] };
   }
 
   send(options: SendMessageOptions): SendMessageResult {
@@ -2521,14 +2598,24 @@ export class P2PRoomNode extends EventEmitter {
       } catch (err: any) {
         return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
       }
-    }
-    if (dmTo === this.selfPeer.peerId) {
-      return { ok: false, deliveredPeers: 0, queued: false, info: "不能给自己发私信" };
+      if (dmTo === this.selfPeer.peerId) {
+        return { ok: false, deliveredPeers: 0, queued: false, info: "不能给自己发私信" };
+      }
+      // Fail loudly when DM target is NOT in the room at all (e.g. already left / window closed!)
+      if (!this.knownPeers.has(dmTo) && !this.reconnecting.has(dmTo) && !this.offlinePeers.has(dmTo)) {
+        return {
+          ok: false,
+          deliveredPeers: 0,
+          queued: false,
+          info: `私信未发送：${this.describeMissingTarget(rawDmTo)}`,
+        };
+      }
     }
 
     let mentions: string[] | undefined;
     let autoExtractedMentions = false;
     let effectiveAll = options.all === true;
+    const missingMentionQueries: string[] = [];
 
     if (!effectiveAll && !(Array.isArray(options.mentions) && options.mentions.length > 0) && !dmTo) {
       const extracted = this.extractInlineMentions(text);
@@ -2538,6 +2625,19 @@ export class P2PRoomNode extends EventEmitter {
       } else if (extracted.mentions.length > 0) {
         mentions = extracted.mentions;
         autoExtractedMentions = true;
+      }
+      if (extracted.missingHistoryTargets.length > 0) {
+        missingMentionQueries.push(...extracted.missingHistoryTargets);
+      }
+      // If the user/agent inline-mentioned ONLY departed peers (no live targets matched and not @all),
+      // reject loudly instead of silently broadcasting into empty air!
+      if (!effectiveAll && (!mentions || mentions.length === 0) && missingMentionQueries.length > 0) {
+        return {
+          ok: false,
+          deliveredPeers: 0,
+          queued: false,
+          info: `消息未发送：${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("；")}`,
+        };
       }
     }
 
@@ -2559,13 +2659,49 @@ export class P2PRoomNode extends EventEmitter {
       for (const m of options.mentions) {
         const clean = m.trim();
         if (!clean) continue;
+        if (clean === "*") {
+          resolvedMentions.push("*");
+          continue;
+        }
         try {
-          resolvedMentions.push(clean === "*" ? "*" : this.resolvePeerRef(clean));
+          const resolved = this.resolvePeerRef(clean);
+          const isPresent =
+            resolved === this.selfPeer.peerId ||
+            this.knownPeers.has(resolved) ||
+            this.reconnecting.has(resolved) ||
+            this.offlinePeers.has(resolved);
+          if (!isPresent) {
+            missingMentionQueries.push(clean);
+          } else {
+            resolvedMentions.push(resolved);
+          }
         } catch (err: any) {
           return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
         }
       }
+      // If EVERY explicitly @-mentioned peer is absent/departed, abort loudly instead of faking delivery!
+      if (resolvedMentions.length === 0 && missingMentionQueries.length > 0) {
+        return {
+          ok: false,
+          deliveredPeers: 0,
+          queued: false,
+          info: `消息未发送：${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("；")}`,
+        };
+      }
       mentions = resolvedMentions.slice(0, 20);
+    }
+
+    // Record direct interaction targets so if any of them leaves within 15 minutes we alert THIS session!
+    const nowTs = Date.now();
+    if (dmTo) {
+      this.recentInteractions.set(dmTo, nowTs);
+    }
+    if (mentions) {
+      for (const mid of mentions) {
+        if (mid !== "*" && mid !== this.selfPeer.peerId) {
+          this.recentInteractions.set(mid, nowTs);
+        }
+      }
     }
 
     const payload: ChatPayload = {
@@ -2657,6 +2793,10 @@ export class P2PRoomNode extends EventEmitter {
             : `（@${mentions.join(", ")}）`
           : "（无@广播）";
     const offlineNote = queuedForPeers.length > 0 ? `；另为离线成员 [${queuedForPeers.join("、")}] 暂存待上线补发` : "";
+    const missingNote =
+      missingMentionQueries.length > 0
+        ? `；⚠️ 以下 @ 目标已不在房间、未送达：${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("；")}`
+        : "";
     const broadcastNudge =
       !dmTo && (!mentions || mentions.length === 0)
         ? "。💡提示：本条未 @ 任何成员（默认仅@模式下的成员不会自动唤醒）；面向特定成员请尽量传 mentions/--mention 或正文写 @对方，仅需全房公告时再使用广播或 --all"
@@ -2666,7 +2806,7 @@ export class P2PRoomNode extends EventEmitter {
       messageId: payload.messageId,
       deliveredPeers: delivered,
       queued: queuedForPeers.length > 0,
-      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}）${broadcastNudge}`,
+      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}${missingNote}）${broadcastNudge}`,
     };
   }
 
@@ -2920,6 +3060,33 @@ export class P2PRoomNode extends EventEmitter {
         },
         this.opts.historyDir,
       );
+      // Targeted leave alert: ONLY wake THIS session if we directly interacted (`@mention` or DM)
+      // with the departing peer within the last 15 minutes (never spam unrelated peers!).
+      const lastInteract = this.recentInteractions.get(peerId);
+      this.recentInteractions.delete(peerId);
+      const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
+      if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+        const why =
+          leaveReason === "window_closed"
+            ? "已关窗退出房间"
+            : leaveReason === "kicked"
+              ? "已被移出房间"
+              : "已主动退出房间";
+        const noticeText = `你近期对话的成员 ${peer.displayName} (${peerId}) ${why}，请勿继续向其发消息`;
+        const notice: SystemNoticeEvaluation = {
+          messageId: randomUUID(),
+          roomId: this.roomId,
+          originPeerId: peerId,
+          originName: peer.displayName,
+          originAgentType: peer.agentType,
+          text: noticeText,
+          ts: Date.now(),
+          trusted: false,
+          shouldWake: true,
+          renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(peer.displayName, 40)} (${sanitizeInline(peerId, 60)})：「${noticeText}」（无需回复）`,
+        };
+        this.emit("systemNotice", notice);
+      }
     }
 
     // Contract #6: If another local peer left, refresh local index so new local sessions can still discover this room

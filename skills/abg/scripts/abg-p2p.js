@@ -1051,8 +1051,9 @@ class SessionPolicy {
       droppedOverflow: this.droppedOverflow
     };
   }
-  evaluateSystemNotice(payload, now = Date.now()) {
-    const shouldWake = this.mode !== "silent" && this.allowUntrustedWake(payload.originPeerId, now);
+  evaluateSystemNotice(payload, now = Date.now(), opts = {}) {
+    const eligible = this.mode !== "silent" && (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
+    const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromName = sanitizeInline(payload.originName, 40);
     const fromLabel = `${fromName} (${fromPeerId})`;
@@ -3436,10 +3437,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("4b9f8fa", "source"),
+    commit: defineString("9c488ba", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("c378d7cd0245", "source")
+    codeHash: defineString("72deb2434652", "source")
   });
 });
 
@@ -4639,6 +4640,7 @@ var init_p2p_room_node = __esm(() => {
     seenMessages = new Map;
     outbox = [];
     authThrottle = new Map;
+    recentInteractions = new Map;
     pingTimer = null;
     proxyKeepaliveTimer = null;
     gossipTimer = null;
@@ -5248,6 +5250,7 @@ var init_p2p_room_node = __esm(() => {
       this.offlinePeers.clear();
       this.offlineOutboxByPeer.clear();
       this.blockedPeers.clear();
+      this.recentInteractions.clear();
       this.policy.clearInbox();
       this.seenMessages.clear();
       this.outbox.length = 0;
@@ -5321,7 +5324,12 @@ var init_p2p_room_node = __esm(() => {
       this.reconnecting.clear();
       this.dialingPeers.clear();
       if (opts.explicit && previousRoom && selfId) {
-        const leaving = { type: "peer_leaving", roomId: previousRoom, peerId: selfId };
+        const leaving = {
+          type: "peer_leaving",
+          roomId: previousRoom,
+          peerId: selfId,
+          ...opts.leaveReason === "window_closed" ? { reason: "window_closed" } : { reason: "leave" }
+        };
         for (const link of this.links.values()) {
           try {
             link.send(leaving);
@@ -5395,6 +5403,7 @@ var init_p2p_room_node = __esm(() => {
       this.offlinePeers.clear();
       this.offlineOutboxByPeer.clear();
       this.blockedPeers.clear();
+      this.recentInteractions.clear();
       this.seenMessages.clear();
       this.outbox.length = 0;
       this.policy.clearInbox();
@@ -6237,7 +6246,8 @@ var init_p2p_room_node = __esm(() => {
       }
       if (frame.type === "peer_leaving") {
         if (frame.roomId === this.roomId && frame.peerId === fromPeerId) {
-          this.handlePeerLeaving(fromPeerId);
+          const leaveReason = frame.reason === "window_closed" ? "window_closed" : "leave";
+          this.handlePeerLeaving(fromPeerId, leaveReason);
         }
         return;
       }
@@ -6300,7 +6310,10 @@ var init_p2p_room_node = __esm(() => {
       const originMachinePub = allowExecutionTrust ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
       const isPairedMachine = Boolean(originMachinePub && isTrustedMachinePublicKey(originMachinePub, this.opts.machineDir));
       if (effectivePayload.kind === "system") {
-        const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now());
+        const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
+        const notice = this.policy.evaluateSystemNotice(effectivePayload, Date.now(), {
+          isExternalGuest
+        });
         this.emit("systemNotice", notice);
         if (!dmTo && payload.hop > 1) {
           const forwarded = {
@@ -6314,6 +6327,10 @@ var init_p2p_room_node = __esm(() => {
           }
         }
         return;
+      }
+      const inboundMentions = Array.isArray(effectivePayload.mentions) ? effectivePayload.mentions : [];
+      if (dmTo === this.selfPeer.peerId || inboundMentions.includes(this.selfPeer.peerId)) {
+        this.recentInteractions.set(effectivePayload.originPeerId, Date.now());
       }
       const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
         allowExecutionTrust,
@@ -6334,10 +6351,30 @@ var init_p2p_room_node = __esm(() => {
         }
       }
     }
+    describeMissingTarget(query) {
+      const clean = query.trim();
+      const low = clean.toLowerCase();
+      const roomId = this.roomId;
+      const onlinePeers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId && !this.offlinePeers.has(p.peerId));
+      const onlineSummary = onlinePeers.length > 0 ? `\u5F53\u524D\u5728\u7EBF\uFF1A${onlinePeers.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001")}` : "\u5F53\u524D\u623F\u95F4\u6682\u65E0\u5176\u4ED6\u5728\u7EBF\u6210\u5458";
+      if (roomId) {
+        const hist = readRoomHistory(roomId, { dir: this.opts.historyDir, limit: 100 });
+        const hit = hist.records.find((r) => r.peerId.toLowerCase() === low || r.displayName.toLowerCase() === low || r.displayName.toLowerCase().includes(low) || r.peerId.toLowerCase().includes(low));
+        if (hit && hit.leftAt) {
+          const d = new Date(hit.leftAt);
+          const pad = (n) => String(n).padStart(2, "0");
+          const when = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+          const why = hit.leaveReason === "window_closed" ? "\u5173\u7A97\u9000\u51FA" : hit.leaveReason === "kicked" ? "\u88AB\u79FB\u51FA\u623F\u95F4" : hit.leaveReason === "timeout" ? "\u6389\u7EBF\u8D85\u65F6" : "\u4E3B\u52A8\u9000\u623F";
+          return `\u300C${hit.displayName} (${hit.peerId})\u300D\u5F53\u524D\u4E0D\u5728\u623F\u95F4\u5185\uFF08\u5DF2\u4E8E ${when} ${why}\uFF09\uFF0C${onlineSummary}`;
+        }
+      }
+      return `\u300C${clean}\u300D\u5F53\u524D\u4E0D\u5728\u623F\u95F4\u5185\uFF0C${onlineSummary}`;
+    }
     extractInlineMentions(text) {
       const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
       let all = false;
       const found = new Set;
+      const missingHistoryTargets = new Set;
       const sortedPeers = [...peers].sort((a, b) => b.displayName.length - a.displayName.length);
       for (const p of sortedPeers) {
         for (const candidate of [p.peerId, p.displayName]) {
@@ -6351,6 +6388,7 @@ var init_p2p_room_node = __esm(() => {
           }
         }
       }
+      const historyRecords = this.roomId ? readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit: 100 }).records.filter((r) => r.peerId !== this.selfPeer?.peerId && Boolean(r.leftAt)) : [];
       const tokenRe = /(?:^|[^A-Za-z0-9._+-])@([A-Za-z0-9\u4e00-\u9fa5_.:\u00B7-]{1,64})/g;
       let m;
       while ((m = tokenRe.exec(text)) !== null) {
@@ -6362,8 +6400,6 @@ var init_p2p_room_node = __esm(() => {
           all = true;
           continue;
         }
-        if (peers.length === 0)
-          continue;
         const exactId = peers.find((p) => p.peerId.toLowerCase() === low);
         if (exactId) {
           found.add(exactId.peerId);
@@ -6377,9 +6413,16 @@ var init_p2p_room_node = __esm(() => {
         const partial = peers.filter((p) => p.displayName.toLowerCase().includes(low) || p.peerId.toLowerCase().includes(low) || p.agentType.toLowerCase() === low);
         if (partial.length === 1) {
           found.add(partial[0].peerId);
+          continue;
+        }
+        if (partial.length === 0 && historyRecords.length > 0) {
+          const histHit = historyRecords.find((r) => r.peerId.toLowerCase() === low || r.displayName.toLowerCase() === low);
+          if (histHit) {
+            missingHistoryTargets.add(token);
+          }
         }
       }
-      return { mentions: [...found].slice(0, 20), all };
+      return { mentions: [...found].slice(0, 20), all, missingHistoryTargets: [...missingHistoryTargets] };
     }
     send(options) {
       if (!this.active || !this.roomId || !this.selfPeer) {
@@ -6413,13 +6456,22 @@ var init_p2p_room_node = __esm(() => {
         } catch (err) {
           return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
         }
-      }
-      if (dmTo === this.selfPeer.peerId) {
-        return { ok: false, deliveredPeers: 0, queued: false, info: "\u4E0D\u80FD\u7ED9\u81EA\u5DF1\u53D1\u79C1\u4FE1" };
+        if (dmTo === this.selfPeer.peerId) {
+          return { ok: false, deliveredPeers: 0, queued: false, info: "\u4E0D\u80FD\u7ED9\u81EA\u5DF1\u53D1\u79C1\u4FE1" };
+        }
+        if (!this.knownPeers.has(dmTo) && !this.reconnecting.has(dmTo) && !this.offlinePeers.has(dmTo)) {
+          return {
+            ok: false,
+            deliveredPeers: 0,
+            queued: false,
+            info: `\u79C1\u4FE1\u672A\u53D1\u9001\uFF1A${this.describeMissingTarget(rawDmTo)}`
+          };
+        }
       }
       let mentions;
       let autoExtractedMentions = false;
       let effectiveAll = options.all === true;
+      const missingMentionQueries = [];
       if (!effectiveAll && !(Array.isArray(options.mentions) && options.mentions.length > 0) && !dmTo) {
         const extracted = this.extractInlineMentions(text);
         if (extracted.all) {
@@ -6428,6 +6480,17 @@ var init_p2p_room_node = __esm(() => {
         } else if (extracted.mentions.length > 0) {
           mentions = extracted.mentions;
           autoExtractedMentions = true;
+        }
+        if (extracted.missingHistoryTargets.length > 0) {
+          missingMentionQueries.push(...extracted.missingHistoryTargets);
+        }
+        if (!effectiveAll && (!mentions || mentions.length === 0) && missingMentionQueries.length > 0) {
+          return {
+            ok: false,
+            deliveredPeers: 0,
+            queued: false,
+            info: `\u6D88\u606F\u672A\u53D1\u9001\uFF1A${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("\uFF1B")}`
+          };
         }
       }
       if (effectiveAll) {
@@ -6449,13 +6512,42 @@ var init_p2p_room_node = __esm(() => {
           const clean = m.trim();
           if (!clean)
             continue;
+          if (clean === "*") {
+            resolvedMentions.push("*");
+            continue;
+          }
           try {
-            resolvedMentions.push(clean === "*" ? "*" : this.resolvePeerRef(clean));
+            const resolved = this.resolvePeerRef(clean);
+            const isPresent = resolved === this.selfPeer.peerId || this.knownPeers.has(resolved) || this.reconnecting.has(resolved) || this.offlinePeers.has(resolved);
+            if (!isPresent) {
+              missingMentionQueries.push(clean);
+            } else {
+              resolvedMentions.push(resolved);
+            }
           } catch (err) {
             return { ok: false, deliveredPeers: 0, queued: false, info: err?.message ?? String(err) };
           }
         }
+        if (resolvedMentions.length === 0 && missingMentionQueries.length > 0) {
+          return {
+            ok: false,
+            deliveredPeers: 0,
+            queued: false,
+            info: `\u6D88\u606F\u672A\u53D1\u9001\uFF1A${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("\uFF1B")}`
+          };
+        }
         mentions = resolvedMentions.slice(0, 20);
+      }
+      const nowTs = Date.now();
+      if (dmTo) {
+        this.recentInteractions.set(dmTo, nowTs);
+      }
+      if (mentions) {
+        for (const mid of mentions) {
+          if (mid !== "*" && mid !== this.selfPeer.peerId) {
+            this.recentInteractions.set(mid, nowTs);
+          }
+        }
       }
       const payload = {
         messageId: randomUUID2(),
@@ -6527,13 +6619,14 @@ var init_p2p_room_node = __esm(() => {
       }
       const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? autoExtractedMentions ? "\uFF08\u81EA\u52A8\u8BC6\u522B @\u6240\u6709\u4EBA\uFF09" : "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? autoExtractedMentions ? `\uFF08\u81EA\u52A8\u8BC6\u522B @${mentions.join(", ")}\uFF09` : `\uFF08@${mentions.join(", ")}\uFF09` : "\uFF08\u65E0@\u5E7F\u64AD\uFF09";
       const offlineNote = queuedForPeers.length > 0 ? `\uFF1B\u53E6\u4E3A\u79BB\u7EBF\u6210\u5458 [${queuedForPeers.join("\u3001")}] \u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1` : "";
+      const missingNote = missingMentionQueries.length > 0 ? `\uFF1B\u26A0\uFE0F \u4EE5\u4E0B @ \u76EE\u6807\u5DF2\u4E0D\u5728\u623F\u95F4\u3001\u672A\u9001\u8FBE\uFF1A${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("\uFF1B")}` : "";
       const broadcastNudge = !dmTo && (!mentions || mentions.length === 0) ? "\u3002\uD83D\uDCA1\u63D0\u793A\uFF1A\u672C\u6761\u672A @ \u4EFB\u4F55\u6210\u5458\uFF08\u9ED8\u8BA4\u4EC5@\u6A21\u5F0F\u4E0B\u7684\u6210\u5458\u4E0D\u4F1A\u81EA\u52A8\u5524\u9192\uFF09\uFF1B\u9762\u5411\u7279\u5B9A\u6210\u5458\u8BF7\u5C3D\u91CF\u4F20 mentions/--mention \u6216\u6B63\u6587\u5199 @\u5BF9\u65B9\uFF0C\u4EC5\u9700\u5168\u623F\u516C\u544A\u65F6\u518D\u4F7F\u7528\u5E7F\u64AD\u6216 --all" : "";
       return {
         ok: true,
         messageId: payload.messageId,
         deliveredPeers: delivered,
         queued: queuedForPeers.length > 0,
-        info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}\uFF09${broadcastNudge}`
+        info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}${missingNote}\uFF09${broadcastNudge}`
       };
     }
     enqueuePeerOfflineOutbox(peerId, payload) {
@@ -6742,6 +6835,26 @@ var init_p2p_room_node = __esm(() => {
           agentType: peer.agentType,
           reason: leaveReason
         }, this.opts.historyDir);
+        const lastInteract = this.recentInteractions.get(peerId);
+        this.recentInteractions.delete(peerId);
+        const INTERACT_ALERT_WINDOW_MS = 15 * 60 * 1000;
+        if (lastInteract && Date.now() - lastInteract <= INTERACT_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+          const why = leaveReason === "window_closed" ? "\u5DF2\u5173\u7A97\u9000\u51FA\u623F\u95F4" : leaveReason === "kicked" ? "\u5DF2\u88AB\u79FB\u51FA\u623F\u95F4" : "\u5DF2\u4E3B\u52A8\u9000\u51FA\u623F\u95F4";
+          const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
+          const notice = {
+            messageId: randomUUID2(),
+            roomId: this.roomId,
+            originPeerId: peerId,
+            originName: peer.displayName,
+            originAgentType: peer.agentType,
+            text: noticeText,
+            ts: Date.now(),
+            trusted: false,
+            shouldWake: true,
+            renderedText: `\uD83D\uDCE2[\u623F\u95F4\u52A8\u6001\xB7\u4EC5\u72B6\u6001\u901A\u77E5\xB7\u975E\u6307\u4EE4] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(peer.displayName, 40)} (${sanitizeInline(peerId, 60)})\uFF1A\u300C${noticeText}\u300D\uFF08\u65E0\u9700\u56DE\u590D\uFF09`
+          };
+          this.emit("systemNotice", notice);
+        }
       }
       if (this.advertisedLoopbackUrl && this.opts.enableLocalIndex !== false && this.roomId) {
         this.registerLocalIndex(this.advertisedLoopbackUrl);

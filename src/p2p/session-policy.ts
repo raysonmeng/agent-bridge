@@ -500,11 +500,20 @@ export class SessionPolicy {
    * Evaluate a room presence / mode-change system broadcast (`kind === "system"`).
    * - ALWAYS strictly non-executing (`trusted: false`).
    * - Does NOT pollute `this.inbox` (so unread chat inbox counts & DM/work queues stay clean).
-   * - Wakes all non-`silent` sessions (rate-limited by `allowUntrustedWake`) so everyone in the room
-   *   learns who joined and what mode peers are in, even under `--mention-only`.
+   * - Under default `--mention-only`: stays quiet for same-machine / paired-machine join & mode churn
+   *   (0 LLM tokens!) and ONLY wakes when an unpaired external guest joins (`isExternalGuest: true`)
+   *   or for targeted local alerts (`alwaysWake: true`, e.g. recent-interaction peer left / kicked).
+   * - Under `--all`: wakes non-silent sessions (rate-limited).
    */
-  evaluateSystemNotice(payload: ChatPayload, now = Date.now()): SystemNoticeEvaluation {
-    const shouldWake = this.mode !== "silent" && this.allowUntrustedWake(payload.originPeerId, now);
+  evaluateSystemNotice(
+    payload: ChatPayload,
+    now = Date.now(),
+    opts: { isExternalGuest?: boolean; alwaysWake?: boolean } = {},
+  ): SystemNoticeEvaluation {
+    const eligible =
+      this.mode !== "silent" &&
+      (opts.alwaysWake === true || this.wakeScope === "all" || opts.isExternalGuest === true);
+    const shouldWake = eligible && this.allowUntrustedWake(payload.originPeerId, now);
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromName = sanitizeInline(payload.originName, 40);
     const fromLabel = `${fromName} (${fromPeerId})`;

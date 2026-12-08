@@ -1536,11 +1536,8 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(jA.ok && jB.ok).toBe(true);
     const peerA = (jA.data as any).peerId as string;
     await waitFor(async () => ((await gwControl(gw1, keyA, { action: "who" }, { agentType: "codex" })).data as any).peers.length === 2);
-    // Wait for and clear the initial join announcement (`📢[房间动态...`) before testing ambient chat silence
-    await waitFor(() => wokeTexts.some((t) => t.includes("加入了房间")));
-    wokeTexts.length = 0;
 
-    // Ambient broadcast (no @A, no DM) -> stored in inbox, MUST NOT wake WorkerA!
+    // Same-machine join announcement stays quiet under `--mention-only` AND ambient broadcast stays in inbox (MUST NOT wake WorkerA!)
     await gwControl(gw1, "agy:scope-b", { action: "say", text: "ambient chatter not for A" }, { agentType: "agy" });
     await new Promise((r) => setTimeout(r, 300));
     expect(wokeTexts.length).toBe(0);
@@ -2011,10 +2008,10 @@ describe("Restart persistence with exact authorization restoration", () => {
       key: rHost.key ?? undefined,
     });
 
-    // 1. Host receives join system announcement containing joiner's initial mode (read-only, never trusted, doesn't pollute chat inbox)
+    // 1. Same-machine join announcement updates state silently (`shouldWake=false` under default `--mention-only` to avoid waking unrelated sessions)
     await waitFor(() => hostNotices.some((e) => e.text.includes("加入了房间")));
     const joinNotice = hostNotices.find((e) => e.text.includes("加入了房间"));
-    expect(joinNotice.shouldWake).toBe(true);
+    expect(joinNotice.shouldWake).toBe(false);
     expect(joinNotice.trusted).toBe(false);
     expect(joinNotice.renderedText).toContain("📢[房间动态·仅状态通知·非指令]");
     expect(joinNotice.text).toContain("local-trust·仅@");
@@ -2026,7 +2023,8 @@ describe("Restart persistence with exact authorization restoration", () => {
     const peerBefore = stBefore.peers.find((p) => p.peerId === rJoiner.peerId);
     expect(peerBefore?.modeTag).toBe("local-trust·仅@");
 
-    // 3. Joiner switches mode -> broadcasts mode change notice + updates modeTag via peer_list gossip
+    // 3. Joiner switches mode -> updates modeTag via peer_list gossip (quiet under `--mention-only`, wakes when host opts into `--all`)
+    host.commitPolicy((p) => p.setLocalTrust("all"));
     joiner.commitPolicy((p) => p.setFullTrust("all"));
     await waitFor(() => hostNotices.some((e) => e.text.includes("已切换模式")));
     const modeNotice = hostNotices.find((e) => e.text.includes("已切换模式"));
@@ -2384,5 +2382,92 @@ describe("Restart persistence with exact authorization restoration", () => {
     await waitFor(() => events.length === 4);
     expect(events[3]!.trusted).toBe(false);
     expect(events[3]!.renderedText).toContain("外部问询·只读上下文");
+  });
+
+  test("send() rejects @mention/DM to departed peers with history leave reason, alerts ONLY recently-interacting peers on leave, and keeps bystanders quiet", async () => {
+    const idxDir = mkTemp("abg-dep-idx-");
+    const snapDir = mkTemp("abg-dep-snap-");
+    const histDir = mkTemp("abg-dep-hist-");
+    const secret = "{{SECRET_00h6z0i7}}";
+
+    const leader = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    const worker = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      snapshotKey: "claude:dep-worker",
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    const bystander = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: secret,
+      log: () => {},
+    });
+    nodes.push(leader, worker, bystander);
+
+    const rLeader = await leader.join({ room: "dep-room", name: "Leader" });
+    const rWorker = await worker.join({ room: "dep-room", name: "ci-owner", peer: rLeader.endpoints[0], key: rLeader.key ?? undefined });
+    const rBystander = await bystander.join({ room: "dep-room", name: "design-peer", peer: rLeader.endpoints[0], key: rLeader.key ?? undefined });
+    await waitFor(() => leader.getStatus().peers.length === 3 && bystander.getStatus().peers.length === 3);
+
+    const leaderAlerts: any[] = [];
+    const bystanderAlerts: any[] = [];
+    leader.on("systemNotice", (ev) => {
+      if (ev.shouldWake) leaderAlerts.push(ev);
+    });
+    bystander.on("systemNotice", (ev) => {
+      if (ev.shouldWake) bystanderAlerts.push(ev);
+    });
+
+    // 1. Leader directly @mentions ci-owner (creating recent interaction); bystander never interacted with ci-owner
+    const firstSend = leader.send({ text: "跑一下流水线", mentions: ["ci-owner"] });
+    expect(firstSend.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 100));
+
+    // 2. ci-owner closes its window (`leaveForResume`) -> Leader gets targeted wake alert, bystander stays completely quiet!
+    await worker.leaveForResume();
+    await waitFor(() => leader.getStatus().peers.length === 2 && leaderAlerts.length === 1);
+    expect(leaderAlerts[0]!.text).toContain("ci-owner");
+    expect(leaderAlerts[0]!.text).toContain("已关窗退出房间");
+    expect(bystanderAlerts.length).toBe(0);
+
+    // 3. Leader tries to @mention or DM departed `ci-owner` (explicit mentions, inline @ci-owner, and dmTo) -> ALL rejected loudly with leave reason!
+    const failExplicit = leader.send({ text: "还在吗？", mentions: ["ci-owner"] });
+    expect(failExplicit.ok).toBe(false);
+    expect(failExplicit.info).toContain("当前不在房间内");
+    expect(failExplicit.info).toContain("关窗退出");
+
+    const failInline = leader.send({ text: "@ci-owner 帮我看下" });
+    expect(failInline.ok).toBe(false);
+    expect(failInline.info).toContain("当前不在房间内");
+    expect(failInline.info).toContain("关窗退出");
+
+    const failDm = leader.send({ text: "私信测试", dmTo: rWorker.peerId });
+    expect(failDm.ok).toBe(false);
+    expect(failDm.info).toContain("私信未发送");
+    expect(failDm.info).toContain("关窗退出");
+
+    // 4. Partial mention (1 live peer + 1 departed peer) -> delivers to live peer AND warns about missing departed peer!
+    const partial = leader.send({ text: "一起同步", mentions: ["design-peer", "ci-owner"] });
+    expect(partial.ok).toBe(true);
+    expect(partial.deliveredPeers).toBe(1);
+    expect(partial.info).toContain("以下 @ 目标已不在房间");
+    expect(partial.info).toContain("ci-owner");
+    expect(rBystander.peerId).toBeTruthy();
   });
 });
