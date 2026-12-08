@@ -139,6 +139,10 @@ export interface JoinRoomOptions {
   peer?: string | string[];
   /** Optional custom display name / peer label for this session. */
   name?: string;
+  /** Optional list of peerIds or short names to send a directed online check-in notice to (`--notify`). */
+  notify?: string[];
+  /** Mark this session as a room `leader` (receives check-in notices when joiners omit `--notify`). */
+  leader?: boolean;
   /**
    * Optional initial authorization/receive policy applied atomically on join.
    * Execution elevation (`trust` / `full-trust`) must be gated by the caller's human grant channel.
@@ -394,6 +398,16 @@ export class P2PRoomNode extends EventEmitter {
   private readonly authThrottle = new Map<string, { fails: number; until: number }>();
   /** Peers we directly interacted with recently (`@mention` or DM, sent or received) so we can alert ONLY relevant peers if they leave. */
   private readonly recentInteractions = new Map<string, number>();
+  /** Saved `--notify` peer refs (short names or peerIds) to check in with on join/resume. */
+  private notifyTargets: string[] = [];
+  /** Pending check-in notification state for peers whose direct mesh link finishes shortly after join/resume. */
+  private pendingCheckIn: {
+    messageId: string;
+    text: string;
+    explicitTargets: string[];
+    notifiedPeerIds: Set<string>;
+    expiresAt: number;
+  } | null = null;
 
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private proxyKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -588,20 +602,25 @@ export class P2PRoomNode extends EventEmitter {
    */
   commitPolicy(mutate: (policy: SessionPolicy) => void): void {
     const beforeTag = formatCompactModeTag(this.policy);
+    const beforeLeader = this.policy.isLeader();
     mutate(this.policy);
     const afterTag = formatCompactModeTag(this.policy);
+    const afterLeader = this.policy.isLeader();
     if (this.selfPeer) {
       this.selfPeer = {
         ...this.selfPeer,
         modeTag: afterTag,
+        ...(afterLeader ? { isLeader: true } : { isLeader: undefined }),
         seq: Math.max(this.selfPeer.seq + 1, Date.now()),
       };
       this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
     }
     this.persistSnapshotNow({ throwOnError: true });
-    if (this.active && beforeTag !== afterTag && this.links.size > 0) {
+    if (this.active && (beforeTag !== afterTag || beforeLeader !== afterLeader) && this.links.size > 0) {
       this.scheduleGossip();
-      this.broadcastSystemNotice(`已切换模式：${beforeTag} → ${afterTag}`);
+      if (beforeTag !== afterTag) {
+        this.broadcastSystemNotice(`已切换模式：${beforeTag} → ${afterTag}`);
+      }
     }
   }
 
@@ -609,17 +628,22 @@ export class P2PRoomNode extends EventEmitter {
    * Broadcast a non-executing room presence/mode system notice (signed with Ed25519 like normal chats,
    * marked `kind: "system"` so recipients ALWAYS treat it as read-only status info, never as an instruction).
    */
-  private broadcastSystemNotice(text: string): void {
-    if (!this.active || !this.roomId || !this.selfPeer || this.links.size === 0) return;
+  private broadcastSystemNotice(
+    text: string,
+    opts: { mentions?: string[]; messageId?: string; targetLink?: PeerLink } = {},
+  ): void {
+    if (!this.active || !this.roomId || !this.selfPeer) return;
+    if (!opts.targetLink && this.links.size === 0) return;
     const payload: ChatPayload = {
-      messageId: randomUUID(),
+      messageId: opts.messageId ?? randomUUID(),
       roomId: this.roomId,
       originPeerId: this.selfPeer.peerId,
       originName: this.selfPeer.displayName,
       originAgentType: this.selfPeer.agentType,
       kind: "system",
       text,
-      hop: DEFAULT_CHAT_HOP,
+      ...(opts.mentions && opts.mentions.length > 0 ? { mentions: opts.mentions } : {}),
+      hop: opts.targetLink ? 1 : DEFAULT_CHAT_HOP,
       ts: Date.now(),
     };
     if (this.identity) {
@@ -627,7 +651,83 @@ export class P2PRoomNode extends EventEmitter {
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
     this.rememberMessageId(payload.messageId);
-    this.dispatchPayload(payload);
+    if (opts.targetLink) {
+      opts.targetLink.send({ type: "chat", payload });
+    } else {
+      this.dispatchPayload(payload);
+    }
+  }
+
+  /** Try matching a `--notify` ref (peerId, displayName, or unique short token) against a single peer. */
+  private peerMatchesNotifyRef(peer: PeerInfo, ref: string): boolean {
+    const clean = ref.trim().toLowerCase();
+    if (!clean) return false;
+    return (
+      peer.peerId.toLowerCase() === clean ||
+      peer.displayName.toLowerCase() === clean ||
+      peer.displayName.toLowerCase().includes(clean) ||
+      peer.peerId.toLowerCase().includes(clean)
+    );
+  }
+
+  /**
+   * Dispatch a join/re-online check-in:
+   *  - If `--notify <targets>` was specified: send a directed `kind: "system"` notice ONLY to those targets
+   *    (also records 1h `recentInteractions` so departure alerts stay closed-loop).
+   *  - Otherwise (no `--notify`): broadcast a standard `kind: "system"` join notice (which wakes ONLY
+   *    room `leader` sessions and `--all` listeners, leaving ordinary workers 0-token silent).
+   */
+  private emitOnlineCheckIn(text: string): void {
+    if (!this.active || !this.roomId || !this.selfPeer) return;
+    const msgId = randomUUID();
+    const explicit = this.notifyTargets.map((s) => s.trim()).filter(Boolean);
+    const notifiedPeerIds = new Set<string>();
+
+    if (explicit.length > 0) {
+      const resolvedIds: string[] = [];
+      for (const ref of explicit) {
+        try {
+          const pid = this.resolvePeerRef(ref);
+          if (pid && pid !== this.selfPeer.peerId && !resolvedIds.includes(pid)) {
+            resolvedIds.push(pid);
+          }
+        } catch {
+          /* target not yet known or ambiguous; check again when direct mesh links converge */
+        }
+      }
+      const nowTs = Date.now();
+      for (const pid of resolvedIds) {
+        this.recentInteractions.set(pid, nowTs);
+        const link = this.links.get(pid);
+        if (link) {
+          this.broadcastSystemNotice(text, { mentions: resolvedIds, messageId: msgId, targetLink: link });
+          notifiedPeerIds.add(pid);
+        }
+      }
+      this.pendingCheckIn = {
+        messageId: msgId,
+        text,
+        explicitTargets: explicit,
+        notifiedPeerIds,
+        expiresAt: nowTs + 10_000,
+      };
+      return;
+    }
+
+    // No `--notify`: send room join notice to connected peers (wakes `leader` & `--all` only)
+    for (const [pid] of this.links) {
+      notifiedPeerIds.add(pid);
+    }
+    if (this.links.size > 0) {
+      this.broadcastSystemNotice(text, { messageId: msgId });
+    }
+    this.pendingCheckIn = {
+      messageId: msgId,
+      text,
+      explicitTargets: [],
+      notifiedPeerIds,
+      expiresAt: Date.now() + 8_000,
+    };
   }
 
   /** Serialize join/leave transitions to guarantee strict single-room invariant. */
@@ -739,10 +839,12 @@ export class P2PRoomNode extends EventEmitter {
         : {}),
       ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
       ...(this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {}),
+      ...(this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {}),
       policy: {
         mode: this.policy.getUnderlyingMode(),
         wakeScope: snap.wakeScope,
         ...(snap.muted ? { muted: true } : {}),
+        ...(snap.isLeader ? { isLeader: true } : {}),
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
         ...(snap.trustedPeerExpiries ? { trustedPeerExpiries: snap.trustedPeerExpiries } : {}),
@@ -1015,12 +1117,14 @@ export class P2PRoomNode extends EventEmitter {
     for (const pid of snap.blockedPeers ?? []) {
       if (pid && pid !== snap.peerId) this.blockedPeers.add(pid);
     }
+    this.notifyTargets = Array.isArray(snap.notifyPeers) ? [...snap.notifyPeers] : [];
 
-    // Exact authorization & inbox restoration (including trust / full-trust, mute, TTLs & inbox capacity)
+    // Exact authorization & inbox restoration (including trust / full-trust, mute, leader, TTLs & inbox capacity)
     this.policy.restoreState({
       mode: snap.policy.mode,
       wakeScope: snap.policy.wakeScope,
       muted: snap.policy.muted,
+      isLeader: snap.policy.isLeader,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
       trustedPeerExpiries: snap.policy.trustedPeerExpiries,
@@ -1028,7 +1132,11 @@ export class P2PRoomNode extends EventEmitter {
       inboxMaxItems: snap.policy.inboxMaxItems,
     });
     if (this.selfPeer) {
-      this.selfPeer = { ...this.selfPeer, modeTag: formatCompactModeTag(this.policy) };
+      this.selfPeer = {
+        ...this.selfPeer,
+        modeTag: formatCompactModeTag(this.policy),
+        ...(this.policy.isLeader() ? { isLeader: true } : {}),
+      };
       this.knownPeers.set(snap.peerId, this.selfPeer);
     }
 
@@ -1174,6 +1282,10 @@ export class P2PRoomNode extends EventEmitter {
     } else {
       this.policy.setLocalTrust("mention-only");
     }
+    this.policy.setLeader(options.leader === true);
+    this.notifyTargets = Array.isArray(options.notify)
+      ? options.notify.map((s) => sanitizeInline(s, 120)).filter(Boolean).slice(0, 20)
+      : [];
 
     const { endpoints, loopbackUrl } = await this.bindTransport({
       roomId,
@@ -1197,6 +1309,7 @@ export class P2PRoomNode extends EventEmitter {
       identityPubKey: this.identity.publicKey,
       modeTag: formatCompactModeTag(this.policy),
       windowOpen: this.windowOpen,
+      ...(this.policy.isLeader() ? { isLeader: true } : {}),
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -1236,9 +1349,9 @@ export class P2PRoomNode extends EventEmitter {
     );
     // Announce presence + current mode to existing room members when joining an existing room
     // (never runs on `restore()` so gateway restarts stay silent and don't spam the room).
-    if (joiningExisting && this.links.size > 0) {
+    if (joiningExisting && (this.links.size > 0 || this.notifyTargets.length > 0)) {
       const modeTag = formatCompactModeTag(this.policy);
-      this.broadcastSystemNotice(`加入了房间，当前模式：${modeTag}`);
+      this.emitOnlineCheckIn(`加入了房间，当前模式：${modeTag}`);
     }
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
@@ -1395,10 +1508,13 @@ export class P2PRoomNode extends EventEmitter {
     this.offlineOutboxByPeer.clear();
     this.blockedPeers.clear();
     this.recentInteractions.clear();
+    this.notifyTargets = [];
+    this.pendingCheckIn = null;
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
     this.policy.setLocalTrust("mention-only");
+    this.policy.setLeader(false);
 
     if (previousRoom) {
       if (opts.explicit) this.emit("roomLeft", { roomId: previousRoom });
@@ -1859,9 +1975,10 @@ export class P2PRoomNode extends EventEmitter {
         roomId: this.roomId,
         peers: this.listLivePeersForGossip(),
       });
-      // Flush per-peer offline outbox AFTER sending `welcome` so the returning client
-      // has transitioned from `await_welcome` to `authed` before processing flushed chats!
+      // Flush per-peer offline outbox & pending check-in AFTER sending `welcome` so the returning
+      // client has transitioned from `await_welcome` to `authed` before processing flushed chats!
       this.flushPeerOfflineOutbox(peer.peerId, link);
+      this.flushPendingCheckInForPeer(peer, link);
       this.scheduleGossip();
       this.flushOutbox();
       return;
@@ -2251,6 +2368,7 @@ export class P2PRoomNode extends EventEmitter {
           } else {
             this.mergePeers(frame.peers, remotePeer.peerId);
             this.flushPeerOfflineOutbox(remotePeer.peerId, link);
+            this.flushPendingCheckInForPeer(remotePeer, link);
             this.scheduleGossip();
             this.flushOutbox();
           }
@@ -2354,6 +2472,30 @@ export class P2PRoomNode extends EventEmitter {
     }
     this.persistSnapshotNow();
     return true;
+  }
+
+  /** Deliver any pending join/resume check-in notice once a peer link is fully authenticated (`welcome` completed). */
+  private flushPendingCheckInForPeer(peer: PeerInfo, link: PeerLink): void {
+    if (!this.pendingCheckIn || Date.now() > this.pendingCheckIn.expiresAt) return;
+    const ci = this.pendingCheckIn;
+    if (ci.notifiedPeerIds.has(peer.peerId)) return;
+    if (ci.explicitTargets.length > 0) {
+      if (ci.explicitTargets.some((ref) => this.peerMatchesNotifyRef(peer, ref))) {
+        ci.notifiedPeerIds.add(peer.peerId);
+        this.recentInteractions.set(peer.peerId, Date.now());
+        this.broadcastSystemNotice(ci.text, {
+          mentions: [peer.peerId],
+          messageId: ci.messageId,
+          targetLink: link,
+        });
+      }
+    } else if (peer.isLeader === true) {
+      ci.notifiedPeerIds.add(peer.peerId);
+      this.broadcastSystemNotice(ci.text, {
+        messageId: ci.messageId,
+        targetLink: link,
+      });
+    }
   }
 
   private mergePeers(peers: PeerInfo[], sourcePeerId?: string): void {
@@ -2560,13 +2702,34 @@ export class P2PRoomNode extends EventEmitter {
         return;
       }
       const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
-      // Truncate wire system notice text tightly and only honor `--all` wake (never bypass `--mention-only`)
+      // Truncate wire system notice text tightly.
+      // Wake rules for verified local / paired-machine `kind: "system"` check-ins:
+      //  - Directed `--notify` (`mentions` includes selfPeerId): wake THIS session + record 1h interaction!
+      //  - Undirected join/re-online notice (no `mentions`): wake room `leader` sessions (plus `--all`),
+      //    keeping ordinary `--mention-only` workers 0-token silent!
+      //  - External guests can NEVER force-wake `--mention-only` via arbitrary wire `kind: "system"` frames
+      //    (external joins already emit a local canonical notice on handshake in `registerPeerLink`).
+      const sysMentions = Array.isArray(effectivePayload.mentions) ? effectivePayload.mentions : [];
+      const directedToMe = sysMentions.includes(this.selfPeer.peerId);
+      const hasExplicitTargets = sysMentions.length > 0;
+      const isJoinCheckIn =
+        effectivePayload.text.includes("加入了房间") || effectivePayload.text.includes("已重新上线");
+      let wakeOverride = false;
+      if (!isExternalGuest) {
+        if (directedToMe) {
+          wakeOverride = true;
+          this.recentInteractions.set(effectivePayload.originPeerId, Date.now());
+        } else if (!hasExplicitTargets && isJoinCheckIn && this.policy.isLeader()) {
+          wakeOverride = true;
+        }
+      }
       const safeSystemPayload: ChatPayload = {
         ...effectivePayload,
         text: effectivePayload.text.slice(0, 240),
       };
       const notice = this.policy.evaluateSystemNotice(safeSystemPayload, Date.now(), {
         isExternalGuest,
+        alwaysWake: wakeOverride,
       });
       this.emit("systemNotice", notice);
       if (!dmTo && payload.hop > 1 && !isExternalGuest) {
@@ -3271,18 +3434,20 @@ export class P2PRoomNode extends EventEmitter {
         },
         this.opts.historyDir,
       );
-      // Targeted leave alert: ONLY wake THIS session if we directly interacted (`@mention` or DM)
-      // with the departing peer within the last 1 hour (never spam unrelated peers!).
+      // Targeted leave alert: wake THIS session if we directly interacted (`@mention` / DM / `--notify`)
+      // with the departing peer within the last 1 hour OR if this session is marked `leader`!
       const lastInteract = this.recentInteractions.get(peerId);
       this.recentInteractions.delete(peerId);
-      if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+      const recentlyInteracted = Boolean(lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS);
+      if ((recentlyInteracted || this.policy.isLeader()) && !this.policy.isMuted()) {
         const why =
           leaveReason === "window_closed"
             ? "已关窗退出房间"
             : leaveReason === "kicked"
               ? "已被移出房间"
               : "已主动退出房间";
-        const noticeText = `你近期对话的成员 ${peer.displayName} (${peerId}) ${why}，请勿继续向其发消息`;
+        const prefix = recentlyInteracted ? "你近期对话的成员" : "房间成员";
+        const noticeText = `${prefix} ${peer.displayName} (${peerId}) ${why}，请勿继续向其发消息`;
         const notice: SystemNoticeEvaluation = {
           messageId: randomUUID(),
           roomId: this.roomId,
@@ -3363,8 +3528,10 @@ export class P2PRoomNode extends EventEmitter {
         );
         const lastInteract = this.recentInteractions.get(entry.peer.peerId);
         this.recentInteractions.delete(entry.peer.peerId);
-        if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && !this.policy.isMuted()) {
-          const noticeText = `你近期对话的成员 ${entry.peer.displayName} (${entry.peer.peerId}) 已掉线超时，暂无法实时接收消息`;
+        const recentlyInteracted = Boolean(lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS);
+        if ((recentlyInteracted || this.policy.isLeader()) && !this.policy.isMuted()) {
+          const prefix = recentlyInteracted ? "你近期对话的成员" : "房间成员";
+          const noticeText = `${prefix} ${entry.peer.displayName} (${entry.peer.peerId}) 已掉线超时，暂无法实时接收消息`;
           const notice: SystemNoticeEvaluation = {
             messageId: randomUUID(),
             roomId: this.roomId,
@@ -3698,6 +3865,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
       ? sanitizeInline(r.modeTag, 40)
       : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
+  const isLeader = r.isLeader === true ? true : undefined;
   return {
     peerId,
     displayName,
@@ -3707,6 +3875,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     ...(identityPubKey ? { identityPubKey } : {}),
     ...(modeTag ? { modeTag } : {}),
     ...(windowOpen !== undefined ? { windowOpen } : {}),
+    ...(isLeader ? { isLeader } : {}),
   };
 }
 

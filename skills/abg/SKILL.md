@@ -12,7 +12,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 
 ```text
 常用命令（90% 场景）：
-  /abg join <房名> [--name <昵称>]             建房/进房（本机已有房免 --key 直入；默认按关系自动授权）
+  /abg join <房名> [--name <昵称>] [--notify <对方>] [--leader]  建房/进房（免密直入；--notify 定向报到；--leader 接收默认上下线报到）
   /abg who                                     查看在线成员与最终权限（[本机]/[绑定机]/[外部]）
   /abg say @对方 <内容>                         定向 @ 发言（正文 @短名 自动识别；另支持 --all / --dm <短名>）
   /abg rooms                                   查看本机活跃房间列表
@@ -25,6 +25,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
   /abg trust <短名> | /abg untrust <短名>       本房内临时提级某个在线外部会话为协作权限（默认 2h 自动过期）
   /abg mute | /abg unmute                      免打扰（收进消息盒子，不清空提级名单）/ 恢复
   /abg wake <mention | all>                    切换唤醒范围（仅@你/私信 或 全盘广播，不改变信任关系）
+  /abg leader [on | off]                       设为/取消本房 👑leader（接收未带 --notify 的成员上下线报到，无额外特权）
   /abg invite                                  打印带局域网地址 + 密钥的跨机邀请卡
   /abg history [房名] [条数]                    查看来过房间的历史会话（关窗释放 32 人名额后仍可追溯）
   /abg inbox [top|bottom [N]] [--keep]         双端消息盒子（不传参默认拉顶部最旧 1 条；支持 peek/count/max <N>）
@@ -57,10 +58,13 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 - **Long-term machine pairing (one-way, cross-room)**:
   - On remote machine B: `abg machine id` (prints fingerprint `machineId` + `abg-machine:v1:...` card).
   - On this machine A: `abg machine pair "<card>" [--name <alias>]` — **verify the printed `machineId` fingerprint out-of-band with machine B**! This is **one-way** (lets B collaborate on A; run in reverse for mutual control). Revoke anytime via `abg machine unpair <id|alias>`, or rotate this machine's own key via `abg machine rotate`. Do **not** set `abg machine pair` to Always Allow.
-- **Mute & Wake (orthogonal, never wipes promotions)**:
+- **Mute, Wake, Leader & Check-In (orthogonal, never alters trust)**:
   - `/abg mute` / `/abg unmute` toggles silent inbox-only mode without clearing promoted peers.
   - `/abg wake mention` (default) / `/abg wake all` toggles whether ambient broadcasts wake you without changing anyone's trust.
-  - Routine same-machine/paired-machine join & mode changes update `/abg who` silently (0 LLM tokens); unpaired external guests joining still surface a read-only security notice.
+  - **Presence check-in (`leader` + `--notify`)**:
+    - Mark a coordinator session with `/abg leader` (or `join --leader`) to display `👑leader` in `/abg who` and receive member join/leave check-ins when peers join without `--notify` (grants **zero** extra execution trust; ordinary workers stay 0-token silent).
+    - Pass `--notify <shortName|peerId,...>` on `/abg join` (or `abg claude/codex/agy --room <room> --notify <peer>`) to send your online check-in **only** to that specific peer (even a non-leader), automatically entering the 1h leave-alert window with them.
+  - Unpaired external guests joining always surface a read-only security notice.
 
 ## Sending Etiquette (Prefer `@mention`, Broadcast Still Allowed)
 - **Prefer `@mention`** (`@shortName` inline in text or `--mention`/`mentions`) whenever replying to or assigning work to a specific peer — default wake scope is `mention-only`.

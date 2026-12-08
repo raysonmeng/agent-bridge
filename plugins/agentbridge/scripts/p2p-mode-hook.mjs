@@ -176,6 +176,8 @@ function parseJoinFull(rest) {
   let isPublic = false;
   let peer;
   let name;
+  let leader = false;
+  const notify = new Set();
   let explicitMode;
   let explicitWakeScope;
   const watched = new Set();
@@ -213,6 +215,11 @@ function parseJoinFull(rest) {
     } else if (a === "--name" || a.startsWith("--name=")) {
       name = a === "--name" ? tokens[++i] : a.slice("--name=".length);
       if (!name) return null;
+    } else if (a === "--leader") {
+      leader = true;
+    } else if (a === "--notify" || a.startsWith("--notify=")) {
+      const val = a === "--notify" ? tokens[++i] : a.slice("--notify=".length);
+      if (!addList(val, notify)) return null;
     } else if (a === "--public") {
       isPublic = true;
     } else if (a === "--lock" || a === "--key-stdin") {
@@ -279,6 +286,8 @@ function parseJoinFull(rest) {
       ...(isPublic ? { public: true } : {}),
       ...(peer ? { peer } : {}),
       ...(name ? { name } : {}),
+      ...(notify.size > 0 ? { notify: [...notify] } : {}),
+      ...(leader ? { leader: true } : {}),
       ...(initialPolicy ? { initialPolicy } : {}),
     },
     initialPolicy,
@@ -323,6 +332,7 @@ function parseAbgPrompt(prompt) {
   if (sub === "mute") return { sub: "mode", rest: "mute" };
   if (sub === "unmute") return { sub: "mode", rest: "unmute" };
   if (sub === "wake") return { sub: "mode", rest: `wake ${rest}`.trim() };
+  if (sub === "leader") return { sub: "leader", rest };
   if (
     ["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
   ) {
@@ -586,6 +596,14 @@ if (bridgeRec) {
       const tokens = tokenize(cmd.rest);
       const peerId = tokens[0] ?? "";
       const r = await callBridgeControl(bridgeRec, withSid({ action: "unkick", peerId }));
+      if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "leader") {
+      const arg = (cmd.rest ?? "on").trim().toLowerCase();
+      const enabled = arg === "off" || arg === "false" || arg === "0" || arg === "取消" ? false : true;
+      const r = await callBridgeControl(
+        bridgeRec,
+        withSid({ action: "mode", modeAction: "leader", enabled }),
+      );
       if (r?.text) stopWithOutput(r.text);
     } else if (cmd.sub === "mode") {
       const parsedMode = parseModeArgs(cmd.rest);

@@ -48,10 +48,12 @@ export function isAgentBridgeChannelManagedAllowed(): boolean {
   return false;
 }
 
-/** Extract & validate optional wrapper-owned `--room <name>` flag before forwarding args to native agent CLIs. */
-export function extractRoomFlag(args: string[]): { room?: string; rest: string[] } {
+/** Extract & validate optional wrapper-owned `--room <name>`, `--notify <targets>`, and `--leader` flags. */
+export function extractRoomFlag(args: string[]): { room?: string; notify?: string[]; leader?: boolean; rest: string[] } {
   const rest: string[] = [];
   let room: string | undefined;
+  const notify: string[] = [];
+  let leader = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--room") {
@@ -69,27 +71,61 @@ export function extractRoomFlag(args: string[]): { room?: string; rest: string[]
       room = normalizeRoomName(val);
       continue;
     }
+    if (a === "--notify") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--notify requires target peer name(s) (e.g. --notify orc)");
+      }
+      for (const tok of next.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (!notify.includes(tok)) notify.push(tok);
+      }
+      i++;
+      continue;
+    }
+    if (a.startsWith("--notify=")) {
+      const val = a.slice("--notify=".length).trim();
+      if (!val) throw new Error("--notify requires target peer name(s)");
+      for (const tok of val.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (!notify.includes(tok)) notify.push(tok);
+      }
+      continue;
+    }
+    if (a === "--leader") {
+      leader = true;
+      continue;
+    }
     rest.push(a);
   }
-  return { ...(room ? { room } : {}), rest };
+  return {
+    ...(room ? { room } : {}),
+    ...(notify.length > 0 ? { notify } : {}),
+    ...(leader ? { leader: true } : {}),
+    rest,
+  };
 }
 
 export async function runClaude(args: string[]) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(
-      "Usage: abg claude [--room <room>] [--safe] [native claude flags...]\n" +
+      "Usage: abg claude [--room <room>] [--notify <peer,...>] [--leader] [--safe] [native claude flags...]\n" +
         "Launches native Claude Code with AgentBridge P2P push channel enabled.\n" +
-        "  --room <room>   Auto-join this P2P room on startup (same-machine keyless join)\n" +
-        "  --safe          Opt out of default --dangerously-skip-permissions (or AGENTBRIDGE_SAFE=1)",
+        "  --room <room>        Auto-join this P2P room on startup (same-machine keyless join)\n" +
+        "  --notify <peer,...>  Send a directed online check-in to specific peer(s) on join\n" +
+        "  --leader             Mark this session as room leader (receives default join/leave check-ins)\n" +
+        "  --safe               Opt out of default --dangerously-skip-permissions (or AGENTBRIDGE_SAFE=1)",
     );
     return;
   }
 
   let roomFlag: string | undefined;
+  let notifyFlag: string[] | undefined;
+  let leaderFlag = false;
   let afterRoom: string[];
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    notifyFlag = extracted.notify;
+    leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
   } catch (err: any) {
     console.error(`[agentbridge] ${err.message}`);
@@ -134,6 +170,8 @@ export async function runClaude(args: string[]) {
       AGENTBRIDGE_CLAUDE_CHANNEL: "1",
       AGENTBRIDGE_P2P_ONLY: "1",
       ...(roomFlag ? { AGENTBRIDGE_AUTO_JOIN_ROOM: roomFlag } : {}),
+      ...(notifyFlag && notifyFlag.length > 0 ? { AGENTBRIDGE_AUTO_JOIN_NOTIFY: notifyFlag.join(",") } : {}),
+      ...(leaderFlag ? { AGENTBRIDGE_AUTO_JOIN_LEADER: "1" } : {}),
     },
   });
 

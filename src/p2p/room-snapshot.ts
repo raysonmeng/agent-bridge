@@ -33,10 +33,13 @@ export interface P2PRoomSnapshot {
   offlineOutboxByPeer?: Record<string, ChatPayload[]>;
   /** Remote peerIds locally blocked on this node (cannot reconnect or deliver messages until unblocked). */
   blockedPeers?: string[];
+  /** Optional peer refs to notify on join/resume (`--notify <short|id,...>`). */
+  notifyPeers?: string[];
   policy: {
     mode: SessionAuthMode;
     wakeScope?: WakeScope;
     muted?: boolean;
+    isLeader?: boolean;
     watchedPeers: string[];
     trustedPeers: string[];
     trustedPeerExpiries?: Record<string, number>;
@@ -166,12 +169,16 @@ function parseSnapshotRaw(
     ...(Array.isArray(raw.blockedPeers)
       ? { blockedPeers: raw.blockedPeers.filter((x): x is string => typeof x === "string" && x.length > 0) }
       : {}),
+    ...(Array.isArray(raw.notifyPeers)
+      ? { notifyPeers: raw.notifyPeers.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 20) }
+      : {}),
     policy: {
       mode,
       ...(raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all"
         ? { wakeScope: raw.policy.wakeScope }
         : {}),
       ...(raw.policy?.muted === true ? { muted: true } : {}),
+      ...(raw.policy?.isLeader === true ? { isLeader: true } : {}),
       watchedPeers: Array.isArray(raw.policy?.watchedPeers)
         ? raw.policy.watchedPeers.filter((x): x is string => typeof x === "string")
         : [],

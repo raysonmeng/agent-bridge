@@ -38,6 +38,8 @@ export interface PeerInfo {
   modeTag?: string;
   /** Whether this peer currently has a live interactive host window open (true = open window; false = parked/offline/headless). */
   windowOpen?: boolean;
+  /** Optional presence subscription flag: when true, receives room member join/leave check-ins when joiners omit `--notify`. Purely informational, grants ZERO extra trust! */
+  isLeader?: boolean;
 }
 
 export interface ChatPayload {

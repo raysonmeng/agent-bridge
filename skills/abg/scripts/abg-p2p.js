@@ -804,6 +804,7 @@ class SessionPolicy {
   mode = "local-trust";
   wakeScope = "mention-only";
   muted = false;
+  leader = false;
   watchedPeers = new Set;
   trustedPeers = new Set;
   trustedPeerExpiries = new Map;
@@ -832,6 +833,12 @@ class SessionPolicy {
   }
   setWakeScope(scope) {
     this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
+  }
+  isLeader() {
+    return this.leader;
+  }
+  setLeader(enabled) {
+    this.leader = Boolean(enabled);
   }
   pruneExpiredTrusts(now = Date.now()) {
     for (const [peerId, expiresAt] of [...this.trustedPeerExpiries.entries()]) {
@@ -898,6 +905,7 @@ class SessionPolicy {
       mode: this.getMode(),
       wakeScope: this.wakeScope,
       ...this.muted ? { muted: true } : {},
+      ...this.leader ? { isLeader: true } : {},
       watchedPeers: this.getWatchedPeers(),
       trustedPeers,
       ...Object.keys(expiries).length > 0 ? { trustedPeerExpiries: expiries } : {},
@@ -986,6 +994,9 @@ class SessionPolicy {
         return;
       case "wake":
         this.setWakeScope(action.wakeScope);
+        return;
+      case "leader":
+        this.setLeader(action.enabled);
         return;
       case "mention":
         this.setMention();
@@ -1093,6 +1104,7 @@ class SessionPolicy {
   restoreState(state) {
     this.mode = state.mode;
     this.muted = state.muted === true || state.mode === "silent";
+    this.leader = state.isLeader === true;
     this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
@@ -1381,6 +1393,8 @@ function parseJoinCliArgs(args) {
   let isPublic = false;
   let peer;
   let name;
+  let leader = false;
+  const notifySet = new Set;
   let explicitMode;
   let explicitWakeScope;
   const watchedSet = new Set;
@@ -1423,7 +1437,13 @@ function parseJoinCliArgs(args) {
       name = requireValue("--name", args[++i]);
     else if (a.startsWith("--name="))
       name = requireValue("--name", a.slice("--name=".length));
-    else if (a === "--full-trust")
+    else if (a === "--leader")
+      leader = true;
+    else if (a === "--notify") {
+      splitPeerIdList(requireValue("--notify", args[++i]), notifySet, "--notify");
+    } else if (a.startsWith("--notify=")) {
+      splitPeerIdList(requireValue("--notify", a.slice("--notify=".length)), notifySet, "--notify");
+    } else if (a === "--full-trust")
       setExclusiveMode("full-trust");
     else if (a === "--local-trust" || a === "--local")
       setExclusiveMode("local-trust");
@@ -1495,7 +1515,17 @@ function parseJoinCliArgs(args) {
       ...trustedSet.size > 0 ? { trustedPeers: [...trustedSet] } : {}
     };
   }
-  return { room, key, keyStdin, isPublic, peer, name, initialPolicy };
+  return {
+    room,
+    key,
+    keyStdin,
+    isPublic,
+    peer,
+    name,
+    ...notifySet.size > 0 ? { notify: [...notifySet] } : {},
+    ...leader ? { leader: true } : {},
+    initialPolicy
+  };
 }
 var MAX_POLICY_PEERS = 32, VALID_AUTH_MODES, ALLOWED_POLICY_KEYS;
 var init_mode_grant = __esm(() => {
@@ -2980,6 +3010,8 @@ function isAgentBridgeChannelManagedAllowed() {
 function extractRoomFlag(args) {
   const rest = [];
   let room;
+  const notify = [];
+  let leader = false;
   for (let i = 0;i < args.length; i++) {
     const a = args[i];
     if (a === "--room") {
@@ -2998,23 +3030,60 @@ function extractRoomFlag(args) {
       room = normalizeRoomName(val);
       continue;
     }
+    if (a === "--notify") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--notify requires target peer name(s) (e.g. --notify orc)");
+      }
+      for (const tok of next.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (!notify.includes(tok))
+          notify.push(tok);
+      }
+      i++;
+      continue;
+    }
+    if (a.startsWith("--notify=")) {
+      const val = a.slice("--notify=".length).trim();
+      if (!val)
+        throw new Error("--notify requires target peer name(s)");
+      for (const tok of val.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (!notify.includes(tok))
+          notify.push(tok);
+      }
+      continue;
+    }
+    if (a === "--leader") {
+      leader = true;
+      continue;
+    }
     rest.push(a);
   }
-  return { ...room ? { room } : {}, rest };
+  return {
+    ...room ? { room } : {},
+    ...notify.length > 0 ? { notify } : {},
+    ...leader ? { leader: true } : {},
+    rest
+  };
 }
 async function runClaude(args) {
   if (args.includes("--help") || args.includes("-h")) {
-    console.log(`Usage: abg claude [--room <room>] [--safe] [native claude flags...]
+    console.log(`Usage: abg claude [--room <room>] [--notify <peer,...>] [--leader] [--safe] [native claude flags...]
 ` + `Launches native Claude Code with AgentBridge P2P push channel enabled.
-` + `  --room <room>   Auto-join this P2P room on startup (same-machine keyless join)
-` + "  --safe          Opt out of default --dangerously-skip-permissions (or AGENTBRIDGE_SAFE=1)");
+` + `  --room <room>        Auto-join this P2P room on startup (same-machine keyless join)
+` + `  --notify <peer,...>  Send a directed online check-in to specific peer(s) on join
+` + `  --leader             Mark this session as room leader (receives default join/leave check-ins)
+` + "  --safe               Opt out of default --dangerously-skip-permissions (or AGENTBRIDGE_SAFE=1)");
     return;
   }
   let roomFlag;
+  let notifyFlag;
+  let leaderFlag = false;
   let afterRoom;
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    notifyFlag = extracted.notify;
+    leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
   } catch (err) {
     console.error(`[agentbridge] ${err.message}`);
@@ -3051,7 +3120,9 @@ async function runClaude(args) {
       AGENTBRIDGE_CLAUDE_MODEL: profile.model ?? "",
       AGENTBRIDGE_CLAUDE_CHANNEL: "1",
       AGENTBRIDGE_P2P_ONLY: "1",
-      ...roomFlag ? { AGENTBRIDGE_AUTO_JOIN_ROOM: roomFlag } : {}
+      ...roomFlag ? { AGENTBRIDGE_AUTO_JOIN_ROOM: roomFlag } : {},
+      ...notifyFlag && notifyFlag.length > 0 ? { AGENTBRIDGE_AUTO_JOIN_NOTIFY: notifyFlag.join(",") } : {},
+      ...leaderFlag ? { AGENTBRIDGE_AUTO_JOIN_LEADER: "1" } : {}
     }
   });
   child.on("exit", (code, signal) => {
@@ -3208,10 +3279,14 @@ async function runCodex(args) {
     return;
   }
   let roomFlag;
+  let notifyFlag;
+  let leaderFlag = false;
   let afterRoom;
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    notifyFlag = extracted.notify;
+    leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
   } catch (err) {
     console.error(`[agentbridge] ${err.message}`);
@@ -3230,7 +3305,11 @@ async function runCodex(args) {
     if (permissionPlan.inject) {
       console.error(`[agentbridge] running with ${CODEX_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
     }
-    console.error(roomFlag ? `[agentbridge] Session P2P ready \u2014 inside Codex type: $abg join ${roomFlag}` : "[agentbridge] Session P2P ready \u2014 inside Codex type: $abg join <room> (same-machine keyless join)");
+    const extraHint = [
+      ...notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.join(",")}`] : [],
+      ...leaderFlag ? ["--leader"] : []
+    ].join(" ");
+    console.error(roomFlag ? `[agentbridge] Session P2P ready \u2014 inside Codex type: $abg join ${roomFlag}${extraHint ? ` ${extraHint}` : ""}` : "[agentbridge] Session P2P ready \u2014 inside Codex type: $abg join <room> (same-machine keyless join)");
   }
   const child = spawn3(resolveCodexCommand(), fullArgs, {
     stdio: "inherit",
@@ -3295,10 +3374,14 @@ async function runAgy(args) {
     return;
   }
   let roomFlag;
+  let notifyFlag;
+  let leaderFlag = false;
   let afterRoom;
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    notifyFlag = extracted.notify;
+    leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
   } catch (err) {
     console.error(`[agentbridge] ${err.message}`);
@@ -3312,9 +3395,14 @@ async function runAgy(args) {
   if (permissionPlan.inject) {
     console.error(`[agentbridge] running with ${AGY_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
   }
+  const extraFlags = [
+    ...notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.map((s) => s.replace(/[^A-Za-z0-9\u4e00-\u9fa5_.:\u00B7-]/g, "")).filter(Boolean).join(",")}`] : [],
+    ...leaderFlag ? ["--leader"] : []
+  ].join(" ");
+  const joinCmd = extraFlags ? `abg p2p join ${roomFlag} ${extraFlags}` : `abg p2p join ${roomFlag}`;
   const promptArgs = roomFlag ? [
     "--prompt-interactive",
-    `\u8BF7\u4F7F\u7528 BypassSandbox: true \u6267\u884C \`abg p2p join ${roomFlag}\` \u52A0\u5165\u672C\u673A P2P \u534F\u4F5C\u623F\u95F4\u300C${roomFlag}\u300D\uFF0C\u5B8C\u6210\u540E\u5411\u7528\u6237\u6C47\u62A5\u5728\u7EBF\u6210\u5458\u3002`
+    `\u8BF7\u4F7F\u7528 BypassSandbox: true \u6267\u884C \`${joinCmd}\` \u52A0\u5165\u672C\u673A P2P \u534F\u4F5C\u623F\u95F4\u300C${roomFlag}\u300D\uFF0C\u5B8C\u6210\u540E\u5411\u7528\u6237\u6C47\u62A5\u5728\u7EBF\u6210\u5458\u3002`
   ] : [];
   const child = spawn4("agy", [
     ...permissionPlan.inject ? [AGY_MAX_PERMISSION_FLAG] : [],
@@ -3549,10 +3637,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("3796ed1", "source"),
+    commit: defineString("d5f2bd8", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("8cca0d6bda84", "source")
+    codeHash: defineString("e5fe55c6a1f0", "source")
   });
 });
 
@@ -3621,10 +3709,12 @@ function parseSnapshotRaw(raw, expectedKey) {
       offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-1000)]))
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
+    ...Array.isArray(raw.notifyPeers) ? { notifyPeers: raw.notifyPeers.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 20) } : {},
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
       ...raw.policy?.muted === true ? { muted: true } : {},
+      ...raw.policy?.isLeader === true ? { isLeader: true } : {},
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
       trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
       ...raw.policy?.trustedPeerExpiries && typeof raw.policy.trustedPeerExpiries === "object" ? {
@@ -4728,6 +4818,7 @@ function sanitizePeerInfo(raw) {
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
+  const isLeader = r.isLeader === true ? true : undefined;
   return {
     peerId,
     displayName,
@@ -4736,7 +4827,8 @@ function sanitizePeerInfo(raw) {
     seq,
     ...identityPubKey ? { identityPubKey } : {},
     ...modeTag ? { modeTag } : {},
-    ...windowOpen !== undefined ? { windowOpen } : {}
+    ...windowOpen !== undefined ? { windowOpen } : {},
+    ...isLeader ? { isLeader } : {}
   };
 }
 var MAX_SEEN_IDS = 2048, SEEN_TTL_MS, MAX_OUTBOX = 1000, MAX_OFFLINE_OUTBOX_PER_PEER = 1000, RECENT_INTERACTION_ALERT_WINDOW_MS, MAX_AUTH_FAILS = 5, AUTH_LOCKOUT_MS2 = 60000, INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4, MAX_WS_PAYLOAD_BYTES2, MAX_UNAUTH_FRAME_BYTES2, MAX_INBOUND_UNAUTH_CONNS = 32, MAX_CONCURRENT_MESH_DIALS = 8, DEFAULT_OFFLINE_PEER_TTL_MS, P2PRoomNode;
@@ -4797,6 +4889,8 @@ var init_p2p_room_node = __esm(() => {
     outbox = [];
     authThrottle = new Map;
     recentInteractions = new Map;
+    notifyTargets = [];
+    pendingCheckIn = null;
     pingTimer = null;
     proxyKeepaliveTimer = null;
     gossipTimer = null;
@@ -4937,34 +5031,42 @@ var init_p2p_room_node = __esm(() => {
     }
     commitPolicy(mutate) {
       const beforeTag = formatCompactModeTag(this.policy);
+      const beforeLeader = this.policy.isLeader();
       mutate(this.policy);
       const afterTag = formatCompactModeTag(this.policy);
+      const afterLeader = this.policy.isLeader();
       if (this.selfPeer) {
         this.selfPeer = {
           ...this.selfPeer,
           modeTag: afterTag,
+          ...afterLeader ? { isLeader: true } : { isLeader: undefined },
           seq: Math.max(this.selfPeer.seq + 1, Date.now())
         };
         this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
       }
       this.persistSnapshotNow({ throwOnError: true });
-      if (this.active && beforeTag !== afterTag && this.links.size > 0) {
+      if (this.active && (beforeTag !== afterTag || beforeLeader !== afterLeader) && this.links.size > 0) {
         this.scheduleGossip();
-        this.broadcastSystemNotice(`\u5DF2\u5207\u6362\u6A21\u5F0F\uFF1A${beforeTag} \u2192 ${afterTag}`);
+        if (beforeTag !== afterTag) {
+          this.broadcastSystemNotice(`\u5DF2\u5207\u6362\u6A21\u5F0F\uFF1A${beforeTag} \u2192 ${afterTag}`);
+        }
       }
     }
-    broadcastSystemNotice(text) {
-      if (!this.active || !this.roomId || !this.selfPeer || this.links.size === 0)
+    broadcastSystemNotice(text, opts = {}) {
+      if (!this.active || !this.roomId || !this.selfPeer)
+        return;
+      if (!opts.targetLink && this.links.size === 0)
         return;
       const payload = {
-        messageId: randomUUID2(),
+        messageId: opts.messageId ?? randomUUID2(),
         roomId: this.roomId,
         originPeerId: this.selfPeer.peerId,
         originName: this.selfPeer.displayName,
         originAgentType: this.selfPeer.agentType,
         kind: "system",
         text,
-        hop: DEFAULT_CHAT_HOP,
+        ...opts.mentions && opts.mentions.length > 0 ? { mentions: opts.mentions } : {},
+        hop: opts.targetLink ? 1 : DEFAULT_CHAT_HOP,
         ts: Date.now()
       };
       if (this.identity) {
@@ -4972,7 +5074,65 @@ var init_p2p_room_node = __esm(() => {
         payload.originSig = signChatPayload(this.identity.privateKey, payload);
       }
       this.rememberMessageId(payload.messageId);
-      this.dispatchPayload(payload);
+      if (opts.targetLink) {
+        opts.targetLink.send({ type: "chat", payload });
+      } else {
+        this.dispatchPayload(payload);
+      }
+    }
+    peerMatchesNotifyRef(peer, ref) {
+      const clean = ref.trim().toLowerCase();
+      if (!clean)
+        return false;
+      return peer.peerId.toLowerCase() === clean || peer.displayName.toLowerCase() === clean || peer.displayName.toLowerCase().includes(clean) || peer.peerId.toLowerCase().includes(clean);
+    }
+    emitOnlineCheckIn(text) {
+      if (!this.active || !this.roomId || !this.selfPeer)
+        return;
+      const msgId = randomUUID2();
+      const explicit = this.notifyTargets.map((s) => s.trim()).filter(Boolean);
+      const notifiedPeerIds = new Set;
+      if (explicit.length > 0) {
+        const resolvedIds = [];
+        for (const ref of explicit) {
+          try {
+            const pid = this.resolvePeerRef(ref);
+            if (pid && pid !== this.selfPeer.peerId && !resolvedIds.includes(pid)) {
+              resolvedIds.push(pid);
+            }
+          } catch {}
+        }
+        const nowTs = Date.now();
+        for (const pid of resolvedIds) {
+          this.recentInteractions.set(pid, nowTs);
+          const link = this.links.get(pid);
+          if (link) {
+            this.broadcastSystemNotice(text, { mentions: resolvedIds, messageId: msgId, targetLink: link });
+            notifiedPeerIds.add(pid);
+          }
+        }
+        this.pendingCheckIn = {
+          messageId: msgId,
+          text,
+          explicitTargets: explicit,
+          notifiedPeerIds,
+          expiresAt: nowTs + 1e4
+        };
+        return;
+      }
+      for (const [pid] of this.links) {
+        notifiedPeerIds.add(pid);
+      }
+      if (this.links.size > 0) {
+        this.broadcastSystemNotice(text, { messageId: msgId });
+      }
+      this.pendingCheckIn = {
+        messageId: msgId,
+        text,
+        explicitTargets: [],
+        notifiedPeerIds,
+        expiresAt: Date.now() + 8000
+      };
     }
     enqueueOp(fn) {
       const run = this.opChain.then(fn, fn);
@@ -5052,10 +5212,12 @@ var init_p2p_room_node = __esm(() => {
         ...this.offlinePeerSince.size > 0 ? { offlinePeerSince: Object.fromEntries(this.offlinePeerSince.entries()) } : {},
         ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
         ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
+        ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
         policy: {
           mode: this.policy.getUnderlyingMode(),
           wakeScope: snap.wakeScope,
           ...snap.muted ? { muted: true } : {},
+          ...snap.isLeader ? { isLeader: true } : {},
           watchedPeers: snap.watchedPeers,
           trustedPeers: snap.trustedPeers,
           ...snap.trustedPeerExpiries ? { trustedPeerExpiries: snap.trustedPeerExpiries } : {},
@@ -5288,10 +5450,12 @@ var init_p2p_room_node = __esm(() => {
         if (pid && pid !== snap.peerId)
           this.blockedPeers.add(pid);
       }
+      this.notifyTargets = Array.isArray(snap.notifyPeers) ? [...snap.notifyPeers] : [];
       this.policy.restoreState({
         mode: snap.policy.mode,
         wakeScope: snap.policy.wakeScope,
         muted: snap.policy.muted,
+        isLeader: snap.policy.isLeader,
         watchedPeers: snap.policy.watchedPeers,
         trustedPeers: snap.policy.trustedPeers,
         trustedPeerExpiries: snap.policy.trustedPeerExpiries,
@@ -5299,7 +5463,11 @@ var init_p2p_room_node = __esm(() => {
         inboxMaxItems: snap.policy.inboxMaxItems
       });
       if (this.selfPeer) {
-        this.selfPeer = { ...this.selfPeer, modeTag: formatCompactModeTag(this.policy) };
+        this.selfPeer = {
+          ...this.selfPeer,
+          modeTag: formatCompactModeTag(this.policy),
+          ...this.policy.isLeader() ? { isLeader: true } : {}
+        };
         this.knownPeers.set(snap.peerId, this.selfPeer);
       }
       let discoveredLocal = false;
@@ -5415,6 +5583,8 @@ var init_p2p_room_node = __esm(() => {
       } else {
         this.policy.setLocalTrust("mention-only");
       }
+      this.policy.setLeader(options.leader === true);
+      this.notifyTargets = Array.isArray(options.notify) ? options.notify.map((s) => sanitizeInline(s, 120)).filter(Boolean).slice(0, 20) : [];
       const { endpoints, loopbackUrl } = await this.bindTransport({
         roomId,
         peerId,
@@ -5435,7 +5605,8 @@ var init_p2p_room_node = __esm(() => {
         seq: 1,
         identityPubKey: this.identity.publicKey,
         modeTag: formatCompactModeTag(this.policy),
-        windowOpen: this.windowOpen
+        windowOpen: this.windowOpen,
+        ...this.policy.isLeader() ? { isLeader: true } : {}
       };
       this.knownPeers.clear();
       this.knownPeers.set(peerId, this.selfPeer);
@@ -5466,9 +5637,9 @@ var init_p2p_room_node = __esm(() => {
         agentType: this.opts.agentType,
         sessionKey: this.opts.snapshotKey
       }, this.opts.historyDir);
-      if (joiningExisting && this.links.size > 0) {
+      if (joiningExisting && (this.links.size > 0 || this.notifyTargets.length > 0)) {
         const modeTag = formatCompactModeTag(this.policy);
-        this.broadcastSystemNotice(`\u52A0\u5165\u4E86\u623F\u95F4\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${modeTag}`);
+        this.emitOnlineCheckIn(`\u52A0\u5165\u4E86\u623F\u95F4\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${modeTag}`);
       }
       const peers = this.listKnownPeers();
       const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
@@ -5599,10 +5770,13 @@ var init_p2p_room_node = __esm(() => {
       this.offlineOutboxByPeer.clear();
       this.blockedPeers.clear();
       this.recentInteractions.clear();
+      this.notifyTargets = [];
+      this.pendingCheckIn = null;
       this.seenMessages.clear();
       this.outbox.length = 0;
       this.policy.clearInbox();
       this.policy.setLocalTrust("mention-only");
+      this.policy.setLeader(false);
       if (previousRoom) {
         if (opts.explicit)
           this.emit("roomLeft", { roomId: previousRoom });
@@ -5998,6 +6172,7 @@ var init_p2p_room_node = __esm(() => {
           peers: this.listLivePeersForGossip()
         });
         this.flushPeerOfflineOutbox(peer.peerId, link);
+        this.flushPendingCheckInForPeer(peer, link);
         this.scheduleGossip();
         this.flushOutbox();
         return;
@@ -6323,6 +6498,7 @@ var init_p2p_room_node = __esm(() => {
             } else {
               this.mergePeers(frame.peers, remotePeer.peerId);
               this.flushPeerOfflineOutbox(remotePeer.peerId, link);
+              this.flushPendingCheckInForPeer(remotePeer, link);
               this.scheduleGossip();
               this.flushOutbox();
             }
@@ -6405,6 +6581,30 @@ var init_p2p_room_node = __esm(() => {
       }
       this.persistSnapshotNow();
       return true;
+    }
+    flushPendingCheckInForPeer(peer, link) {
+      if (!this.pendingCheckIn || Date.now() > this.pendingCheckIn.expiresAt)
+        return;
+      const ci = this.pendingCheckIn;
+      if (ci.notifiedPeerIds.has(peer.peerId))
+        return;
+      if (ci.explicitTargets.length > 0) {
+        if (ci.explicitTargets.some((ref) => this.peerMatchesNotifyRef(peer, ref))) {
+          ci.notifiedPeerIds.add(peer.peerId);
+          this.recentInteractions.set(peer.peerId, Date.now());
+          this.broadcastSystemNotice(ci.text, {
+            mentions: [peer.peerId],
+            messageId: ci.messageId,
+            targetLink: link
+          });
+        }
+      } else if (peer.isLeader === true) {
+        ci.notifiedPeerIds.add(peer.peerId);
+        this.broadcastSystemNotice(ci.text, {
+          messageId: ci.messageId,
+          targetLink: link
+        });
+      }
     }
     mergePeers(peers, sourcePeerId) {
       if (!this.selfPeer)
@@ -6562,12 +6762,26 @@ var init_p2p_room_node = __esm(() => {
           return;
         }
         const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
+        const sysMentions = Array.isArray(effectivePayload.mentions) ? effectivePayload.mentions : [];
+        const directedToMe = sysMentions.includes(this.selfPeer.peerId);
+        const hasExplicitTargets = sysMentions.length > 0;
+        const isJoinCheckIn = effectivePayload.text.includes("\u52A0\u5165\u4E86\u623F\u95F4") || effectivePayload.text.includes("\u5DF2\u91CD\u65B0\u4E0A\u7EBF");
+        let wakeOverride = false;
+        if (!isExternalGuest) {
+          if (directedToMe) {
+            wakeOverride = true;
+            this.recentInteractions.set(effectivePayload.originPeerId, Date.now());
+          } else if (!hasExplicitTargets && isJoinCheckIn && this.policy.isLeader()) {
+            wakeOverride = true;
+          }
+        }
         const safeSystemPayload = {
           ...effectivePayload,
           text: effectivePayload.text.slice(0, 240)
         };
         const notice = this.policy.evaluateSystemNotice(safeSystemPayload, Date.now(), {
-          isExternalGuest
+          isExternalGuest,
+          alwaysWake: wakeOverride
         });
         this.emit("systemNotice", notice);
         if (!dmTo && payload.hop > 1 && !isExternalGuest) {
@@ -7126,9 +7340,11 @@ var init_p2p_room_node = __esm(() => {
         }, this.opts.historyDir);
         const lastInteract = this.recentInteractions.get(peerId);
         this.recentInteractions.delete(peerId);
-        if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+        const recentlyInteracted = Boolean(lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS);
+        if ((recentlyInteracted || this.policy.isLeader()) && !this.policy.isMuted()) {
           const why = leaveReason === "window_closed" ? "\u5DF2\u5173\u7A97\u9000\u51FA\u623F\u95F4" : leaveReason === "kicked" ? "\u5DF2\u88AB\u79FB\u51FA\u623F\u95F4" : "\u5DF2\u4E3B\u52A8\u9000\u51FA\u623F\u95F4";
-          const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
+          const prefix = recentlyInteracted ? "\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458" : "\u623F\u95F4\u6210\u5458";
+          const noticeText = `${prefix} ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
           const notice = {
             messageId: randomUUID2(),
             roomId: this.roomId,
@@ -7198,8 +7414,10 @@ var init_p2p_room_node = __esm(() => {
           }, this.opts.historyDir);
           const lastInteract = this.recentInteractions.get(entry.peer.peerId);
           this.recentInteractions.delete(entry.peer.peerId);
-          if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && !this.policy.isMuted()) {
-            const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
+          const recentlyInteracted = Boolean(lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS);
+          if ((recentlyInteracted || this.policy.isLeader()) && !this.policy.isMuted()) {
+            const prefix = recentlyInteracted ? "\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458" : "\u623F\u95F4\u6210\u5458";
+            const noticeText = `${prefix} ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
             const notice = {
               messageId: randomUUID2(),
               roomId: this.roomId,
@@ -9183,6 +9401,8 @@ function formatStatusText(s) {
   };
   for (const p of s.peers) {
     const tags = [p.agentType];
+    if (p.isLeader)
+      tags.push("\uD83D\uDC51leader");
     if (p.peerId === s.peerId)
       tags.push("\u4F60");
     else if (p.local === true)
@@ -9289,7 +9509,7 @@ async function dispatchControl(_pairFlag, sessionFlag, action, opts = {}) {
 }
 function printP2PUsage() {
   console.log(`\u7528\u6CD5\uFF08Session \u7EA7\u5355\u7AEF\u53E3 P2P \u534F\u4F5C\u623F\u95F4\uFF0C32 \u4EBA\u5728\u7EBF\u4E0A\u9650\uFF09\uFF1A
-  abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <url,...>] [--name <\u6635\u79F0>] [--local-trust | --observe | --silent] [--all | --mention-only]
+  abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <url,...>] [--name <\u6635\u79F0>] [--notify <\u77ED\u540D|id,...>] [--leader] [--local-trust | --observe | --silent] [--all | --mention-only]
   abg p2p rooms                                        # \u67E5\u770B\u672C\u673A\u6D3B\u8DC3\u623F\u95F4\uFF08\u540C\u673A\u8FDB\u5DF2\u6709\u623F\u53EF\u7701\u7565 --key\uFF09
   abg p2p invite                                       # \u6253\u5370\u8DE8\u673A\u9080\u8BF7\u5361
   abg p2p say <\u5185\u5BB9> [--mention <\u77ED\u540D|id,...>] [--all] [--dm <\u77ED\u540D|id>]  # \u6B63\u6587\u5199 @\u77ED\u540D \u81EA\u52A8\u8BC6\u522B
@@ -9299,7 +9519,8 @@ function printP2PUsage() {
   abg p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
   abg p2p wait [--timeout <\u79D2>] [--since <messageId>]  # \u96F6\u8F6E\u8BE2\u963B\u585E\u7B49\u5F85\u5355\u6761\u65B0\u6D88\u606F
   abg p2p listen [--since <messageId>]                 # \u6301\u7EED\u6D41\u5F0F\u76D1\u542C\u623F\u95F4\u5524\u9192\u6D88\u606F\uFF08\u6BCF\u6761\u8F93\u51FA\u4E00\u884C\uFF09
-  abg p2p mode [local-trust | observe [peerId,...] | silent] [--all | --mention-only]
+  abg p2p wake <mention | all>                         # \u5207\u6362\u5524\u9192\u8303\u56F4\uFF08\u4EC5@\u4F60/\u79C1\u4FE1 \u6216 \u5168\u76D8\u5E7F\u64AD\uFF09
+  abg p2p leader [on | off]                            # \u8BBE\u4E3A/\u53D6\u6D88\u672C\u623F\u95F4 leader\uFF08\u63A5\u6536\u672A\u6307\u5B9A --notify \u7684\u6210\u5458\u4E0A\u4E0B\u7EBF\u62A5\u5230\uFF0C\u65E0\u989D\u5916\u7279\u6743\uFF09
   abg p2p kick <\u77ED\u540D|peerId> [\u539F\u56E0]                     # \u8E22\u51FA\u672C\u673A\u79BB\u7EBF/\u50F5\u5C38\u4F1A\u8BDD\uFF08\u6D3B\u7A97\u53E3\u62D2\u7EDD\uFF1B\u8FDC\u7A0B\u4EC5\u672C\u673A\u5C4F\u853D\uFF09
   abg p2p unkick <peerId>                              # \u89E3\u9664\u5BF9\u8FDC\u7A0B\u6210\u5458\u7684\u672C\u673A\u5C4F\u853D
   abg p2p gateway [status | start | stop | install | uninstall]
@@ -9365,6 +9586,8 @@ async function executeJoinSubcommand(params) {
       public: parsed.isPublic,
       peer: parsed.peer,
       name: autoName,
+      ...parsed.notify ? { notify: parsed.notify } : {},
+      ...parsed.leader ? { leader: true } : {},
       ...parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}
     }
   }, { spawnIfMissing: true, grantChannel: params.grantChannel });
@@ -9906,6 +10129,27 @@ async function runP2P(rawArgs) {
       return;
     }
     console.log(`\u2705 \u5524\u9192\u8303\u56F4\u5DF2\u66F4\u65B0\u4E3A\u300C${wakeScope === "all" ? "\u5168\u76D8\u5E7F\u64AD" : "\u4EC5@\u4F60/\u79C1\u4FE1"}\u300D\uFF08\u4E0D\u6539\u53D8\u4FE1\u4EFB\u5173\u7CFB\uFF09`);
+    return;
+  }
+  if (sub === "leader") {
+    const arg = (rest[1] ?? "on").toLowerCase();
+    const enabled = arg === "off" || arg === "false" || arg === "0" || arg === "\u53D6\u6D88" ? false : true;
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "mode_receive",
+      receive: { mode: "leader", enabled }
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok)
+        process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`\u274C ${resp.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(enabled ? "\u2705 \u5DF2\u5C06\u672C\u4F1A\u8BDD\u6807\u8BB0\u4E3A\u623F\u95F4 \uD83D\uDC51leader\uFF08\u6210\u5458\u672A\u6307\u5B9A --notify \u8FDB\u623F/\u9000\u623F\u65F6\u4F1A\u5411\u4F60\u62A5\u5230\uFF0C\u4E0D\u6539\u53D8\u4EFB\u4F55\u4FE1\u4EFB\u6743\u9650\uFF09" : "\u2705 \u5DF2\u53D6\u6D88\u672C\u4F1A\u8BDD\u7684\u623F\u95F4 \uD83D\uDC51leader \u6807\u8BB0");
     return;
   }
   if (sub === "mode") {

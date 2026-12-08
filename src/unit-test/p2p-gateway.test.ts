@@ -3052,4 +3052,120 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect((cRestored as any).seenMessages.has(existingMsgId)).toBe(true);
     expect(cRestored.getInboxStats().maxSize).toBe(1000);
   });
+
+  test("leader presence subscription + directed --notify join check-in (zero extra trust, quiet bystanders)", async () => {
+    const { parseJoinCliArgs } = await import("../p2p/mode-grant");
+    const { extractRoomFlag } = await import("../cli/claude");
+    const parsed = parseJoinCliArgs(["dev-room", "--notify", "bob,carol", "--leader"]);
+    expect(parsed.notify).toEqual(["bob", "carol"]);
+    expect(parsed.leader).toBe(true);
+    const extracted = extractRoomFlag(["--room", "dev-room", "--notify", "bob", "--leader", "-n", "worker"]);
+    expect(extracted.room).toBe("dev-room");
+    expect(extracted.notify).toEqual(["bob"]);
+    expect(extracted.leader).toBe(true);
+
+    const idxDir = mkTemp("abg-lead-idx-");
+    const snapDir = mkTemp("abg-lead-snap-");
+    const histDir = mkTemp("abg-lead-hist-");
+    const sec = "lead-local-sec";
+
+    const lead = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const peerBob = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const bystander = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const joiner1 = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const joiner2 = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(lead, peerBob, bystander, joiner1, joiner2);
+
+    const leadWakes: any[] = [];
+    const bobWakes: any[] = [];
+    const bystanderWakes: any[] = [];
+    lead.on("systemNotice", (ev) => {
+      if (ev.shouldWake) leadWakes.push(ev);
+    });
+    peerBob.on("systemNotice", (ev) => {
+      if (ev.shouldWake) bobWakes.push(ev);
+    });
+    bystander.on("systemNotice", (ev) => {
+      if (ev.shouldWake) bystanderWakes.push(ev);
+    });
+
+    const rLead = await lead.join({ room: "lead-room", name: "Orc", leader: true });
+    await peerBob.join({ room: "lead-room", name: "Bob", peer: rLead.endpoints[0], key: rLead.key ?? undefined });
+    await bystander.join({ room: "lead-room", name: "Idle", peer: rLead.endpoints[0], key: rLead.key ?? undefined });
+    await waitFor(() => lead.getStatus().peers.length === 3 && peerBob.getStatus().peers.length === 3 && bystander.getStatus().peers.length === 3);
+    expect(peerBob.getStatus().peers.find((p) => p.peerId === rLead.peerId)?.isLeader).toBe(true);
+
+    // Clear initial join wakes for Bob & Idle
+    leadWakes.length = 0;
+    bobWakes.length = 0;
+    bystanderWakes.length = 0;
+
+    // 1. Joiner1 joins WITHOUT `--notify` -> ONLY leader `Orc` wakes; non-leader Bob & Idle stay silent!
+    await joiner1.join({ room: "lead-room", name: "Worker1", peer: rLead.endpoints[0], key: rLead.key ?? undefined });
+    await waitFor(() => leadWakes.some((e) => e.originName === "Worker1" && e.text.includes("加入了房间")));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(bobWakes.length).toBe(0);
+    expect(bystanderWakes.length).toBe(0);
+
+    // 2. Joiner2 joins WITH `--notify Bob` -> ONLY non-leader `Bob` wakes; leader Orc & Idle stay silent!
+    leadWakes.length = 0;
+    await joiner2.join({
+      room: "lead-room",
+      name: "Worker2",
+      peer: rLead.endpoints[0],
+      key: rLead.key ?? undefined,
+      notify: ["Bob"],
+    });
+    await waitFor(() => bobWakes.some((e) => e.originName === "Worker2" && e.text.includes("加入了房间")));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(leadWakes.length).toBe(0);
+    expect(bystanderWakes.length).toBe(0);
+
+    // 3. Worker2 leaves -> Bob gets leave alert (1h interaction closed loop from --notify) AND leader Orc gets leave alert; Idle stays quiet!
+    bobWakes.length = 0;
+    leadWakes.length = 0;
+    await joiner2.leaveForResume();
+    await waitFor(() => bobWakes.some((e) => e.text.includes("Worker2")) && leadWakes.some((e) => e.text.includes("Worker2")));
+    expect(bystanderWakes.length).toBe(0);
+  });
 });

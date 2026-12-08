@@ -77,10 +77,14 @@ export async function runCodex(args: string[]) {
   }
 
   let roomFlag: string | undefined;
+  let notifyFlag: string[] | undefined;
+  let leaderFlag = false;
   let afterRoom: string[];
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    notifyFlag = extracted.notify;
+    leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
   } catch (err: any) {
     console.error(`[agentbridge] ${err.message}`);
@@ -101,9 +105,13 @@ export async function runCodex(args: string[]) {
     if (permissionPlan.inject) {
       console.error(`[agentbridge] running with ${CODEX_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
     }
+    const extraHint = [
+      ...(notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.join(",")}`] : []),
+      ...(leaderFlag ? ["--leader"] : []),
+    ].join(" ");
     console.error(
       roomFlag
-        ? `[agentbridge] Session P2P ready — inside Codex type: $abg join ${roomFlag}`
+        ? `[agentbridge] Session P2P ready — inside Codex type: $abg join ${roomFlag}${extraHint ? ` ${extraHint}` : ""}`
         : "[agentbridge] Session P2P ready — inside Codex type: $abg join <room> (same-machine keyless join)",
     );
   }

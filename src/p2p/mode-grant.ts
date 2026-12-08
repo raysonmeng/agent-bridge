@@ -149,6 +149,8 @@ export interface ParsedJoinCliArgs {
   isPublic: boolean;
   peer?: string;
   name?: string;
+  notify?: string[];
+  leader?: boolean;
   initialPolicy?: InitialRoomPolicy;
 }
 
@@ -179,6 +181,8 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
   let isPublic = false;
   let peer: string | undefined;
   let name: string | undefined;
+  let leader = false;
+  const notifySet = new Set<string>();
 
   let explicitMode: SessionAuthMode | undefined;
   let explicitWakeScope: WakeScope | undefined;
@@ -217,6 +221,12 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     else if (a.startsWith("--peer=")) peer = requireValue("--peer", a.slice("--peer=".length));
     else if (a === "--name") name = requireValue("--name", args[++i]);
     else if (a.startsWith("--name=")) name = requireValue("--name", a.slice("--name=".length));
+    else if (a === "--leader") leader = true;
+    else if (a === "--notify") {
+      splitPeerIdList(requireValue("--notify", args[++i]), notifySet, "--notify");
+    } else if (a.startsWith("--notify=")) {
+      splitPeerIdList(requireValue("--notify", a.slice("--notify=".length)), notifySet, "--notify");
+    }
     else if (a === "--full-trust") setExclusiveMode("full-trust");
     else if (a === "--local-trust" || a === "--local") setExclusiveMode("local-trust");
     else if (a === "--observe") setExclusiveMode("observe");
@@ -288,7 +298,17 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     };
   }
 
-  return { room, key, keyStdin, isPublic, peer, name, initialPolicy };
+  return {
+    room,
+    key,
+    keyStdin,
+    isPublic,
+    peer,
+    name,
+    ...(notifySet.size > 0 ? { notify: [...notifySet] } : {}),
+    ...(leader ? { leader: true } : {}),
+    initialPolicy,
+  };
 }
 
 function tokenizeSimpleShell(rest: string): string[] {

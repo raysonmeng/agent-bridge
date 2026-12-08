@@ -20,10 +20,14 @@ export async function runAgy(args: string[]) {
   }
 
   let roomFlag: string | undefined;
+  let notifyFlag: string[] | undefined;
+  let leaderFlag = false;
   let afterRoom: string[];
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    notifyFlag = extracted.notify;
+    leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
   } catch (err: any) {
     console.error(`[agentbridge] ${err.message}`);
@@ -40,10 +44,15 @@ export async function runAgy(args: string[]) {
     console.error(`[agentbridge] running with ${AGY_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
   }
 
+  const extraFlags = [
+    ...(notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.map((s) => s.replace(/[^A-Za-z0-9\u4e00-\u9fa5_.:·-]/g, "")).filter(Boolean).join(",")}`] : []),
+    ...(leaderFlag ? ["--leader"] : []),
+  ].join(" ");
+  const joinCmd = extraFlags ? `abg p2p join ${roomFlag} ${extraFlags}` : `abg p2p join ${roomFlag}`;
   const promptArgs = roomFlag
     ? [
         "--prompt-interactive",
-        `请使用 BypassSandbox: true 执行 \`abg p2p join ${roomFlag}\` 加入本机 P2P 协作房间「${roomFlag}」，完成后向用户汇报在线成员。`,
+        `请使用 BypassSandbox: true 执行 \`${joinCmd}\` 加入本机 P2P 协作房间「${roomFlag}」，完成后向用户汇报在线成员。`,
       ]
     : [];
 

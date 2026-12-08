@@ -257,6 +257,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
   };
   for (const p of s.peers) {
     const tags: string[] = [p.agentType];
+    if (p.isLeader) tags.push("👑leader");
     if (p.peerId === s.peerId) tags.push("你");
     else if (p.local === true) tags.push("本机");
     else if (p.pairedMachine === true) tags.push(`绑定机${p.pairedMachineLabel ? `:${p.pairedMachineLabel}` : ""}`);
@@ -367,7 +368,7 @@ async function dispatchControl(
 
 function printP2PUsage(): void {
   console.log(`用法（Session 级单端口 P2P 协作房间，32 人在线上限）：
-  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <url,...>] [--name <昵称>] [--local-trust | --observe | --silent] [--all | --mention-only]
+  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <url,...>] [--name <昵称>] [--notify <短名|id,...>] [--leader] [--local-trust | --observe | --silent] [--all | --mention-only]
   abg p2p rooms                                        # 查看本机活跃房间（同机进已有房可省略 --key）
   abg p2p invite                                       # 打印跨机邀请卡
   abg p2p say <内容> [--mention <短名|id,...>] [--all] [--dm <短名|id>]  # 正文写 @短名 自动识别
@@ -377,7 +378,8 @@ function printP2PUsage(): void {
   abg p2p inbox [top|bottom [N]] [--keep] | peek [N] | count | max <N>
   abg p2p wait [--timeout <秒>] [--since <messageId>]  # 零轮询阻塞等待单条新消息
   abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行）
-  abg p2p mode [local-trust | observe [peerId,...] | silent] [--all | --mention-only]
+  abg p2p wake <mention | all>                         # 切换唤醒范围（仅@你/私信 或 全盘广播）
+  abg p2p leader [on | off]                            # 设为/取消本房间 leader（接收未指定 --notify 的成员上下线报到，无额外特权）
   abg p2p kick <短名|peerId> [原因]                     # 踢出本机离线/僵尸会话（活窗口拒绝；远程仅本机屏蔽）
   abg p2p unkick <peerId>                              # 解除对远程成员的本机屏蔽
   abg p2p gateway [status | start | stop | install | uninstall]
@@ -458,6 +460,8 @@ async function executeJoinSubcommand(params: {
         public: parsed.isPublic,
         peer: parsed.peer,
         name: autoName,
+        ...(parsed.notify ? { notify: parsed.notify } : {}),
+        ...(parsed.leader ? { leader: true } : {}),
         ...(parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}),
       },
     },
@@ -1051,6 +1055,31 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
     console.log(`✅ 唤醒范围已更新为「${wakeScope === "all" ? "全盘广播" : "仅@你/私信"}」（不改变信任关系）`);
+    return;
+  }
+
+  if (sub === "leader") {
+    const arg = (rest[1] ?? "on").toLowerCase();
+    const enabled = arg === "off" || arg === "false" || arg === "0" || arg === "取消" ? false : true;
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "mode_receive",
+      receive: { mode: "leader", enabled },
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(
+      enabled
+        ? "✅ 已将本会话标记为房间 👑leader（成员未指定 --notify 进房/退房时会向你报到，不改变任何信任权限）"
+        : "✅ 已取消本会话的房间 👑leader 标记",
+    );
     return;
   }
 

@@ -13923,6 +13923,7 @@ class SessionPolicy {
   mode = "local-trust";
   wakeScope = "mention-only";
   muted = false;
+  leader = false;
   watchedPeers = new Set;
   trustedPeers = new Set;
   trustedPeerExpiries = new Map;
@@ -13951,6 +13952,12 @@ class SessionPolicy {
   }
   setWakeScope(scope) {
     this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
+  }
+  isLeader() {
+    return this.leader;
+  }
+  setLeader(enabled) {
+    this.leader = Boolean(enabled);
   }
   pruneExpiredTrusts(now = Date.now()) {
     for (const [peerId, expiresAt] of [...this.trustedPeerExpiries.entries()]) {
@@ -14017,6 +14024,7 @@ class SessionPolicy {
       mode: this.getMode(),
       wakeScope: this.wakeScope,
       ...this.muted ? { muted: true } : {},
+      ...this.leader ? { isLeader: true } : {},
       watchedPeers: this.getWatchedPeers(),
       trustedPeers,
       ...Object.keys(expiries).length > 0 ? { trustedPeerExpiries: expiries } : {},
@@ -14105,6 +14113,9 @@ class SessionPolicy {
         return;
       case "wake":
         this.setWakeScope(action.wakeScope);
+        return;
+      case "leader":
+        this.setLeader(action.enabled);
         return;
       case "mention":
         this.setMention();
@@ -14212,6 +14223,7 @@ class SessionPolicy {
   restoreState(state) {
     this.mode = state.mode;
     this.muted = state.muted === true || state.mode === "silent";
+    this.leader = state.isLeader === true;
     this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));
@@ -15126,7 +15138,16 @@ class ClaudeAdapter extends EventEmitter {
               key: { type: "string", description: "Optional room key to lock a new room or unlock a remote locked room." },
               public: { type: "boolean", description: "Set true to create an unlocked public room (default false: auto-locked)." },
               peer: { type: "string", description: "Optional seed peer URL(s) comma-separated (ws://ip:port,...) to join a remote peer's room." },
-              name: { type: "string", description: "Optional display nickname for this session in the room." }
+              name: { type: "string", description: "Optional display nickname for this session in the room." },
+              notify: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional peerId(s) or unique short name(s) to send a directed online check-in notice to (defaults to notifying room `leader` peers when omitted)."
+              },
+              leader: {
+                type: "boolean",
+                description: "Set true to mark this session as a room `leader` (receives check-in/leave notices when peers omit `notify`; grants zero extra trust)."
+              }
             },
             required: ["room"]
           }
@@ -15199,8 +15220,12 @@ class ClaudeAdapter extends EventEmitter {
             properties: {
               mode: {
                 type: "string",
-                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention"],
-                description: "Mode (default: local-trust)."
+                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention", "leader"],
+                description: "Mode (default: local-trust). Use mode='leader' with enabled=true/false to toggle room leader presence subscription."
+              },
+              enabled: {
+                type: "boolean",
+                description: "Used with mode='leader' (default true)."
               },
               peers: {
                 type: "array",
@@ -15277,12 +15302,15 @@ class ClaudeAdapter extends EventEmitter {
       return { content: [{ type: "text", text: "Error: 'room' is required." }], isError: true };
     }
     try {
+      const notify = Array.isArray(args?.notify) ? args.notify.filter((x) => typeof x === "string" && x.trim().length > 0) : typeof args?.notify === "string" && args.notify.trim() ? args.notify.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       const res = await this.p2pHandler.join({
         room,
         key: typeof args?.key === "string" ? args.key : undefined,
         public: args?.public === true,
         peer: typeof args?.peer === "string" ? args.peer : undefined,
-        name: typeof args?.name === "string" ? args.name : undefined
+        name: typeof args?.name === "string" ? args.name : undefined,
+        ...notify && notify.length > 0 ? { notify } : {},
+        ...args?.leader === true ? { leader: true } : {}
       });
       const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
       const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
@@ -15368,6 +15396,8 @@ class ClaudeAdapter extends EventEmitter {
       `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`,
       ...s.peers.map((p) => {
         const tags = [p.agentType];
+        if (p.isLeader)
+          tags.push("\uD83D\uDC51leader");
         if (p.peerId === s.peerId)
           tags.push("\u4F60");
         else if (p.local === true)
@@ -15519,6 +15549,18 @@ ${lines.join(`
       });
       return { content: [{ type: "text", text: `\u2705 \u63A5\u6536\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
     }
+    if (mode === "leader" && this.p2pHandler.setReceiveMode) {
+      const enabled = args?.enabled !== false;
+      const res = this.p2pHandler.setReceiveMode({ mode: "leader", enabled });
+      return {
+        content: [
+          {
+            type: "text",
+            text: enabled ? `\u2705 \u5DF2\u5C06\u672C\u4F1A\u8BDD\u6807\u8BB0\u4E3A\u623F\u95F4 \uD83D\uDC51leader\uFF08\u63A5\u6536\u672A\u6307\u5B9A --notify \u7684\u6210\u5458\u4E0A\u4E0B\u7EBF\u62A5\u5230\uFF09\uFF1A${res.summary}` : `\u2705 \u5DF2\u53D6\u6D88\u623F\u95F4 \uD83D\uDC51leader \u6807\u8BB0\uFF1A${res.summary}`
+          }
+        ]
+      };
+    }
     if ((mode === "silent" || mode === "mention") && this.p2pHandler.setReceiveMode) {
       const res = this.p2pHandler.setReceiveMode({ mode });
       return { content: [{ type: "text", text: `\u2705 \u63A5\u6536\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
@@ -15578,10 +15620,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("3796ed1", "source"),
+  commit: defineString("d5f2bd8", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("8cca0d6bda84", "source")
+  codeHash: defineString("e5fe55c6a1f0", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15654,10 +15696,12 @@ function parseSnapshotRaw(raw, expectedKey) {
       offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-1000)]))
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
+    ...Array.isArray(raw.notifyPeers) ? { notifyPeers: raw.notifyPeers.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 20) } : {},
     policy: {
       mode,
       ...raw.policy?.wakeScope === "mention-only" || raw.policy?.wakeScope === "all" ? { wakeScope: raw.policy.wakeScope } : {},
       ...raw.policy?.muted === true ? { muted: true } : {},
+      ...raw.policy?.isLeader === true ? { isLeader: true } : {},
       watchedPeers: Array.isArray(raw.policy?.watchedPeers) ? raw.policy.watchedPeers.filter((x) => typeof x === "string") : [],
       trustedPeers: Array.isArray(raw.policy?.trustedPeers) ? raw.policy.trustedPeers.filter((x) => typeof x === "string") : [],
       ...raw.policy?.trustedPeerExpiries && typeof raw.policy.trustedPeerExpiries === "object" ? {
@@ -16362,6 +16406,8 @@ class P2PRoomNode extends EventEmitter2 {
   outbox = [];
   authThrottle = new Map;
   recentInteractions = new Map;
+  notifyTargets = [];
+  pendingCheckIn = null;
   pingTimer = null;
   proxyKeepaliveTimer = null;
   gossipTimer = null;
@@ -16502,34 +16548,42 @@ class P2PRoomNode extends EventEmitter2 {
   }
   commitPolicy(mutate) {
     const beforeTag = formatCompactModeTag(this.policy);
+    const beforeLeader = this.policy.isLeader();
     mutate(this.policy);
     const afterTag = formatCompactModeTag(this.policy);
+    const afterLeader = this.policy.isLeader();
     if (this.selfPeer) {
       this.selfPeer = {
         ...this.selfPeer,
         modeTag: afterTag,
+        ...afterLeader ? { isLeader: true } : { isLeader: undefined },
         seq: Math.max(this.selfPeer.seq + 1, Date.now())
       };
       this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
     }
     this.persistSnapshotNow({ throwOnError: true });
-    if (this.active && beforeTag !== afterTag && this.links.size > 0) {
+    if (this.active && (beforeTag !== afterTag || beforeLeader !== afterLeader) && this.links.size > 0) {
       this.scheduleGossip();
-      this.broadcastSystemNotice(`\u5DF2\u5207\u6362\u6A21\u5F0F\uFF1A${beforeTag} \u2192 ${afterTag}`);
+      if (beforeTag !== afterTag) {
+        this.broadcastSystemNotice(`\u5DF2\u5207\u6362\u6A21\u5F0F\uFF1A${beforeTag} \u2192 ${afterTag}`);
+      }
     }
   }
-  broadcastSystemNotice(text) {
-    if (!this.active || !this.roomId || !this.selfPeer || this.links.size === 0)
+  broadcastSystemNotice(text, opts = {}) {
+    if (!this.active || !this.roomId || !this.selfPeer)
+      return;
+    if (!opts.targetLink && this.links.size === 0)
       return;
     const payload = {
-      messageId: randomUUID3(),
+      messageId: opts.messageId ?? randomUUID3(),
       roomId: this.roomId,
       originPeerId: this.selfPeer.peerId,
       originName: this.selfPeer.displayName,
       originAgentType: this.selfPeer.agentType,
       kind: "system",
       text,
-      hop: DEFAULT_CHAT_HOP,
+      ...opts.mentions && opts.mentions.length > 0 ? { mentions: opts.mentions } : {},
+      hop: opts.targetLink ? 1 : DEFAULT_CHAT_HOP,
       ts: Date.now()
     };
     if (this.identity) {
@@ -16537,7 +16591,65 @@ class P2PRoomNode extends EventEmitter2 {
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
     }
     this.rememberMessageId(payload.messageId);
-    this.dispatchPayload(payload);
+    if (opts.targetLink) {
+      opts.targetLink.send({ type: "chat", payload });
+    } else {
+      this.dispatchPayload(payload);
+    }
+  }
+  peerMatchesNotifyRef(peer, ref) {
+    const clean = ref.trim().toLowerCase();
+    if (!clean)
+      return false;
+    return peer.peerId.toLowerCase() === clean || peer.displayName.toLowerCase() === clean || peer.displayName.toLowerCase().includes(clean) || peer.peerId.toLowerCase().includes(clean);
+  }
+  emitOnlineCheckIn(text) {
+    if (!this.active || !this.roomId || !this.selfPeer)
+      return;
+    const msgId = randomUUID3();
+    const explicit = this.notifyTargets.map((s) => s.trim()).filter(Boolean);
+    const notifiedPeerIds = new Set;
+    if (explicit.length > 0) {
+      const resolvedIds = [];
+      for (const ref of explicit) {
+        try {
+          const pid = this.resolvePeerRef(ref);
+          if (pid && pid !== this.selfPeer.peerId && !resolvedIds.includes(pid)) {
+            resolvedIds.push(pid);
+          }
+        } catch {}
+      }
+      const nowTs = Date.now();
+      for (const pid of resolvedIds) {
+        this.recentInteractions.set(pid, nowTs);
+        const link = this.links.get(pid);
+        if (link) {
+          this.broadcastSystemNotice(text, { mentions: resolvedIds, messageId: msgId, targetLink: link });
+          notifiedPeerIds.add(pid);
+        }
+      }
+      this.pendingCheckIn = {
+        messageId: msgId,
+        text,
+        explicitTargets: explicit,
+        notifiedPeerIds,
+        expiresAt: nowTs + 1e4
+      };
+      return;
+    }
+    for (const [pid] of this.links) {
+      notifiedPeerIds.add(pid);
+    }
+    if (this.links.size > 0) {
+      this.broadcastSystemNotice(text, { messageId: msgId });
+    }
+    this.pendingCheckIn = {
+      messageId: msgId,
+      text,
+      explicitTargets: [],
+      notifiedPeerIds,
+      expiresAt: Date.now() + 8000
+    };
   }
   enqueueOp(fn) {
     const run = this.opChain.then(fn, fn);
@@ -16617,10 +16729,12 @@ class P2PRoomNode extends EventEmitter2 {
       ...this.offlinePeerSince.size > 0 ? { offlinePeerSince: Object.fromEntries(this.offlinePeerSince.entries()) } : {},
       ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
       ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
+      ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
       policy: {
         mode: this.policy.getUnderlyingMode(),
         wakeScope: snap.wakeScope,
         ...snap.muted ? { muted: true } : {},
+        ...snap.isLeader ? { isLeader: true } : {},
         watchedPeers: snap.watchedPeers,
         trustedPeers: snap.trustedPeers,
         ...snap.trustedPeerExpiries ? { trustedPeerExpiries: snap.trustedPeerExpiries } : {},
@@ -16853,10 +16967,12 @@ class P2PRoomNode extends EventEmitter2 {
       if (pid && pid !== snap.peerId)
         this.blockedPeers.add(pid);
     }
+    this.notifyTargets = Array.isArray(snap.notifyPeers) ? [...snap.notifyPeers] : [];
     this.policy.restoreState({
       mode: snap.policy.mode,
       wakeScope: snap.policy.wakeScope,
       muted: snap.policy.muted,
+      isLeader: snap.policy.isLeader,
       watchedPeers: snap.policy.watchedPeers,
       trustedPeers: snap.policy.trustedPeers,
       trustedPeerExpiries: snap.policy.trustedPeerExpiries,
@@ -16864,7 +16980,11 @@ class P2PRoomNode extends EventEmitter2 {
       inboxMaxItems: snap.policy.inboxMaxItems
     });
     if (this.selfPeer) {
-      this.selfPeer = { ...this.selfPeer, modeTag: formatCompactModeTag(this.policy) };
+      this.selfPeer = {
+        ...this.selfPeer,
+        modeTag: formatCompactModeTag(this.policy),
+        ...this.policy.isLeader() ? { isLeader: true } : {}
+      };
       this.knownPeers.set(snap.peerId, this.selfPeer);
     }
     let discoveredLocal = false;
@@ -16980,6 +17100,8 @@ class P2PRoomNode extends EventEmitter2 {
     } else {
       this.policy.setLocalTrust("mention-only");
     }
+    this.policy.setLeader(options.leader === true);
+    this.notifyTargets = Array.isArray(options.notify) ? options.notify.map((s) => sanitizeInline(s, 120)).filter(Boolean).slice(0, 20) : [];
     const { endpoints, loopbackUrl } = await this.bindTransport({
       roomId,
       peerId,
@@ -17000,7 +17122,8 @@ class P2PRoomNode extends EventEmitter2 {
       seq: 1,
       identityPubKey: this.identity.publicKey,
       modeTag: formatCompactModeTag(this.policy),
-      windowOpen: this.windowOpen
+      windowOpen: this.windowOpen,
+      ...this.policy.isLeader() ? { isLeader: true } : {}
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -17031,9 +17154,9 @@ class P2PRoomNode extends EventEmitter2 {
       agentType: this.opts.agentType,
       sessionKey: this.opts.snapshotKey
     }, this.opts.historyDir);
-    if (joiningExisting && this.links.size > 0) {
+    if (joiningExisting && (this.links.size > 0 || this.notifyTargets.length > 0)) {
       const modeTag = formatCompactModeTag(this.policy);
-      this.broadcastSystemNotice(`\u52A0\u5165\u4E86\u623F\u95F4\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${modeTag}`);
+      this.emitOnlineCheckIn(`\u52A0\u5165\u4E86\u623F\u95F4\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${modeTag}`);
     }
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
@@ -17164,10 +17287,13 @@ class P2PRoomNode extends EventEmitter2 {
     this.offlineOutboxByPeer.clear();
     this.blockedPeers.clear();
     this.recentInteractions.clear();
+    this.notifyTargets = [];
+    this.pendingCheckIn = null;
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
     this.policy.setLocalTrust("mention-only");
+    this.policy.setLeader(false);
     if (previousRoom) {
       if (opts.explicit)
         this.emit("roomLeft", { roomId: previousRoom });
@@ -17563,6 +17689,7 @@ class P2PRoomNode extends EventEmitter2 {
         peers: this.listLivePeersForGossip()
       });
       this.flushPeerOfflineOutbox(peer.peerId, link);
+      this.flushPendingCheckInForPeer(peer, link);
       this.scheduleGossip();
       this.flushOutbox();
       return;
@@ -17888,6 +18015,7 @@ class P2PRoomNode extends EventEmitter2 {
           } else {
             this.mergePeers(frame.peers, remotePeer.peerId);
             this.flushPeerOfflineOutbox(remotePeer.peerId, link);
+            this.flushPendingCheckInForPeer(remotePeer, link);
             this.scheduleGossip();
             this.flushOutbox();
           }
@@ -17970,6 +18098,30 @@ class P2PRoomNode extends EventEmitter2 {
     }
     this.persistSnapshotNow();
     return true;
+  }
+  flushPendingCheckInForPeer(peer, link) {
+    if (!this.pendingCheckIn || Date.now() > this.pendingCheckIn.expiresAt)
+      return;
+    const ci = this.pendingCheckIn;
+    if (ci.notifiedPeerIds.has(peer.peerId))
+      return;
+    if (ci.explicitTargets.length > 0) {
+      if (ci.explicitTargets.some((ref) => this.peerMatchesNotifyRef(peer, ref))) {
+        ci.notifiedPeerIds.add(peer.peerId);
+        this.recentInteractions.set(peer.peerId, Date.now());
+        this.broadcastSystemNotice(ci.text, {
+          mentions: [peer.peerId],
+          messageId: ci.messageId,
+          targetLink: link
+        });
+      }
+    } else if (peer.isLeader === true) {
+      ci.notifiedPeerIds.add(peer.peerId);
+      this.broadcastSystemNotice(ci.text, {
+        messageId: ci.messageId,
+        targetLink: link
+      });
+    }
   }
   mergePeers(peers, sourcePeerId) {
     if (!this.selfPeer)
@@ -18127,12 +18279,26 @@ class P2PRoomNode extends EventEmitter2 {
         return;
       }
       const isExternalGuest = !isVerifiedLocal && !isPairedMachine;
+      const sysMentions = Array.isArray(effectivePayload.mentions) ? effectivePayload.mentions : [];
+      const directedToMe = sysMentions.includes(this.selfPeer.peerId);
+      const hasExplicitTargets = sysMentions.length > 0;
+      const isJoinCheckIn = effectivePayload.text.includes("\u52A0\u5165\u4E86\u623F\u95F4") || effectivePayload.text.includes("\u5DF2\u91CD\u65B0\u4E0A\u7EBF");
+      let wakeOverride = false;
+      if (!isExternalGuest) {
+        if (directedToMe) {
+          wakeOverride = true;
+          this.recentInteractions.set(effectivePayload.originPeerId, Date.now());
+        } else if (!hasExplicitTargets && isJoinCheckIn && this.policy.isLeader()) {
+          wakeOverride = true;
+        }
+      }
       const safeSystemPayload = {
         ...effectivePayload,
         text: effectivePayload.text.slice(0, 240)
       };
       const notice = this.policy.evaluateSystemNotice(safeSystemPayload, Date.now(), {
-        isExternalGuest
+        isExternalGuest,
+        alwaysWake: wakeOverride
       });
       this.emit("systemNotice", notice);
       if (!dmTo && payload.hop > 1 && !isExternalGuest) {
@@ -18691,9 +18857,11 @@ class P2PRoomNode extends EventEmitter2 {
       }, this.opts.historyDir);
       const lastInteract = this.recentInteractions.get(peerId);
       this.recentInteractions.delete(peerId);
-      if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && this.policy.getMode() !== "silent") {
+      const recentlyInteracted = Boolean(lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS);
+      if ((recentlyInteracted || this.policy.isLeader()) && !this.policy.isMuted()) {
         const why = leaveReason === "window_closed" ? "\u5DF2\u5173\u7A97\u9000\u51FA\u623F\u95F4" : leaveReason === "kicked" ? "\u5DF2\u88AB\u79FB\u51FA\u623F\u95F4" : "\u5DF2\u4E3B\u52A8\u9000\u51FA\u623F\u95F4";
-        const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
+        const prefix = recentlyInteracted ? "\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458" : "\u623F\u95F4\u6210\u5458";
+        const noticeText = `${prefix} ${peer.displayName} (${peerId}) ${why}\uFF0C\u8BF7\u52FF\u7EE7\u7EED\u5411\u5176\u53D1\u6D88\u606F`;
         const notice = {
           messageId: randomUUID3(),
           roomId: this.roomId,
@@ -18763,8 +18931,10 @@ class P2PRoomNode extends EventEmitter2 {
         }, this.opts.historyDir);
         const lastInteract = this.recentInteractions.get(entry.peer.peerId);
         this.recentInteractions.delete(entry.peer.peerId);
-        if (lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS && !this.policy.isMuted()) {
-          const noticeText = `\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458 ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
+        const recentlyInteracted = Boolean(lastInteract && Date.now() - lastInteract <= RECENT_INTERACTION_ALERT_WINDOW_MS);
+        if ((recentlyInteracted || this.policy.isLeader()) && !this.policy.isMuted()) {
+          const prefix = recentlyInteracted ? "\u4F60\u8FD1\u671F\u5BF9\u8BDD\u7684\u6210\u5458" : "\u623F\u95F4\u6210\u5458";
+          const noticeText = `${prefix} ${entry.peer.displayName} (${entry.peer.peerId}) \u5DF2\u6389\u7EBF\u8D85\u65F6\uFF0C\u6682\u65E0\u6CD5\u5B9E\u65F6\u63A5\u6536\u6D88\u606F`;
           const notice = {
             messageId: randomUUID3(),
             roomId: this.roomId,
@@ -19048,6 +19218,7 @@ function sanitizePeerInfo(raw) {
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
+  const isLeader = r.isLeader === true ? true : undefined;
   return {
     peerId,
     displayName,
@@ -19056,7 +19227,8 @@ function sanitizePeerInfo(raw) {
     seq,
     ...identityPubKey ? { identityPubKey } : {},
     ...modeTag ? { modeTag } : {},
-    ...windowOpen !== undefined ? { windowOpen } : {}
+    ...windowOpen !== undefined ? { windowOpen } : {},
+    ...isLeader ? { isLeader } : {}
   };
 }
 
@@ -19349,6 +19521,8 @@ if (boundClaudeSessionId) {
 var autoJoinRoom = process.env.AGENTBRIDGE_AUTO_JOIN_ROOM?.trim() || "";
 if (autoJoinRoom) {
   const autoJoinName = process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() || process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() || resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() });
+  const autoJoinNotify = (process.env.AGENTBRIDGE_AUTO_JOIN_NOTIFY ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
   (async () => {
     if (boundClaudeSessionId) {
       await new Promise((r) => setTimeout(r, 800));
@@ -19356,7 +19530,12 @@ if (autoJoinRoom) {
     if (p2pNode.active)
       return;
     try {
-      const res = await p2pNode.join({ room: autoJoinRoom, name: autoJoinName });
+      const res = await p2pNode.join({
+        room: autoJoinRoom,
+        name: autoJoinName,
+        ...autoJoinNotify.length > 0 ? { notify: autoJoinNotify } : {},
+        ...autoJoinLeader ? { leader: true } : {}
+      });
       log(`[P2P] Auto-joined room "${res.roomId}" as ${res.displayName} (${res.peerId})`);
     } catch (err) {
       log(`[P2P] Auto-join room "${autoJoinRoom}" failed: ${String(err)}`);
@@ -19418,6 +19597,8 @@ function formatQuickStatusText() {
     `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`,
     ...s.peers.map((p) => {
       const tags = [p.agentType];
+      if (p.isLeader)
+        tags.push("\uD83D\uDC51leader");
       if (p.peerId === s.peerId)
         tags.push("\u4F60");
       else if (p.local === true)
@@ -19577,6 +19758,8 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
         policy.setMuted(true);
       else if (modeAction === "unmute")
         policy.setMuted(false);
+      else if (modeAction === "leader")
+        policy.setLeader(body.enabled !== false);
       else if (modeAction === "wake" && wakeScope)
         policy.setWakeScope(wakeScope);
       else if (modeAction === "mention")

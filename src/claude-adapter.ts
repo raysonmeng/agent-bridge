@@ -166,6 +166,15 @@ export class ClaudeAdapter extends EventEmitter {
               public: { type: "boolean", description: "Set true to create an unlocked public room (default false: auto-locked)." },
               peer: { type: "string", description: "Optional seed peer URL(s) comma-separated (ws://ip:port,...) to join a remote peer's room." },
               name: { type: "string", description: "Optional display nickname for this session in the room." },
+              notify: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional peerId(s) or unique short name(s) to send a directed online check-in notice to (defaults to notifying room `leader` peers when omitted).",
+              },
+              leader: {
+                type: "boolean",
+                description: "Set true to mark this session as a room `leader` (receives check-in/leave notices when peers omit `notify`; grants zero extra trust).",
+              },
             },
             required: ["room"],
           },
@@ -245,8 +254,12 @@ export class ClaudeAdapter extends EventEmitter {
             properties: {
               mode: {
                 type: "string",
-                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention"],
-                description: "Mode (default: local-trust).",
+                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention", "leader"],
+                description: "Mode (default: local-trust). Use mode='leader' with enabled=true/false to toggle room leader presence subscription.",
+              },
+              enabled: {
+                type: "boolean",
+                description: "Used with mode='leader' (default true).",
               },
               peers: {
                 type: "array",
@@ -319,12 +332,19 @@ export class ClaudeAdapter extends EventEmitter {
       return { content: [{ type: "text" as const, text: "Error: 'room' is required." }], isError: true };
     }
     try {
+      const notify = Array.isArray(args?.notify)
+        ? args.notify.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : typeof args?.notify === "string" && args.notify.trim()
+          ? args.notify.split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
       const res = await this.p2pHandler.join({
         room,
         key: typeof args?.key === "string" ? args.key : undefined,
         public: args?.public === true,
         peer: typeof args?.peer === "string" ? args.peer : undefined,
         name: typeof args?.name === "string" ? args.name : undefined,
+        ...(notify && notify.length > 0 ? { notify } : {}),
+        ...(args?.leader === true ? { leader: true } : {}),
       });
       const how = res.created
         ? "已创建并加入房间（等待他人接入）"
@@ -417,6 +437,7 @@ export class ClaudeAdapter extends EventEmitter {
       `在线成员（${s.peers.length}）：`,
       ...s.peers.map((p) => {
         const tags: string[] = [p.agentType];
+        if (p.isLeader) tags.push("👑leader");
         if (p.peerId === s.peerId) tags.push("你");
         else if (p.local === true) tags.push("本机");
         else if (p.pairedMachine === true) tags.push(`绑定机${p.pairedMachineLabel ? `:${p.pairedMachineLabel}` : ""}`);
@@ -568,6 +589,20 @@ export class ClaudeAdapter extends EventEmitter {
         ...(wakeScope ? { wakeScope } : {}),
       });
       return { content: [{ type: "text" as const, text: `✅ 接收模式已更新：${res.summary}` }] };
+    }
+    if (mode === "leader" && this.p2pHandler.setReceiveMode) {
+      const enabled = args?.enabled !== false;
+      const res = this.p2pHandler.setReceiveMode({ mode: "leader", enabled });
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: enabled
+              ? `✅ 已将本会话标记为房间 👑leader（接收未指定 --notify 的成员上下线报到）：${res.summary}`
+              : `✅ 已取消房间 👑leader 标记：${res.summary}`,
+          },
+        ],
+      };
     }
     if ((mode === "silent" || mode === "mention") && this.p2pHandler.setReceiveMode) {
       const res = this.p2pHandler.setReceiveMode({ mode });

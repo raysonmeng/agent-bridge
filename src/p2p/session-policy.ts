@@ -35,6 +35,7 @@ export type SafeReceiveModeAction =
   | { mode: "mute" }
   | { mode: "unmute" }
   | { mode: "wake"; wakeScope: WakeScope }
+  | { mode: "leader"; enabled: boolean }
   | { mode: "mention" }
   | { mode: "observe"; peers?: string[]; wakeScope?: WakeScope }
   | { mode: "local-trust"; wakeScope?: WakeScope }
@@ -182,6 +183,7 @@ export class SessionPolicy {
   private mode: SessionAuthMode = "local-trust";
   private wakeScope: WakeScope = "mention-only";
   private muted = false;
+  private leader = false;
   private readonly watchedPeers = new Set<string>();
   private readonly trustedPeers = new Set<string>();
   private readonly trustedPeerExpiries = new Map<string, number>();
@@ -216,6 +218,14 @@ export class SessionPolicy {
 
   setWakeScope(scope: WakeScope): void {
     this.wakeScope = scope === "mention-only" ? "mention-only" : "all";
+  }
+
+  isLeader(): boolean {
+    return this.leader;
+  }
+
+  setLeader(enabled: boolean): void {
+    this.leader = Boolean(enabled);
   }
 
   private pruneExpiredTrusts(now = Date.now()): void {
@@ -287,6 +297,7 @@ export class SessionPolicy {
     mode: SessionAuthMode;
     wakeScope: WakeScope;
     muted?: boolean;
+    isLeader?: boolean;
     watchedPeers: string[];
     trustedPeers: string[];
     trustedPeerExpiries?: Record<string, number>;
@@ -299,6 +310,7 @@ export class SessionPolicy {
       mode: this.getMode(),
       wakeScope: this.wakeScope,
       ...(this.muted ? { muted: true } : {}),
+      ...(this.leader ? { isLeader: true } : {}),
       watchedPeers: this.getWatchedPeers(),
       trustedPeers,
       ...(Object.keys(expiries).length > 0 ? { trustedPeerExpiries: expiries } : {}),
@@ -409,6 +421,9 @@ export class SessionPolicy {
         return;
       case "wake":
         this.setWakeScope(action.wakeScope);
+        return;
+      case "leader":
+        this.setLeader(action.enabled);
         return;
       case "mention":
         this.setMention();
@@ -533,6 +548,7 @@ export class SessionPolicy {
     mode: SessionAuthMode;
     wakeScope?: WakeScope;
     muted?: boolean;
+    isLeader?: boolean;
     watchedPeers?: string[];
     trustedPeers?: string[];
     trustedPeerExpiries?: Record<string, number>;
@@ -541,6 +557,7 @@ export class SessionPolicy {
   }): void {
     this.mode = state.mode;
     this.muted = state.muted === true || state.mode === "silent";
+    this.leader = state.isLeader === true;
     this.wakeScope = state.wakeScope === "mention-only" ? "mention-only" : "all";
     if (typeof state.inboxMaxItems === "number" && Number.isFinite(state.inboxMaxItems)) {
       this.inboxMaxItems = Math.max(MIN_INBOX_MAX_ITEMS, Math.min(MAX_INBOX_MAX_ITEMS, Math.floor(state.inboxMaxItems)));

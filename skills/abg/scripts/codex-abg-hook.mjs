@@ -97,6 +97,7 @@ function parseCodexAbgPrompt(prompt) {
   if (sub === "mute") return { sub: "mute", tokens: [] };
   if (sub === "unmute") return { sub: "unmute", tokens: [] };
   if (sub === "wake") return { sub: "wake", tokens: rest ? tokenize(rest) : [] };
+  if (sub === "leader") return { sub: "leader", tokens: rest ? tokenize(rest) : [] };
   if (["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "gateway", "leave"].includes(sub)) {
     return { sub, tokens: rest ? tokenize(rest) : [] };
   }

@@ -190,13 +190,23 @@ if (autoJoinRoom) {
     process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() ||
     process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() ||
     resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() });
+  const autoJoinNotify = (process.env.AGENTBRIDGE_AUTO_JOIN_NOTIFY ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
   void (async () => {
     if (boundClaudeSessionId) {
       await new Promise((r) => setTimeout(r, 800));
     }
     if (p2pNode.active) return;
     try {
-      const res = await p2pNode.join({ room: autoJoinRoom, name: autoJoinName });
+      const res = await p2pNode.join({
+        room: autoJoinRoom,
+        name: autoJoinName,
+        ...(autoJoinNotify.length > 0 ? { notify: autoJoinNotify } : {}),
+        ...(autoJoinLeader ? { leader: true } : {}),
+      });
       log(`[P2P] Auto-joined room "${res.roomId}" as ${res.displayName} (${res.peerId})`);
     } catch (err) {
       log(`[P2P] Auto-join room "${autoJoinRoom}" failed: ${String(err)}`);
@@ -256,6 +266,7 @@ function formatQuickStatusText(): string {
     `在线成员（${s.peers.length}）：`,
     ...s.peers.map((p) => {
       const tags: string[] = [p.agentType];
+      if (p.isLeader) tags.push("👑leader");
       if (p.peerId === s.peerId) tags.push("你");
       else if (p.local === true) tags.push("本机");
       else if (p.pairedMachine === true) tags.push(`绑定机${p.pairedMachineLabel ? `:${p.pairedMachineLabel}` : ""}`);
@@ -402,6 +413,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
       if (modeAction === "silent") policy.setSilent();
       else if (modeAction === "mute") policy.setMuted(true);
       else if (modeAction === "unmute") policy.setMuted(false);
+      else if (modeAction === "leader") policy.setLeader(body.enabled !== false);
       else if (modeAction === "wake" && wakeScope) policy.setWakeScope(wakeScope);
       else if (modeAction === "mention") policy.setMention();
       else if (modeAction === "local-trust") policy.setLocalTrust(wakeScope);
