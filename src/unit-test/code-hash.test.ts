@@ -68,7 +68,7 @@ describe("listCodeHashInputFiles (build-input enumeration)", () => {
   test("real repo: includes build inputs, excludes every test file", () => {
     const files: string[] = listCodeHashInputFiles(ROOT);
     expect(files).toContain("src/build-info.ts");
-    expect(files).toContain("src/daemon-lifecycle.ts");
+    expect(files).toContain("src/p2p/p2p-gateway.ts");
     expect(files).toContain("package.json");
     expect(files).toContain("bun.lock");
     expect(files.some((f) => f.includes("unit-test/"))).toBe(false);
@@ -138,10 +138,10 @@ describe("build-bundles codeHash stamping", () => {
     try {
       const hashes: string[] = [];
       for (const override of ["feedc0de", "deadbeef"]) {
-        const outfile = join(tempDir, `daemon-${override}.js`);
+        const outfile = join(tempDir, `bridge-${override}.js`);
         const result = spawnSync(
           "node",
-          ["scripts/build-bundles.mjs", "daemon-plugin", "--outfile", outfile],
+          ["scripts/build-bundles.mjs", "bridge-plugin", "--outfile", outfile],
           {
             cwd: ROOT,
             encoding: "utf-8",

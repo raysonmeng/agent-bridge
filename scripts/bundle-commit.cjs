@@ -16,7 +16,7 @@ const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 
 const REPO_ROOT = resolve(__dirname, "..");
-const DAEMON_BUNDLE = resolve(REPO_ROOT, "plugins/agentbridge/server/daemon.js");
+const BRIDGE_BUNDLE = resolve(REPO_ROOT, "plugins/agentbridge/server/bridge-server.js");
 
 /** Extract the commit stamp from bundle source text; null when absent. */
 function extractBuildCommit(snapshot) {
@@ -29,10 +29,10 @@ function extractBuildCommit(snapshot) {
   return match ? match[1] : null;
 }
 
-/** Stamp of the tracked daemon bundle on disk; null when unreadable/absent. */
+/** Stamp of the tracked bridge bundle on disk; null when unreadable/absent. */
 function trackedBundleCommit() {
   try {
-    return extractBuildCommit(readFileSync(DAEMON_BUNDLE));
+    return extractBuildCommit(readFileSync(BRIDGE_BUNDLE));
   } catch {
     return null;
   }

@@ -1,14 +1,10 @@
 {
-  "description": "Hint-only health checks for AgentBridge startup + human-only UserPromptSubmit hook for P2P room mode authorization.",
+  "description": "Human-only SessionStart & UserPromptSubmit hook for AgentBridge Session P2P rooms.",
   "hooks": {
     "SessionStart": [
       {
         "matcher": "*",
         "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/health-check.sh\""
-          },
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/p2p-mode-hook.mjs\""

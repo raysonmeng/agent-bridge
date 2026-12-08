@@ -105,7 +105,6 @@ function main() {
   // plugin to work. Bin targets are unioned in so package.json drift is caught.
   const required = new Set([
     "dist/cli.js",
-    "dist/daemon.js", // ← the omission that shipped the original broken package
     ".claude-plugin/marketplace.json",
     "plugins/agentbridge/.claude-plugin/plugin.json",
     "plugins/agentbridge/.mcp.json",
@@ -113,14 +112,13 @@ function main() {
     "plugins/agentbridge/commands/init.md",
     "plugins/agentbridge/commands/abg.md",
     "plugins/agentbridge/hooks/hooks.json",
-    "plugins/agentbridge/scripts/health-check.sh",
     "plugins/agentbridge/scripts/plugin-update-notice.mjs",
     "plugins/agentbridge/scripts/p2p-mode-hook.mjs",
     "plugins/agentbridge/scripts/run-with-bun.mjs",
     "plugins/agentbridge/server/bridge-server.js",
-    "plugins/agentbridge/server/daemon.js",
     "skills/abg/SKILL.md",
     "skills/abg/scripts/abg-p2p.js",
+    "skills/abg/scripts/codex-abg-hook.mjs",
     "skills/abg/scripts/run-with-bun.mjs",
     "skills/abg/scripts/install.mjs",
     "package.json",

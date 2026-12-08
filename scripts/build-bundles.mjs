@@ -31,9 +31,7 @@ const CONTRACT_VERSION = readContractVersion();
 
 const TARGETS = {
   cli: { source: "src/cli.ts", output: "dist/cli.js", bundle: "dist", executable: true },
-  daemon: { source: "src/daemon.ts", output: "dist/daemon.js", bundle: "dist" },
   "bridge-plugin": { source: "src/bridge.ts", output: "plugins/agentbridge/server/bridge-server.js", bundle: "plugin" },
-  "daemon-plugin": { source: "src/daemon.ts", output: "plugins/agentbridge/server/daemon.js", bundle: "plugin" },
   skill: { source: "src/cli.ts", output: "skills/abg/scripts/abg-p2p.js", bundle: "dist", executable: true },
 };
 

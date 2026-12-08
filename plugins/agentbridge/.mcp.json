@@ -5,10 +5,7 @@
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/scripts/run-with-bun.mjs",
         "${CLAUDE_PLUGIN_ROOT}/server/bridge-server.js"
-      ],
-      "env": {
-        "AGENTBRIDGE_DAEMON_ENTRY": "./daemon.js"
-      }
+      ]
     }
   }
 }

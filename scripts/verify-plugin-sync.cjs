@@ -14,12 +14,6 @@ const pluginBundles = [
     output: resolve(repoRoot, "plugins/agentbridge/server/bridge-server.js"),
     outfileName: "bridge-server.js",
   },
-  {
-    label: "plugins/agentbridge/server/daemon.js",
-    target: "daemon-plugin",
-    output: resolve(repoRoot, "plugins/agentbridge/server/daemon.js"),
-    outfileName: "daemon.js",
-  },
 ];
 
 function readSnapshot(path) {

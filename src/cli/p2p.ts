@@ -26,10 +26,6 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { clearRoomSnapshot, loadRoomSnapshot } from "../p2p/room-snapshot";
 import { formatRoomHistoryText, readRoomHistory, type RoomVisitRecord } from "../p2p/room-history";
-import { parsePairFlag, resolvePairReadOnly } from "../pair-resolver";
-import { fetchDaemonStatus } from "../daemon-status";
-import { localChatIdentity, localChatUrl } from "../local-chat-client";
-import { randomUUID } from "node:crypto";
 
 /**
  * Detect when `abg p2p` / `abg p2p-grant` is accidentally invoked from inside
@@ -210,66 +206,6 @@ async function sendGatewayControl(
   return parsed;
 }
 
-/**
- * When running inside a managed Codex pair (not an agy session and no explicit --session),
- * route P2P commands to the live pair Daemon so old auto-resume Codex threads seamlessly
- * control their thread-scoped P2PRoomNode (Contract #4).
- */
-async function tryCodexPairDaemonControl(
-  pairFlag: string | undefined,
-  action: P2PControlAction,
-  opts: { grantChannel?: boolean; timeoutMs?: number } = {},
-): Promise<P2PControlResponse | null> {
-  if (isAgySession()) return null;
-  const { pair, registered } = resolvePairReadOnly(pairFlag ?? process.env.AGENTBRIDGE_PAIR_NAME);
-  if (!registered && !pair.manual) return null;
-  const status = await fetchDaemonStatus(pair.ports.controlPort);
-  if (!status || !status.tuiConnected) return null;
-
-  const identity = localChatIdentity(pair);
-  const requestId = randomUUID();
-  return await new Promise<P2PControlResponse>((resolve, reject) => {
-    const ws = new WebSocket(localChatUrl(pair));
-    let settled = false;
-    const finish = (err?: Error, resp?: P2PControlResponse) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        ws.close();
-      } catch {
-        /* ignore */
-      }
-      if (err) reject(err);
-      else resolve(resp!);
-    };
-    const timer = setTimeout(() => finish(new Error("Daemon P2P 控制请求超时")), opts.timeoutMs ?? 15_000);
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: "p2p_control",
-          requestId,
-          identity,
-          action,
-          ...(opts.grantChannel ? { grantChannel: "p2p-grant" } : {}),
-        }),
-      );
-    };
-    ws.onerror = () => finish(new Error("无法连接到当前 Pair 的 AgentBridge Daemon"));
-    ws.onclose = () => finish(new Error("Daemon 在确认 P2P 操作前断开"));
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(String(ev.data)) as { type?: string; requestId?: string; ok?: boolean; data?: unknown; error?: string };
-        if (msg.type === "p2p_control_result" && msg.requestId === requestId) {
-          finish(undefined, { ok: Boolean(msg.ok), data: msg.data, error: msg.error });
-        }
-      } catch {
-        /* ignore */
-      }
-    };
-  });
-}
-
 function formatInviteCardText(info: {
   roomId: string;
   peerId: string;
@@ -346,18 +282,11 @@ function stripSessionFlag(args: string[]): { sessionFlag?: string; jsonOutput: b
 }
 
 async function dispatchControl(
-  pairFlag: string | undefined,
+  _pairFlag: string | undefined,
   sessionFlag: string | undefined,
   action: P2PControlAction,
   opts: { spawnIfMissing?: boolean; grantChannel?: boolean; timeoutMs?: number } = {},
 ): Promise<P2PControlResponse> {
-  if (!sessionFlag) {
-    const viaCodexDaemon = await tryCodexPairDaemonControl(pairFlag, action, {
-      grantChannel: opts.grantChannel,
-    });
-    if (viaCodexDaemon) return viaCodexDaemon;
-  }
-
   let ctx: ReturnType<typeof resolveSessionContext>;
   try {
     ctx = resolveSessionContext(sessionFlag, { grantChannel: opts.grantChannel });
@@ -570,8 +499,8 @@ async function executeJoinSubcommand(params: {
 }
 
 export async function runP2P(rawArgs: string[]): Promise<void> {
-  const { pairFlag, rest: pairRest } = parsePairFlag(rawArgs);
-  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(pairRest);
+  const pairFlag = undefined;
+  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
   const sub = rest[0];
 
   if (!sub || sub === "--help" || sub === "-h") {
@@ -1288,8 +1217,8 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
  * never auto-approves trust elevation without explicit human confirmation.
  */
 export async function runP2PGrant(rawArgs: string[]): Promise<void> {
-  const { pairFlag, rest: pairRest } = parsePairFlag(rawArgs);
-  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(pairRest);
+  const pairFlag = undefined;
+  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
   const sub = rest[0];
 
   if (!sub || sub === "--help" || sub === "-h") {
