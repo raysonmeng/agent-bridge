@@ -3,7 +3,7 @@
   "version": "0.2.0-alpha.1",
   "description": "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
   "type": "module",
-  "packageManager": "bun@1.3.11",
+  "packageManager": "bun@1.4.3",
   "engines": {
     "bun": ">=1.3.11"
   },

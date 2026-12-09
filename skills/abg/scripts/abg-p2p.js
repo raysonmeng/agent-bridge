@@ -192,7 +192,7 @@ var require_package = __commonJS(function(exports, module) {
     version: "0.2.0-alpha.1",
     description: "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
     type: "module",
-    packageManager: "bun@1.3.11",
+    packageManager: "bun@1.4.3",
     engines: {
       bun: ">=1.3.11"
     },
@@ -3735,10 +3735,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-    commit: defineString("19cc2c8", "source"),
+    commit: defineString("a9f4615", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("53f1068af3f8", "source")
+    codeHash: defineString("dc447f31c529", "source")
   });
 });
 

@@ -15705,10 +15705,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-  commit: defineString("19cc2c8", "source"),
+  commit: defineString("a9f4615", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("53f1068af3f8", "source")
+  codeHash: defineString("dc447f31c529", "source")
 });
 
 // src/p2p/p2p-room-node.ts
