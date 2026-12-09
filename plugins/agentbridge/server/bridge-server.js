@@ -15705,10 +15705,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-  commit: defineString("f8b3099", "source"),
+  commit: defineString("19cc2c8", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("2e165d93af1c", "source")
+  codeHash: defineString("53f1068af3f8", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -17481,6 +17481,9 @@ class P2PRoomNode extends EventEmitter2 {
         ...opts.explicit && this.opts.snapshotKey ? { snapshotKey: this.opts.snapshotKey } : {}
       }).catch(() => {});
     }
+    if (opts.explicit && !opts.preserveSnapshot && this.opts.snapshotKey) {
+      clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
+    }
     const srv = this.server;
     this.server = null;
     this.advertisedLoopbackUrl = null;
@@ -17501,9 +17504,6 @@ class P2PRoomNode extends EventEmitter2 {
         sessionKey: this.opts.snapshotKey,
         reason: opts.leaveReason ?? "leave"
       }, this.opts.historyDir);
-    }
-    if (opts.explicit && !opts.preserveSnapshot && this.opts.snapshotKey) {
-      clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
     }
     this.roomId = null;
     this.roomKey = null;

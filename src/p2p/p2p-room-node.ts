@@ -1638,6 +1638,10 @@ export class P2PRoomNode extends EventEmitter {
       }).catch(() => {});
     }
 
+    if (opts.explicit && !opts.preserveSnapshot && this.opts.snapshotKey) {
+      clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
+    }
+
     const srv = this.server;
     this.server = null;
     this.advertisedLoopbackUrl = null;
@@ -1664,10 +1668,6 @@ export class P2PRoomNode extends EventEmitter {
         },
         this.opts.historyDir,
       );
-    }
-
-    if (opts.explicit && !opts.preserveSnapshot && this.opts.snapshotKey) {
-      clearRoomSnapshot(this.opts.snapshotKey, this.opts.snapshotDir);
     }
 
     this.roomId = null;

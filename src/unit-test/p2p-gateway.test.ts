@@ -2157,7 +2157,7 @@ describe("Restart persistence with exact authorization restoration", () => {
     const kLocal = leader.kickPeer("IdleCodex", { reason: "窗口已关闭" });
     expect(kLocal.ok).toBe(true);
     expect(kLocal.action).toBe("local_kicked");
-    await waitFor(() => !localIdle.active && idleKickedEvents.length === 1);
+    await waitFor(() => !localIdle.active && idleKickedEvents.length === 1 && loadRoomSnapshot("test:kick-local-idle", { dir: snapDir }) === null);
     expect(idleKickedEvents[0]!.byPeerId).toBe(rLeader.peerId);
     expect(loadRoomSnapshot("test:kick-local-idle", { dir: snapDir })).toBeNull();
     expect(leader.getStatus().peers.some((p) => p.peerId === rIdle.peerId)).toBe(false);
