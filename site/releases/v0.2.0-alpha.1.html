@@ -3,20 +3,20 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AgentBridge v0.2.0-alpha.1 — 单端口 P2P 多智能体协作房间（实战场景与发布页）</title>
-<meta name="description" content="AgentBridge v0.2.0-alpha.1：单端口 18765 无中心 P2P 协作房间。把 Claude+Figma、Codex Computer Use、Antigravity 与云端算力机拉进同一房间，无需切换终端。一页看懂在什么地方用、怎么用得好、以及与 Subagent 的本质区别。" />
+<title>AgentBridge v0.2.0-alpha.1 — 单端口 P2P 多智能体协作房间（滚动式全景实战剧场）</title>
+<meta name="description" content="AgentBridge v0.2.0-alpha.1：单端口 18765 无中心 P2P 协作房间。向下滚动，一幕一幕看 Claude+Figma、Codex Computer Use、Antigravity 与云端算力机如何在三个并列控制台里实时协作。" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M13 26 L25 35 L13 44' stroke='%23b892ff' stroke-width='7' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M51 26 L39 35 L51 44' stroke='%236cc5e0' stroke-width='7' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M13 20 Q32 4 51 20' stroke='%233ddc97' stroke-width='6' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
 <style>
 :root {
   --bg: #05070c;
   --bg2: #0a0e17;
-  --panel: rgba(15, 20, 32, .82);
+  --panel: rgba(15, 20, 32, .84);
   --panel2: #0b0f19;
-  --term-bg: #070a11;
-  --text: #edf1f8;
-  --muted: #98a3b8;
-  --dim: #616d82;
-  --border: rgba(255, 255, 255, .08);
+  --term-bg: #070a12;
+  --text: #eef2fa;
+  --muted: #98a4ba;
+  --dim: #626e84;
+  --border: rgba(255, 255, 255, .085);
   --border-hi: rgba(255, 255, 255, .17);
   --accent: #3ddc97;
   --accent-soft: rgba(61, 220, 151, .14);
@@ -39,40 +39,39 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   background: var(--bg);
   color: var(--text);
-  line-height: 1.66;
+  line-height: 1.65;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
-/* Ambient background */
+/* Ambient Glow */
 .ambient {
-  position: fixed; inset: 0; pointer-events: none; z-index: -1;
+  position: fixed; inset: 0; pointer-events: none; z-index: -2;
   background:
-    radial-gradient(960px 540px at 12% -6%, rgba(184, 146, 255, .16), transparent 62%),
-    radial-gradient(880px 540px at 88% 4%, rgba(108, 197, 224, .15), transparent 60%),
-    radial-gradient(760px 520px at 50% 94%, rgba(61, 220, 151, .1), transparent 65%);
+    radial-gradient(1000px 560px at 14% -8%, rgba(184, 146, 255, .16), transparent 62%),
+    radial-gradient(920px 560px at 86% 6%, rgba(108, 197, 224, .15), transparent 60%),
+    radial-gradient(840px 540px at 50% 96%, rgba(61, 220, 151, .11), transparent 65%);
 }
 .grid-bg {
   position: fixed; inset: 0; pointer-events: none; z-index: -1;
   background-image:
-    linear-gradient(rgba(255,255,255,.024) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255,255,255,.024) 1px, transparent 1px);
+    linear-gradient(rgba(255,255,255,.022) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.022) 1px, transparent 1px);
   background-size: 48px 48px;
-  mask-image: radial-gradient(ellipse 84% 56% at 50% 14%, #000 32%, transparent 86%);
+  mask-image: radial-gradient(ellipse 84% 56% at 50% 16%, #000 32%, transparent 86%);
 }
 
-/* Sticky Topbar */
+/* Global Header (scrolls away cleanly so fullscreen cinema gets 100vh) */
 .topbar {
-  position: sticky; top: 0; z-index: 50;
-  backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-  background: rgba(5, 7, 12, .78);
   border-bottom: 1px solid var(--border);
+  background: rgba(5, 7, 12, .72);
+  backdrop-filter: blur(14px);
 }
 .topbar-in {
-  max-width: 1140px; margin: 0 auto; padding: 12px 24px;
+  max-width: 1440px; margin: 0 auto; padding: 13px 28px;
   display: flex; align-items: center; gap: 16px; justify-content: space-between;
 }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); text-decoration: none !important; }
@@ -81,7 +80,7 @@ a:hover { text-decoration: underline; }
   padding: 2px 8px; border-radius: 999px;
   background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(61,220,151,.34);
 }
-.nav-links { display: flex; align-items: center; gap: 18px; font-size: 13.5px; }
+.nav-links { display: flex; align-items: center; gap: 20px; font-size: 13.5px; }
 .nav-links a { color: var(--muted); transition: color .18s; }
 .nav-links a:hover { color: var(--text); text-decoration: none; }
 .nav-cta {
@@ -90,25 +89,22 @@ a:hover { text-decoration: underline; }
   box-shadow: 0 0 24px rgba(61, 220, 151, .28);
 }
 
-.wrap { max-width: 1140px; margin: 0 auto; padding: 0 24px; }
-section { padding: 80px 0; position: relative; }
-section + section::before {
+.wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+section.std { padding: 84px 0; position: relative; }
+section.std::before {
   content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
-  width: min(100% - 48px, 1080px); height: 1px;
+  width: min(100% - 48px, 1120px); height: 1px;
   background: linear-gradient(90deg, transparent, rgba(255,255,255,.1), transparent);
 }
-
-/* Section Headers */
 .sec-kicker {
   font-size: 12px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
   color: var(--accent); margin-bottom: 8px;
 }
-h2 { font-size: clamp(1.6rem, 3.1vw, 2.3rem); margin: 0 0 10px; letter-spacing: -.028em; line-height: 1.16; }
-.sec-lead { color: var(--muted); font-size: 15.5px; margin: 0 0 30px; max-width: 760px; }
+h2 { font-size: clamp(1.65rem, 3.1vw, 2.3rem); margin: 0 0 10px; letter-spacing: -.028em; line-height: 1.16; }
+.sec-lead { color: var(--muted); font-size: 15.5px; margin: 0 0 30px; max-width: 780px; }
 
-/* Hero */
-.hero { padding: 66px 0 58px; }
-.hero-top { text-align: center; max-width: 860px; margin: 0 auto 38px; }
+/* ────────── HERO ────────── */
+.hero { padding: 56px 0 46px; text-align: center; }
 .eyebrow {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 5px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
@@ -126,18 +122,18 @@ h2 { font-size: clamp(1.6rem, 3.1vw, 2.3rem); margin: 0 0 10px; letter-spacing: 
   100% { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0); }
 }
 h1 {
-  margin: 0 0 16px;
-  font-size: clamp(2.15rem, 4.5vw, 3.35rem);
-  line-height: 1.13; letter-spacing: -.032em; font-weight: 800;
+  margin: 0 auto 16px; max-width: 920px;
+  font-size: clamp(2.15rem, 4.6vw, 3.5rem);
+  line-height: 1.12; letter-spacing: -.032em; font-weight: 800;
 }
 .grad {
   background: linear-gradient(120deg, #ffffff 8%, var(--claude) 42%, var(--cyan) 72%, var(--accent) 100%);
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
-.hero-sub { font-size: 16.5px; color: var(--muted); margin: 0 auto 24px; max-width: 720px; }
+.hero-sub { font-size: 16.5px; color: var(--muted); margin: 0 auto 24px; max-width: 760px; }
 .hero-sub strong { color: var(--text); }
 
-.install-wrap { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.install-wrap { display: flex; flex-direction: column; align-items: center; gap: 11px; }
 .install-tabs {
   display: inline-flex; gap: 4px; padding: 4px; border-radius: 999px;
   background: rgba(255,255,255,.04); border: 1px solid var(--border);
@@ -151,7 +147,7 @@ h1 {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 12px 10px 16px; border-radius: 12px;
   background: rgba(11, 15, 25, .94); border: 1px solid var(--border-hi);
-  box-shadow: var(--shadow); width: min(100%, 700px); min-width: 0;
+  box-shadow: var(--shadow); width: min(100%, 720px); min-width: 0;
 }
 .install-bar code { font-size: 13px; color: #e2f9ee; overflow-x: auto; white-space: nowrap; min-width: 0; flex: 1; text-align: left; }
 .btn-copy {
@@ -162,309 +158,376 @@ h1 {
 .btn-copy:hover { background: var(--accent); color: #04130c; }
 .strip {
   display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 14px;
-  font-size: 12.5px; color: var(--dim); margin-top: 8px;
+  font-size: 12.5px; color: var(--dim); margin-top: 6px;
 }
 .strip b { color: var(--muted); font-weight: 600; }
+.scroll-cue {
+  margin-top: 26px; display: inline-flex; align-items: center; gap: 10px;
+  padding: 9px 18px; border-radius: 999px; font-size: 13.5px; font-weight: 600;
+  background: linear-gradient(135deg, rgba(184,146,255,.16), rgba(61,220,151,.14));
+  border: 1px solid rgba(61,220,151,.38); color: var(--text); cursor: pointer;
+  animation: bob 2.2s ease-in-out infinite;
+}
+@keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(4px); } }
 
-/* ────────── Multi-Agent Cinema (Director's Cut) ────────── */
-.theater {
-  margin-top: 38px;
-  background: linear-gradient(170deg, rgba(16, 22, 36, .95), rgba(7, 10, 18, .98));
-  border: 1px solid var(--border-hi); border-radius: 22px; padding: 24px;
-  box-shadow: 0 28px 80px rgba(0, 0, 0, .68), inset 0 1px 0 rgba(255,255,255,.06);
+/* ══════════════════════════════════════════════════════════════════
+   FULL-BLEED SCROLLYTELLING 3-CONSOLE CINEMA
+   Desktop: sticky 100vh stage over a tall scroll track; scrolling down
+   drives act-by-act dialogue across 3 full-width side-by-side consoles!
+   ══════════════════════════════════════════════════════════════════ */
+.cinema-track {
+  position: relative;
+  /* Height set dynamically by JS based on total beats */
+  min-height: 100vh;
+  background: radial-gradient(ellipse 90% 60% at 50% 0%, rgba(16, 24, 42, .6), transparent 72%);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.cinema-sticky {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: rgba(5, 7, 13, .92);
+  backdrop-filter: blur(18px);
+}
+
+/* Row 1: Top Scene Jump Table (Sticky inside 100vh viewport) */
+.scene-bar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  background: rgba(8, 11, 20, .96);
+  padding: 10px 22px;
+}
+.scene-bar-in {
+  max-width: 1640px; margin: 0 auto;
+  display: flex; align-items: center; gap: 12px;
+}
+.scene-table {
+  flex: 1; min-width: 0;
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;
+}
+.sc-tab {
   position: relative; overflow: hidden;
-}
-.cinema-head {
-  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
-  gap: 14px; margin-bottom: 18px;
-}
-.cinema-kicker {
-  display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 800;
-  letter-spacing: .1em; text-transform: uppercase; color: var(--accent); margin-bottom: 6px;
-}
-.cinema-heading { font-size: 20px; font-weight: 800; letter-spacing: -.02em; margin: 0; }
-.cinema-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ctl-btn {
-  display: inline-flex; align-items: center; gap: 5px;
-  border: 1px solid var(--border-hi); background: rgba(255,255,255,.05); color: var(--text);
-  font-size: 12.5px; font-weight: 600; padding: 7px 12px; border-radius: 9px; cursor: pointer;
-  transition: all .16s;
-}
-.ctl-btn:hover { background: rgba(255,255,255,.11); border-color: rgba(255,255,255,.28); }
-.ctl-btn.primary { background: var(--accent-soft); color: var(--accent); border-color: rgba(61,220,151,.42); }
-.ctl-btn.primary:hover { background: var(--accent); color: #04130c; }
-
-/* 6-Episode Selector Cards */
-.ep-strip {
-  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 9px; margin-bottom: 18px;
-}
-.ep-card {
-  text-align: left; cursor: pointer; padding: 10px 11px; border-radius: 12px;
+  text-align: left; cursor: pointer;
+  padding: 8px 11px 10px; border-radius: 10px;
   background: rgba(255,255,255,.028); border: 1px solid var(--border);
-  color: var(--text); transition: all .18s; display: flex; flex-direction: column; gap: 3px;
-  min-width: 0;
+  color: var(--muted); transition: all .18s; min-width: 0;
 }
-.ep-card:hover { background: rgba(255,255,255,.06); border-color: var(--border-hi); transform: translateY(-1px); }
-.ep-card.on {
-  background: linear-gradient(145deg, rgba(184,146,255,.16), rgba(61,220,151,.12));
-  border-color: rgba(61,220,151,.62);
-  box-shadow: 0 8px 24px rgba(0,0,0,.35), inset 0 0 0 1px rgba(61,220,151,.18);
+.sc-tab:hover { background: rgba(255,255,255,.07); color: var(--text); border-color: var(--border-hi); }
+.sc-tab.past { color: #b8c5dc; border-color: rgba(61,220,151,.22); }
+.sc-tab.active {
+  background: linear-gradient(135deg, rgba(184,146,255,.16), rgba(61,220,151,.12));
+  border-color: rgba(61,220,151,.62); color: #fff;
+  box-shadow: 0 4px 20px rgba(0,0,0,.35);
 }
-.ep-num { font-size: 10.5px; font-weight: 800; color: var(--dim); letter-spacing: .06em; }
-.ep-card.on .ep-num { color: var(--accent); }
-.ep-name { font-size: 12.6px; font-weight: 700; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ep-cast-mini { font-size: 10.8px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-tab-top { display: flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 800; letter-spacing: .05em; }
+.sc-tab.active .sc-tab-top { color: var(--accent); }
+.sc-tab-name {
+  font-size: 12.2px; font-weight: 700; margin-top: 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sc-tab-prog {
+  position: absolute; left: 0; bottom: 0; height: 3px; width: 0%;
+  background: linear-gradient(90deg, var(--claude), var(--cyan), var(--accent));
+  transition: width .12s linear;
+}
+.sc-tab.past .sc-tab-prog { width: 100%; opacity: .45; }
 
-/* Episode Brief + Cast Roster Bar */
-.ep-brief {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center;
-  padding: 14px 16px; border-radius: 13px; margin-bottom: 16px;
-  background: rgba(7, 10, 18, .85); border: 1px solid var(--border);
+.bar-tools { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+.mini-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 7px 11px; border-radius: 9px; font-size: 12px; font-weight: 600;
+  background: rgba(255,255,255,.05); border: 1px solid var(--border-hi);
+  color: var(--text); cursor: pointer; white-space: nowrap; transition: all .16s;
 }
-.ep-goal { font-size: 14px; color: #dfe6f5; line-height: 1.5; }
-.ep-goal strong { color: var(--text); }
-.ep-badges { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.mini-btn:hover { background: rgba(255,255,255,.12); }
+.mini-btn.on { background: var(--accent-soft); color: var(--accent); border-color: rgba(61,220,151,.48); }
 
-/* Director Stage: Cast Topology (Left) + Big Readable Cinema Screen (Right) */
-.cinema-stage {
-  display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 16px; align-items: stretch;
+/* Row 2: Episode Story Header + Live Beat Director Narration */
+.stage-hud {
+  flex-shrink: 0;
+  max-width: 1640px; width: 100%; margin: 0 auto;
+  padding: 12px 22px 10px;
 }
-.cast-panel {
-  background: #070a12; border: 1px solid var(--border); border-radius: 15px; padding: 14px;
-  display: flex; flex-direction: column; gap: 9px;
+.hud-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  margin-bottom: 8px;
 }
-.cast-title {
-  font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
-  color: var(--dim); display: flex; justify-content: space-between; align-items: center;
-  padding-bottom: 6px; border-bottom: 1px solid var(--border);
+.hud-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+.ep-pill {
+  flex-shrink: 0; font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(61,220,151,.4);
 }
-.cast-card {
-  padding: 10px 11px; border-radius: 11px; background: rgba(255,255,255,.028);
-  border: 1px solid var(--border); transition: all .24s; position: relative;
+.hud-title {
+  margin: 0; font-size: clamp(16px, 1.55vw, 21px); font-weight: 800; letter-spacing: -.02em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.cast-card.speaking {
-  background: rgba(184, 146, 255, .13); border-color: rgba(184, 146, 255, .72);
-  box-shadow: 0 0 22px rgba(184, 146, 255, .2);
+.hud-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.beat-pill {
+  font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+  background: rgba(255,255,255,.06); border: 1px solid var(--border); color: var(--cyan);
 }
-.cast-card.speaking.c-cyan {
-  background: rgba(108, 197, 224, .13); border-color: rgba(108, 197, 224, .72);
-  box-shadow: 0 0 22px rgba(108, 197, 224, .2);
+.hud-narration {
+  display: flex; align-items: center; gap: 12px;
+  padding: 9px 14px; border-radius: 11px;
+  background: linear-gradient(90deg, rgba(61,220,151,.11), rgba(108,197,224,.07), rgba(184,146,255,.07));
+  border: 1px solid rgba(61,220,151,.25);
+  font-size: 13.8px; color: #f0f6ff; line-height: 1.45;
 }
-.cast-card.speaking.c-green {
-  background: rgba(61, 220, 151, .13); border-color: rgba(61, 220, 151, .72);
-  box-shadow: 0 0 22px rgba(61, 220, 151, .2);
-}
-.cast-card.speaking.c-amber {
-  background: rgba(245, 185, 66, .13); border-color: rgba(245, 185, 66, .72);
-  box-shadow: 0 0 22px rgba(245, 185, 66, .2);
-}
-.cast-card.target {
-  border-color: rgba(61, 220, 151, .55);
-  background: rgba(61, 220, 151, .06);
-}
-.cast-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.cast-name { font-size: 13px; font-weight: 700; color: var(--text); }
-.cast-loc { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: rgba(255,255,255,.07); color: var(--muted); }
-.cast-role { font-size: 11.8px; color: var(--muted); margin-top: 3px; }
-.cast-state { font-size: 11.2px; margin-top: 5px; display: flex; align-items: center; gap: 6px; color: #9eb0cb; }
-.cast-state .st-tag {
-  font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 5px;
-  background: rgba(255,255,255,.07); color: var(--muted);
-}
-.cast-card.speaking .st-tag { background: var(--accent); color: #04130c; }
-.cast-card.target .st-tag { background: var(--cyan); color: #04131a; }
-
-/* Right Cinema Screen: Director Subtitle + Big Readable Feed */
-.screen-panel {
-  background: #060910; border: 1px solid var(--border-hi); border-radius: 15px;
-  display: flex; flex-direction: column; overflow: hidden; min-width: 0;
-}
-.screen-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 10px 14px; background: rgba(255,255,255,.035); border-bottom: 1px solid var(--border);
-}
-.screen-bar-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.dot.r { background: #ff5f56; } .dot.y { background: #ffbd2e; } .dot.g { background: #27c93f; }
-.cam-badge {
-  font-size: 11.5px; font-weight: 700; padding: 2px 9px; border-radius: 999px;
-  background: var(--claude-soft); color: var(--claude); white-space: nowrap;
-}
-.step-counter { font-size: 12px; color: var(--muted); white-space: nowrap; }
-
-/* Director Narration Banner */
-.narration {
-  padding: 12px 16px; background: linear-gradient(90deg, rgba(61,220,151,.1), rgba(108,197,224,.06));
-  border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px;
-  font-size: 13.8px; color: #eef5ff; line-height: 1.5; min-height: 50px;
-}
-.nar-pill {
+.nar-tag {
   flex-shrink: 0; font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 6px;
+  background: var(--accent); color: #04130c; letter-spacing: .04em;
+}
+.hud-goal-inline { color: var(--muted); font-size: 12.5px; margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 38%; }
+
+/* Row 3: FULL-BLEED 3-CONSOLE SIDE-BY-SIDE STAGE */
+.consoles-wrap {
+  flex: 1; min-height: 0;
+  max-width: 1640px; width: 100%; margin: 0 auto;
+  padding: 4px 22px 10px;
+  position: relative;
+  display: flex;
+}
+.consoles-grid {
+  flex: 1; min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  position: relative;
+}
+
+/* Individual Widescreen Console */
+.console {
+  background: linear-gradient(180deg, #090d16 0%, #060910 100%);
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  display: flex; flex-direction: column;
+  min-width: 0; min-height: 0; overflow: hidden;
+  transition: border-color .28s, box-shadow .28s, transform .28s, opacity .28s;
+  position: relative;
+}
+.console.dimmed { opacity: .72; }
+.console.active-purple {
+  border-color: rgba(184, 146, 255, .75);
+  box-shadow: 0 0 0 1px rgba(184,146,255,.25), 0 18px 46px rgba(184, 146, 255, .18);
+}
+.console.active-cyan {
+  border-color: rgba(108, 197, 224, .75);
+  box-shadow: 0 0 0 1px rgba(108,197,224,.25), 0 18px 46px rgba(108, 197, 224, .18);
+}
+.console.active-green {
+  border-color: rgba(61, 220, 151, .75);
+  box-shadow: 0 0 0 1px rgba(61,220,151,.25), 0 18px 46px rgba(61, 220, 151, .18);
+}
+.console.active-amber {
+  border-color: rgba(245, 185, 66, .75);
+  box-shadow: 0 0 0 1px rgba(245,185,66,.25), 0 18px 46px rgba(245, 185, 66, .16);
+}
+.console.target-ring {
+  border-color: rgba(61, 220, 151, .55);
+}
+
+.con-bar {
+  flex-shrink: 0;
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px;
+  background: rgba(255,255,255,.035);
+  border-bottom: 1px solid var(--border);
+}
+.dots { display: flex; gap: 6px; flex-shrink: 0; }
+.dots span { width: 9px; height: 9px; border-radius: 50%; }
+.dots span:nth-child(1) { background: #ff5f56; }
+.dots span:nth-child(2) { background: #ffbd2e; }
+.dots span:nth-child(3) { background: #27c93f; }
+.con-title {
+  font-size: 13px; font-weight: 800; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.con-trust {
+  margin-left: auto; flex-shrink: 0;
+  font-size: 10.8px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+  white-space: nowrap;
+}
+.tr-purple { background: var(--claude-soft); color: var(--claude); border: 1px solid rgba(184,146,255,.32); }
+.tr-cyan { background: var(--cyan-soft); color: var(--cyan); border: 1px solid rgba(108,197,224,.32); }
+.tr-green { background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(61,220,151,.32); }
+.tr-amber { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(245,185,66,.35); }
+
+.con-meta {
+  flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 14px;
+  background: rgba(255,255,255,.018);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.8px;
+}
+.con-role { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.con-status {
+  flex-shrink: 0; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
+  background: rgba(255,255,255,.06); color: var(--muted); white-space: nowrap;
+  transition: all .2s;
+}
+.con-status.busy { background: rgba(245,185,66,.18); color: var(--amber); }
+.con-status.rx { background: rgba(61,220,151,.2); color: var(--accent); }
+.con-status.tx { background: rgba(184,146,255,.22); color: var(--claude); }
+.con-status.idle { background: rgba(61,220,151,.1); color: #7ce8b7; }
+.con-status.sec { background: rgba(245,185,66,.16); color: var(--amber); }
+
+.con-body {
+  flex: 1; min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 10px;
+  font-size: 13.4px; line-height: 1.65; color: #d8e2f3;
+}
+.con-body::-webkit-scrollbar { width: 6px; }
+.con-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 99px; }
+
+.con-foot {
+  flex-shrink: 0;
+  padding: 7px 14px;
+  background: rgba(255,255,255,.02);
+  border-top: 1px solid var(--border);
+  font-size: 11px; color: var(--dim);
+  display: flex; justify-content: space-between; gap: 8px;
+}
+
+/* Console Lines & Rich Blocks */
+.cline {
+  animation: lineIn .28s ease;
+  word-break: break-word;
+}
+@keyframes lineIn {
+  from { opacity: 0; transform: translateY(7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.cline.human {
+  padding: 10px 12px; border-radius: 10px;
+  background: rgba(255,255,255,.06);
+  border-left: 3px solid #fff;
+  color: #fff; font-weight: 500;
+}
+.cline.cmd {
+  padding: 9px 11px; border-radius: 9px;
+  background: #03050a; border: 1px solid rgba(61,220,151,.26);
+  color: #a9f5d2; font-size: 12.4px;
+}
+.cline.rx {
+  padding: 10px 12px; border-radius: 10px;
+  background: rgba(61, 220, 151, .11);
+  border: 1px solid rgba(61, 220, 151, .34);
+  border-left: 3.5px solid var(--accent);
+}
+.cline.rx.cyan {
+  background: rgba(108, 197, 224, .11);
+  border-color: rgba(108, 197, 224, .34);
+  border-left-color: var(--cyan);
+}
+.cline.rx.purple {
+  background: rgba(184, 146, 255, .12);
+  border-color: rgba(184, 146, 255, .36);
+  border-left-color: var(--claude);
+}
+.cline.rx.amber {
+  background: rgba(245, 185, 66, .11);
+  border-color: rgba(245, 185, 66, .35);
+  border-left-color: var(--amber);
+}
+.rx-tag {
+  display: inline-block; font-size: 10.5px; font-weight: 800; letter-spacing: .03em;
+  padding: 1px 7px; border-radius: 5px; margin-bottom: 4px;
   background: var(--accent); color: #04130c;
 }
-
-/* Main Feed Area — roomy, crisp typography */
-.feed {
-  padding: 16px 18px; height: 390px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+.cline.rx.cyan .rx-tag { background: var(--cyan); color: #04131a; }
+.cline.rx.purple .rx-tag { background: var(--claude); color: #120820; }
+.cline.rx.amber .rx-tag { background: var(--amber); color: #1a1204; }
+.cline.warn {
+  padding: 9px 11px; border-radius: 9px;
+  background: rgba(245, 185, 66, .1); border-left: 3px solid var(--amber);
+  color: #fce2a6;
 }
-.msg-card {
-  border-radius: 12px; padding: 12px 14px; background: rgba(16, 22, 35, .9);
-  border: 1px solid var(--border); border-left: 3.5px solid var(--claude);
-  animation: fadeUp .28s ease;
+.cline.ok {
+  padding: 9px 11px; border-radius: 9px;
+  background: rgba(61, 220, 151, .09); border-left: 3px solid var(--accent);
+  color: #c9fae3;
 }
-.msg-card.c-cyan { border-left-color: var(--cyan); }
-.msg-card.c-green { border-left-color: var(--accent); }
-.msg-card.c-amber { border-left-color: var(--amber); }
-.msg-card.c-human { border-left-color: #fff; background: rgba(255,255,255,.05); }
-.msg-card.is-hop {
-  background: linear-gradient(135deg, rgba(61,220,151,.1), rgba(14,20,34,.95));
-  border-color: rgba(61,220,151,.32);
+.con-empty {
+  margin: auto; text-align: center; color: var(--dim); font-size: 12.5px; padding: 20px;
 }
-@keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
-.msg-head {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12.2px;
-}
-.msg-who { font-weight: 800; color: var(--text); }
-.msg-route {
-  font-size: 11.2px; font-weight: 700; padding: 1px 8px; border-radius: 999px;
-  background: rgba(61,220,151,.15); color: var(--accent); border: 1px solid rgba(61,220,151,.3);
-}
-.msg-route.ro { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,185,66,.35); }
-.msg-route.cloud { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(108,197,224,.35); }
-.msg-lens { margin-left: auto; font-size: 11px; color: var(--dim); }
-.msg-body { font-size: 13.8px; line-height: 1.62; color: #e2eaf8; }
-.msg-cmd {
-  margin-top: 7px; padding: 8px 10px; border-radius: 8px; background: #04060b;
-  border: 1px solid rgba(255,255,255,.07); font-size: 12.2px; color: #b9f3d8;
-  overflow-x: auto; white-space: pre-wrap; word-break: break-word;
-}
-.msg-result {
-  margin-top: 7px; font-size: 12.8px; color: #b8c6de; padding-left: 10px;
-  border-left: 2px solid rgba(255,255,255,.15);
-}
-
-/* Stepper Timeline Bar */
-.timeline {
-  padding: 11px 14px; background: rgba(255,255,255,.025); border-top: 1px solid var(--border);
-  display: flex; align-items: center; gap: 10px;
-}
-.tl-dots { display: flex; gap: 6px; flex: 1; }
-.tl-seg {
-  flex: 1; height: 6px; border-radius: 999px; background: rgba(255,255,255,.12);
-  border: none; padding: 0; cursor: pointer; transition: background .2s, transform .15s;
-}
-.tl-seg:hover { background: rgba(255,255,255,.32); transform: scaleY(1.3); }
-.tl-seg.done { background: rgba(61,220,151,.55); }
-.tl-seg.now { background: var(--accent); box-shadow: 0 0 10px rgba(61,220,151,.65); }
-
 .c-p { color: var(--claude); } .c-c { color: var(--cyan); } .c-g { color: var(--accent); }
-.c-a { color: var(--amber); } .c-d { color: var(--dim); } .c-m { color: var(--muted); }
-.theater-cap {
-  margin: 14px 0 0; font-size: 13.5px; color: var(--muted); text-align: center;
-}
-.theater-cap strong { color: var(--text); }
+.c-a { color: var(--amber); } .c-m { color: var(--muted); } .c-d { color: var(--dim); }
 
-/* Metrics Ribbon */
+/* Floating Cross-Console Signal Beam (shows message flying A -> B/C!) */
+.beam-bar {
+  position: absolute;
+  top: 12px; left: 50%; transform: translateX(-50%);
+  z-index: 20; pointer-events: none;
+  display: inline-flex; align-items: center; gap: 10px;
+  padding: 6px 16px; border-radius: 999px;
+  background: rgba(6, 12, 22, .94);
+  border: 1px solid rgba(61, 220, 151, .68);
+  box-shadow: 0 0 28px rgba(61, 220, 151, .35), 0 10px 30px rgba(0,0,0,.6);
+  font-size: 12.5px; font-weight: 700; color: #e8fff5;
+  opacity: 0; transition: opacity .24s, transform .24s;
+  white-space: nowrap;
+}
+.beam-bar.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.beam-bar.hide { opacity: 0; transform: translateX(-50%) translateY(-8px); }
+.beam-arrow {
+  display: inline-block; color: var(--accent); font-weight: 900;
+  animation: slideArrow 1.1s ease-in-out infinite;
+}
+@keyframes slideArrow { 0%,100% { transform: translateX(0); } 50% { transform: translateX(4px); } }
+
+/* Row 4: Bottom Progress & Scroll Guide */
+.cinema-foot {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  background: rgba(7, 10, 18, .94);
+  padding: 8px 22px;
+}
+.cinema-foot-in {
+  max-width: 1640px; margin: 0 auto;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  font-size: 12px; color: var(--muted);
+}
+.foot-summary strong { color: var(--text); }
+.foot-hint { display: flex; align-items: center; gap: 10px; flex-shrink: 0; color: var(--dim); }
+.total-bar {
+  width: 120px; height: 5px; border-radius: 99px; background: rgba(255,255,255,.1); overflow: hidden;
+}
+.total-fill {
+  height: 100%; width: 0%;
+  background: linear-gradient(90deg, var(--claude), var(--cyan), var(--accent));
+}
+
+/* ────────── REST OF PAGE (Subagent VS, 5 Tips, Trust, Shipping, E2E) ────────── */
 .metrics {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 26px;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 32px auto 0;
+  max-width: 1180px; padding: 0 24px;
 }
 .metric {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 15px 17px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
 }
 .metric-val { font-size: 22px; font-weight: 800; letter-spacing: -.02em; line-height: 1.2; }
-.metric-val.green { color: var(--accent); }
-.metric-val.purple { color: var(--claude); }
-.metric-val.cyan { color: var(--cyan); }
-.metric-val.amber { color: var(--amber); }
+.metric-val.green { color: var(--accent); } .metric-val.purple { color: var(--claude); }
+.metric-val.cyan { color: var(--cyan); } .metric-val.amber { color: var(--amber); }
 .metric-lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
 
-/* Real-World Scenarios Interactive Playbook */
-.scenario-shell {
-  display: grid; grid-template-columns: 356px minmax(0, 1fr); gap: 22px; align-items: stretch;
-}
-.scenario-list { display: flex; flex-direction: column; gap: 8px; }
-.sc-btn {
-  width: 100%; text-align: left; cursor: pointer;
-  padding: 12px 14px; border-radius: 13px;
-  background: rgba(15, 20, 32, .62); border: 1px solid var(--border);
-  color: var(--text); transition: all .18s;
-  display: flex; align-items: flex-start; gap: 11px;
-}
-.sc-btn:hover { border-color: var(--border-hi); background: rgba(24, 31, 48, .82); transform: translateX(2px); }
-.sc-btn.active {
-  background: linear-gradient(135deg, rgba(61, 220, 151, .14), rgba(184, 146, 255, .09));
-  border-color: rgba(61, 220, 151, .54);
-  box-shadow: 0 8px 26px rgba(0,0,0,.35), inset 0 0 0 1px rgba(61,220,151,.15);
-}
-.sc-ico {
-  width: 32px; height: 32px; border-radius: 9px; flex-shrink: 0;
-  display: grid; place-items: center; font-size: 16px; background: rgba(255,255,255,.06);
-}
-.sc-btn.active .sc-ico { background: rgba(61,220,151,.2); }
-.sc-title { font-size: 13.8px; font-weight: 700; line-height: 1.3; }
-.sc-sub { font-size: 11.8px; color: var(--muted); margin-top: 2px; }
-
-.sc-stage {
-  background: linear-gradient(165deg, rgba(17, 22, 35, .94), rgba(9, 13, 22, .96));
-  border: 1px solid var(--border-hi); border-radius: 18px; padding: 24px 26px;
-  box-shadow: var(--shadow); display: flex; flex-direction: column; justify-content: space-between;
-  min-width: 0;
-}
-.sc-tags { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
-.tag { font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px; border: 1px solid transparent; }
-.tag-green { background: var(--accent-soft); color: var(--accent); border-color: rgba(61,220,151,.32); }
-.tag-purple { background: var(--claude-soft); color: var(--claude); border-color: rgba(184,146,255,.32); }
-.tag-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(108,197,224,.32); }
-.tag-amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,185,66,.32); }
-.tag-rose { background: var(--rose-soft); color: var(--rose); border-color: rgba(255,107,129,.32); }
-.sc-stage h3 { margin: 0 0 8px; font-size: 21px; letter-spacing: -.02em; }
-.sc-pain {
-  margin: 0 0 14px; font-size: 13.8px; color: var(--muted);
-  padding: 10px 13px; border-radius: 10px; background: rgba(255,255,255,.03);
-  border-left: 3px solid var(--claude);
-}
-.sc-pain strong { color: var(--text); }
-
-.sc-dialog {
-  background: #060910; border: 1px solid var(--border); border-radius: 12px;
-  padding: 14px 15px; margin-bottom: 14px; position: relative;
-}
-.sc-dialog-label { font-size: 11px; font-weight: 700; color: var(--dim); text-transform: uppercase; letter-spacing: .08em; margin-bottom: 8px; }
-.sc-dialog pre {
-  margin: 0; font-size: 12.4px; line-height: 1.66; color: #dbe6f7; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
-}
-.sc-copy { position: absolute; top: 10px; right: 10px; }
-
-.sc-outcome { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.sc-box {
-  background: rgba(255,255,255,.03); border: 1px solid var(--border);
-  border-radius: 12px; padding: 12px 14px; font-size: 12.8px; color: #cfd8e8;
-}
-.sc-box strong { display: block; font-size: 11.8px; color: var(--cyan); margin-bottom: 4px; }
-.sc-box.safe strong { color: var(--accent); }
-
-/* Subagent vs AgentBridge Comparison Table */
-.vs-banner {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 22px;
-}
-.vs-pill-card {
-  padding: 18px 20px; border-radius: 14px; background: var(--panel); border: 1px solid var(--border);
-}
-.vs-pill-card.abg {
-  border-color: rgba(61,220,151,.42);
-  background: linear-gradient(135deg, rgba(61,220,151,.09), rgba(15,20,32,.9));
-}
+.vs-banner { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 22px; }
+.vs-pill-card { padding: 18px 20px; border-radius: 14px; background: var(--panel); border: 1px solid var(--border); }
+.vs-pill-card.abg { border-color: rgba(61,220,151,.42); background: linear-gradient(135deg, rgba(61,220,151,.09), rgba(15,20,32,.9)); }
 .vs-pill-card h3 { margin: 0 0 6px; font-size: 16px; }
 .vs-pill-card p { margin: 0; font-size: 13.5px; color: var(--muted); }
 
-.table-scroll {
-  overflow-x: auto; border: 1px solid var(--border); border-radius: 16px; background: var(--panel2);
-}
+.table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 16px; background: var(--panel2); }
 table.vs-table { border-collapse: collapse; width: 100%; min-width: 680px; font-size: 13.6px; }
 .vs-table th, .vs-table td { padding: 14px 16px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
-.vs-table thead th {
-  background: rgba(255,255,255,.03); font-size: 12px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted);
-}
+.vs-table thead th { background: rgba(255,255,255,.03); font-size: 12px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 .vs-table tbody tr:last-child td { border-bottom: none; }
 .vs-table .rowhead { font-weight: 700; color: var(--text); white-space: nowrap; }
 .vs-table th.us, .vs-table td.us { background: rgba(61,220,151,.065); }
@@ -473,7 +536,6 @@ table.vs-table { border-collapse: collapse; width: 100%; min-width: 680px; font-
 .vs-table td.us b { color: var(--accent); }
 .vs-table td.other { color: var(--muted); }
 
-/* 5 Best Practices (How to use it well) */
 .tips-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
 .tip-card {
   background: var(--panel); border: 1px solid var(--border); border-radius: 15px;
@@ -493,16 +555,15 @@ table.vs-table { border-collapse: collapse; width: 100%; min-width: 680px; font-
   overflow-x: auto; white-space: nowrap;
 }
 
-/* Trust + Bento + Shipping */
 .trust-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.trust-card {
-  border-radius: 16px; padding: 20px; background: var(--panel); border: 1px solid var(--border);
-  transition: transform .18s, border-color .18s;
-}
-.trust-card:hover { transform: translateY(-2px); border-color: var(--border-hi); }
+.trust-card { border-radius: 16px; padding: 20px; background: var(--panel); border: 1px solid var(--border); }
 .trust-card.t-local { border-top: 3px solid var(--accent); }
 .trust-card.t-paired { border-top: 3px solid var(--cyan); }
 .trust-card.t-ext { border-top: 3px solid var(--amber); }
+.tag { font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px; border: 1px solid transparent; display: inline-block; }
+.tag-green { background: var(--accent-soft); color: var(--accent); border-color: rgba(61,220,151,.32); }
+.tag-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(108,197,224,.32); }
+.tag-amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,185,66,.32); }
 .trust-card h3 { margin: 10px 0 8px; font-size: 16.5px; }
 .trust-card p { margin: 0 0 10px; font-size: 13.2px; color: var(--muted); }
 .trust-card ul { margin: 0; padding-left: 18px; font-size: 12.8px; color: #cfd8e8; }
@@ -544,18 +605,32 @@ footer {
   border-top: 1px solid var(--border);
 }
 
-@media (max-width: 1024px) {
+/* Mobile Responsive Fallback: cleanly stack consoles & scenes without horizontal clipping */
+@media (max-width: 1100px) {
   .tips-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ep-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .hud-goal-inline { display: none; }
 }
 @media (max-width: 920px) {
-  .cinema-stage, .ep-brief, .scenario-shell, .vs-banner, .trust-grid, .split-grid, .sc-outcome, .callout { grid-template-columns: minmax(0, 1fr); }
-  .ep-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ep-badges { justify-content: flex-start; }
-  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tips-grid { grid-template-columns: minmax(0, 1fr); }
   .nav-links { display: none; }
-  .feed { height: 340px; }
+  .cinema-track { height: auto !important; }
+  .cinema-sticky { position: relative; height: auto; overflow: visible; }
+  .scene-bar { position: sticky; top: 0; z-index: 40; padding: 10px 14px; }
+  .scene-bar-in { flex-direction: column; align-items: stretch; gap: 8px; }
+  .scene-table { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bar-tools { justify-content: space-between; }
+  .stage-hud { padding: 12px 14px 8px; }
+  .hud-top { flex-wrap: wrap; }
+  .hud-title { white-space: normal; font-size: 16px; }
+  .consoles-wrap { padding: 6px 14px 14px; flex-direction: column; }
+  .consoles-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; width: 100%; }
+  .console { max-height: none; }
+  .con-body { max-height: 300px; }
+  .beam-bar { position: static; transform: none !important; margin: 0 0 10px; white-space: normal; justify-content: center; }
+  .beam-bar.hide { display: none; }
+  .cinema-foot { padding: 10px 14px; }
+  .cinema-foot-in { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .vs-banner, .trust-grid, .split-grid, .callout, .tips-grid { grid-template-columns: minmax(0, 1fr); }
 }
 </style>
 </head>
@@ -576,7 +651,7 @@ footer {
       <span class="brand-badge mono">v0.2.0-alpha.1</span>
     </a>
     <nav class="nav-links">
-      <a href="#scenarios">7大实战场景</a>
+      <a href="#cinema-track">滚动看6大场景</a>
       <a href="#vs-subagent">对比 Subagent</a>
       <a href="#playbook">怎么用得好</a>
       <a href="#trust">安全模型</a>
@@ -586,144 +661,183 @@ footer {
   </div>
 </header>
 
-<!-- Hero + Live 3-Agent Replay Theater -->
+<!-- Compact Punchy Hero -->
 <section class="hero" id="install">
   <div class="wrap">
-    <div class="hero-top">
-      <div class="eyebrow">
-        <span class="pulse-dot"></span>
-        <span>ALPHA RELEASE · 单端口 18765 · 无中心 P2P 多智能体协作房间</span>
-      </div>
-      <h1>把各有所长的 Agent 拉进一间房，<br /><span class="grad">不切终端，跨引擎、跨电脑协同干活</span></h1>
-      <p class="hero-sub">
-        <strong>Claude + Figma</strong> 做设计与总控，<strong>Codex (Computer Use)</strong> 操作电脑跑真机验收，<strong>Antigravity (Agy)</strong> 做浏览器调研与复审，本地算力不够直接把活派给<strong>云端 64 核绑定机</strong>——全部在一个 <strong>18765</strong> 单端口房间里自动串联，零中心服务器、零复制粘贴。
-      </p>
+    <div class="eyebrow">
+      <span class="pulse-dot"></span>
+      <span>ALPHA RELEASE · 单端口 18765 · 零中心 P2P 多智能体协作房间</span>
+    </div>
+    <h1>三个并列控制台，一幕幕滚下去看<br /><span class="grad">多 Agent 如何跨引擎、跨电脑协同干活</span></h1>
+    <p class="hero-sub">
+      <strong>Claude + Figma</strong> 做设计与总控，<strong>Codex (Computer Use)</strong> 操机跑真机验收，<strong>Antigravity (Agy)</strong> 做浏览器调研与红队复审，本地算力不够直连<strong>云端 64 核 / GPU 绑定机</strong>——全部在一个 <strong>18765</strong> 单端口房间里实时对话，不切终端、零复制粘贴。
+    </p>
 
-      <div class="install-wrap">
-        <div class="install-tabs" role="tablist" aria-label="安装源选择">
-          <button class="it-btn on" role="tab" aria-selected="true" data-install="github">📦 GitHub Release 直装（推荐）</button>
-          <button class="it-btn" role="tab" aria-selected="false" data-install="npm">🌐 npm @alpha 通道</button>
-        </div>
-        <div class="install-bar">
-          <code class="mono" id="install-code">npm install -g https://github.com/raysonmeng/agent-bridge/releases/download/v0.2.0-alpha.1/raysonmeng-agentbridge-0.2.0-alpha.1.tgz &amp;&amp; abg init</code>
-          <button class="btn-copy" id="hero-copy-btn">复制命令</button>
-        </div>
-        <div class="strip mono">
-          <b>MIT 开源</b><span>·</span><b>单端口 18765</b><span>·</span><b>Claude / Codex / Agy</b><span>·</span><b>244/244 CI 全绿</b><span>·</span><b>Mac ↔ Win 11/11 实测</b>
-        </div>
+    <div class="install-wrap">
+      <div class="install-tabs" role="tablist" aria-label="安装源选择">
+        <button class="it-btn on" role="tab" aria-selected="true" data-install="github">📦 GitHub Release 直装（推荐）</button>
+        <button class="it-btn" role="tab" aria-selected="false" data-install="npm">🌐 npm @alpha 通道</button>
+      </div>
+      <div class="install-bar">
+        <code class="mono" id="install-code">npm install -g https://github.com/raysonmeng/agent-bridge/releases/download/v0.2.0-alpha.1/raysonmeng-agentbridge-0.2.0-alpha.1.tgz &amp;&amp; abg init</code>
+        <button class="btn-copy" id="hero-copy-btn">复制命令</button>
+      </div>
+      <div class="strip mono">
+        <b>MIT 开源</b><span>·</span><b>单端口 18765</b><span>·</span><b>Claude / Codex / Agy</b><span>·</span><b>244/244 CI 全绿</b><span>·</span><b>macOS ↔ Windows 11/11 实测</b>
       </div>
     </div>
 
-    <!-- Director's Cut Multi-Agent Cinema (6 Real Playbooks, Big Readable Stage) -->
-    <div class="theater" id="cinema" role="region" aria-label="多智能体协作实战剧场">
-      <div class="cinema-head">
-        <div>
-          <div class="cinema-kicker"><span class="pulse-dot" style="width:7px;height:7px"></span> MULTI-AGENT CINEMA · 6 大真实协作剧本</div>
-          <h2 class="cinema-heading" id="ep-heading">EP.01 · 设计总控 → 云端编译 → Computer Use 实机验收</h2>
-        </div>
-        <div class="cinema-controls">
-          <button class="ctl-btn" id="btn-prev" title="上一步">← 上一步</button>
-          <button class="ctl-btn primary" id="btn-toggle" title="暂停/继续播放">⏸ 暂停</button>
-          <button class="ctl-btn" id="btn-next" title="下一步">下一步 →</button>
-          <button class="ctl-btn" id="btn-replay" title="从头重播">↻ 重播</button>
-        </div>
-      </div>
-
-      <!-- 6 Episode Selector Cards -->
-      <div class="ep-strip" id="ep-strip" role="tablist" aria-label="选择协作剧本"></div>
-
-      <!-- Current Episode Goal & Tags -->
-      <div class="ep-brief">
-        <div class="ep-goal" id="ep-goal"></div>
-        <div class="ep-badges" id="ep-badges"></div>
-      </div>
-
-      <!-- Main Stage: Left Cast Roster (who is in the room & busy/idle) + Right Big Readable Cinema Screen -->
-      <div class="cinema-stage">
-        <div class="cast-panel">
-          <div class="cast-title mono">
-            <span>🏠 房间花名册（/abg who）</span>
-            <span id="cast-room-id">#room</span>
-          </div>
-          <div id="cast-list" style="display:flex;flex-direction:column;gap:8px"></div>
-        </div>
-
-        <div class="screen-panel">
-          <div class="screen-bar">
-            <div class="screen-bar-l">
-              <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-              <span class="cam-badge mono" id="cam-badge">🎥 镜头：#01 Claude + Figma</span>
-            </div>
-            <span class="step-counter mono" id="step-counter">第 1 / 6 幕</span>
-          </div>
-
-          <div class="narration">
-            <span class="nar-pill">导览</span>
-            <span id="narration-text">正在加载剧本…</span>
-          </div>
-
-          <div class="feed" id="cinema-feed" aria-live="polite"></div>
-
-          <div class="timeline">
-            <span class="mono" style="font-size:11px;color:var(--dim)">进度</span>
-            <div class="tl-dots" id="tl-dots"></div>
-          </div>
-        </div>
-      </div>
-
-      <p class="theater-cap" id="replay-footer"></p>
-    </div>
-
-    <div class="metrics">
-      <div class="metric">
-        <div class="metric-val green">18765</div>
-        <div class="metric-lbl">每机仅 1 个固定端口 · 零中心服务器</div>
-      </div>
-      <div class="metric">
-        <div class="metric-val purple">-30,949 行</div>
-        <div class="metric-lbl">砍掉旧 Broker/Daemon · 架构彻底瘦身</div>
-      </div>
-      <div class="metric">
-        <div class="metric-val cyan">32 人 / 房</div>
-        <div class="metric-lbl">关窗即释名额 · abg resume 自动回房</div>
-      </div>
-      <div class="metric">
-        <div class="metric-val amber">11 / 11 PASS</div>
-        <div class="metric-lbl">Mac ↔ Windows 实机跨网全场景验收</div>
-      </div>
-    </div>
+    <button class="scroll-cue" id="enter-cinema">↓ 往下滚动，进入全屏 3 控制台实战剧场（6 大场景逐幕演进）</button>
   </div>
 </section>
 
-<!-- 1. Where can I use it? (7 Real-World Scenarios) -->
-<section id="scenarios">
-  <div class="wrap">
-    <div class="sec-kicker">01 · 我在什么地方可以用到它？</div>
-    <h2>7 个你每天都会遇到的真实协作场景</h2>
-    <p class="sec-lead">不是抽象的协议概念，而是实打实把你手头的 <strong>Claude、Figma、Codex（Computer Use）、Antigravity 和云端算力机</strong>串成一支特种部队。点击左侧场景，看真实对话怎么跑、直接拿走命令。</p>
+<!-- ══════════════════════════════════════════════════════════════════
+     SCROLL-DRIVEN FULL-BLEED 3-CONSOLE CINEMA (6 REAL SCENES)
+     ══════════════════════════════════════════════════════════════════ -->
+<section class="cinema-track" id="cinema-track" aria-label="滚动式多智能体协作实战剧场">
+  <div class="cinema-sticky">
 
-    <div class="scenario-shell">
-      <div class="scenario-list" id="scenario-list" role="tablist" aria-label="真实协作场景"></div>
-      <div class="sc-stage" id="scenario-stage" role="tabpanel"></div>
+    <!-- Top Sticky 6-Scene Jump Table -->
+    <div class="scene-bar">
+      <div class="scene-bar-in">
+        <div class="scene-table" id="scene-table" role="tablist" aria-label="6 大协作场景跳转导航"></div>
+        <div class="bar-tools">
+          <button class="mini-btn" id="btn-autoscroll" title="开启/关闭平滑自动滚播">▶ 自动滚播</button>
+          <a class="mini-btn" href="#vs-subagent" title="跳过剧场看对比与文档">↓ 跳过剧场</a>
+        </div>
+      </div>
     </div>
+
+    <!-- Episode Header + Real-time Director Narration -->
+    <div class="stage-hud">
+      <div class="hud-top">
+        <div class="hud-left">
+          <span class="ep-pill mono" id="hud-ep">EP.01 / 06</span>
+          <h2 class="hud-title" id="hud-title">设计总控 → 云端 64 核编译 → Codex 实机点验收</h2>
+        </div>
+        <div class="hud-right">
+          <span class="beat-pill mono" id="hud-beat">第 1 / 6 步</span>
+          <button class="btn-copy" id="btn-copy-scene">📋 复制本场景命令</button>
+        </div>
+      </div>
+      <div class="hud-narration">
+        <span class="nar-tag">当前画面</span>
+        <span id="hud-narration">正在加载场景…</span>
+        <span class="hud-goal-inline" id="hud-goal"></span>
+      </div>
+    </div>
+
+    <!-- Full-Bleed 3-Console Side-by-Side Stage -->
+    <div class="consoles-wrap">
+      <div class="beam-bar hide mono" id="beam-bar"></div>
+      <div class="consoles-grid" id="consoles-grid">
+
+        <!-- Console A -->
+        <div class="console" id="con-0">
+          <div class="con-bar">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <span class="con-title mono" id="c0-name">#01 Claude + Figma</span>
+            <span class="con-trust tr-purple" id="c0-trust">本机 · 👑leader</span>
+          </div>
+          <div class="con-meta">
+            <span class="con-role" id="c0-role">职责：Figma 设计拆解与总控</span>
+            <span class="con-status" id="c0-status">🟢 空闲待命</span>
+          </div>
+          <div class="con-body mono" id="c0-body"></div>
+          <div class="con-foot mono">
+            <span id="c0-foot-l">ws://127.0.0.1:18765</span>
+            <span id="c0-foot-r">mention-only · 0-token</span>
+          </div>
+        </div>
+
+        <!-- Console B -->
+        <div class="console" id="con-1">
+          <div class="con-bar">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <span class="con-title mono" id="c1-name">#02 Codex · Computer Use</span>
+            <span class="con-trust tr-cyan" id="c1-trust">本机 · 协作✅</span>
+          </div>
+          <div class="con-meta">
+            <span class="con-role" id="c1-role">职责：操作电脑 GUI 实机验收</span>
+            <span class="con-status" id="c1-status">🟢 空闲待命</span>
+          </div>
+          <div class="con-body mono" id="c1-body"></div>
+          <div class="con-foot mono">
+            <span id="c1-foot-l">ws://127.0.0.1:18765</span>
+            <span id="c1-foot-r">mention-only · 0-token</span>
+          </div>
+        </div>
+
+        <!-- Console C -->
+        <div class="console" id="con-2">
+          <div class="con-bar">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <span class="con-title mono" id="c2-name">#03 Cloud-64C · 云端开发机</span>
+            <span class="con-trust tr-green" id="c2-trust">绑定机 · 协作✅</span>
+          </div>
+          <div class="con-meta">
+            <span class="con-role" id="c2-role">职责：64 核重编译与压测</span>
+            <span class="con-status" id="c2-status">🟢 空闲待命</span>
+          </div>
+          <div class="con-body mono" id="c2-body"></div>
+          <div class="con-foot mono">
+            <span id="c2-foot-l">ws://&lt;cloud-ip&gt;:18765</span>
+            <span id="c2-foot-r">Ed25519 paired</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- Bottom Scroll Guide & Episode Takeaway -->
+    <div class="cinema-foot">
+      <div class="cinema-foot-in">
+        <div class="foot-summary" id="foot-summary"></div>
+        <div class="foot-hint mono">
+          <span>🖱️ 向下滚动推进对话 · 点顶部场景直达</span>
+          <div class="total-bar"><div class="total-fill" id="total-fill"></div></div>
+        </div>
+      </div>
+    </div>
+
   </div>
 </section>
 
-<!-- 2. AgentBridge vs Subagent -->
-<section id="vs-subagent">
+<!-- Key Numbers -->
+<div class="metrics">
+  <div class="metric">
+    <div class="metric-val green">18765</div>
+    <div class="metric-lbl">每机仅 1 个固定端口 · 零中心服务器</div>
+  </div>
+  <div class="metric">
+    <div class="metric-val purple">-30,949 行</div>
+    <div class="metric-lbl">砍掉旧 Broker/Daemon · 架构彻底瘦身</div>
+  </div>
+  <div class="metric">
+    <div class="metric-val cyan">32 人 / 房</div>
+    <div class="metric-lbl">关窗即释名额 · abg resume 自动回房</div>
+  </div>
+  <div class="metric">
+    <div class="metric-val amber">11 / 11 PASS</div>
+    <div class="metric-lbl">macOS ↔ Windows 实机跨网全场景验收</div>
+  </div>
+</div>
+
+<!-- 02. AgentBridge vs Subagent -->
+<section class="std" id="vs-subagent">
   <div class="wrap">
     <div class="sec-kicker">02 · 它跟 Subagent 的区别在哪里？</div>
     <h2>什么时候用 Subagent，什么时候用 AgentBridge？</h2>
-    <p class="sec-lead">它们不是互相替代，而是<strong>互补分层</strong>：一次性的代码检索或纯文字总结用内置 Subagent 最快；但一旦涉及<strong>跨模型专长、跨电脑算力、长时间并行、或人类需要随时切进去接管</strong>，就是 AgentBridge 的主场。</p>
+    <p class="sec-lead">它们不是替代，而是<strong>互补分层</strong>：一次性的短查、纯文字总结用内置 Subagent 最轻快；但一旦涉及<strong>跨模型专长、跨电脑算力、多线长任务、或希望人类随时切进窗口接管</strong>，就是 AgentBridge 的主场。</p>
 
     <div class="vs-banner">
       <div class="vs-pill-card">
         <h3>🧩 内置 Subagent（适合：一次性短活）</h3>
-        <p>查某个函数谁调用了、总结 10 个文件、跑一次只读分析。<strong>特点</strong>：同厂商、同机器、黑盒跑完即销毁，适合 1~3 分钟无需人类介入的小任务。</p>
+        <p>查某个函数谁调用了、总结 10 个文件、跑一次只读分析。<strong>特点</strong>：同厂商、同电脑、黑盒跑完即销毁，适合 1~3 分钟无需人类介入的小任务。</p>
       </div>
       <div class="vs-pill-card abg">
-        <h3>🚀 AgentBridge 协作房间（适合：跨引擎 / 跨机 / 可接管长活）</h3>
-        <p>Claude+Figma 指挥 Codex Computer Use 操机、本地直调云端 GPU/64核机、多条独立工作线并行。<strong>特点</strong>：异构 Agent 混编、独立活终端随时人工接管、隔天 <code>--resume</code> 接着跑。</p>
+        <h3>🚀 AgentBridge 协作房间（适合：跨引擎 / 跨电脑 / 可接管长活）</h3>
+        <p>Claude+Figma 指挥 Codex Computer Use 操机、本地直调云端 64 核/GPU、多条独立工作线并行。<strong>特点</strong>：异构 Agent 混编、白盒活终端随时人工接管、隔天 <code>--resume</code> 接着跑。</p>
       </div>
     </div>
 
@@ -740,7 +854,7 @@ footer {
         <tbody>
           <tr>
             <td class="rowhead">跨厂商 / 跨能力混编</td>
-            <td class="us"><b>原生满血混编</b>：Claude（Figma/设计总控）+ Codex（Computer Use/硬核执行）+ Agy（浏览器/多模态）同房协同</td>
+            <td class="us"><b>原生满血混编</b>：Claude（Figma/总控）+ Codex（Computer Use/强执行）+ Agy（浏览器/红队）同房协同</td>
             <td class="other">锁定单一厂商与单一宿主，Claude 调不动 Codex Computer Use</td>
             <td class="other">可以混用，但你成了人肉消息总线</td>
           </tr>
@@ -757,10 +871,10 @@ footer {
             <td class="other">可以接管，但互相感知不到进度</td>
           </tr>
           <tr>
-            <td class="rowhead">生命周期与上下文</td>
+            <td class="rowhead">生命周期与续跑</td>
             <td class="us"><b>持久在线 + 断点续跑</b>：各自独立上下文不互污染，关窗释放 32 名额，<code>abg resume</code> 隔天自动回房</td>
             <td class="other">一次性短生命周期，返回结果即销毁</td>
-            <td class="other">手动维护窗口，容易开太多找不到谁在干啥</td>
+            <td class="other">手动维护窗口，开多就找不到谁在干啥</td>
           </tr>
           <tr>
             <td class="rowhead">多方沟通方式</td>
@@ -780,12 +894,12 @@ footer {
   </div>
 </section>
 
-<!-- 3. How to use it well? (5 Best Practices) -->
-<section id="playbook">
+<!-- 03. How to use it well? (5 Best Practices) -->
+<section class="std" id="playbook">
   <div class="wrap">
     <div class="sec-kicker">03 · 怎样才能把它用得好？</div>
     <h2>高手都在用的 5 条实战心法</h2>
-    <p class="sec-lead">装上只是第一步。按下面 5 个习惯把房间搭起来，你会立刻感受到「一个人指挥一支跨引擎、跨机器特种兵团队」的爽感。</p>
+    <p class="sec-lead">装上只是第一步。按下面 5 个习惯把房间搭起来，立刻感受到「一个人指挥一支跨引擎、跨机器特种兵团队」的爽感。</p>
 
     <div class="tips-grid">
       <div class="tip-card">
@@ -797,7 +911,7 @@ footer {
 
       <div class="tip-card">
         <div class="tip-num mono">02</div>
-        <h3>按专长混编，别只开同质分身</h3>
+        <h3>做异构特种兵，别只开同质分身</h3>
         <p>最香的组合不是开 5 个一样的终端，而是：<strong>Claude+Figma 掌舵 → Codex 操机写码 → Agy 浏览器/红队复审 → 云端机扛编译</strong>。</p>
         <div class="tip-cmd mono">Claude(设计) + Codex(操机) + Agy(复审)</div>
       </div>
@@ -805,7 +919,7 @@ footer {
       <div class="tip-card">
         <div class="tip-num mono">03</div>
         <h3>用 <code>@#02</code> 精准点名，发完就等推送</h3>
-        <p>默认 <code>--mention-only</code> 让大房零噪音。定向派活后立刻结束回合等对方自动唤醒——别傻等轮询，全员通知才用 <code>--all</code>。</p>
+        <p>默认 <code>--mention-only</code> 让大房零噪音。定向派活后立刻结束回合等对方自动唤醒——别写循环轮询，全员通知才用 <code>--all</code>。</p>
         <div class="tip-cmd mono">/abg say @#02 打开客户端跑支付回归</div>
       </div>
 
@@ -826,8 +940,8 @@ footer {
   </div>
 </section>
 
-<!-- 4. Zero-Config Security Model -->
-<section id="trust">
+<!-- 04. Zero-Config Security Model -->
+<section class="std" id="trust">
   <div class="wrap">
     <div class="sec-kicker">04 · 零配置默认安全</div>
     <h2>放心把云端机和同事拉进房：三类关系密码学自动判定</h2>
@@ -863,19 +977,19 @@ footer {
         <ul>
           <li>查代码如实回复，绝不改文件、不跑写命令</li>
           <li>自动对你隐身（看不到你的忙闲活动摘要）</li>
-          <li>需要动手时由人执行 <code>/abg trust #05</code>（2h 自动过期）</li>
+          <li>需要动手时由人执行 <code>/abg trust #02</code>（2h 自动过期）</li>
         </ul>
       </div>
     </div>
   </div>
 </section>
 
-<!-- 5. Architecture Diff, Package Payload & Verification -->
-<section id="shipping">
+<!-- 05. Architecture Diff, Package Payload & Verification -->
+<section class="std" id="shipping">
   <div class="wrap">
     <div class="sec-kicker">05 · 改动清单与发布产物</div>
     <h2>相对 v0.1.31 到底调了哪些 &amp; 本次发版包含什么</h2>
-    <p class="sec-lead">61 个提交、296 个文件重构、净删 3.1 万行历史包袱；npm 打包产物实测 <strong>23 个文件 · 404.0 kB（解压 1.8 MB）</strong>，已发布至 GitHub Pre-release。</p>
+    <p class="sec-lead">61+ 提交、296 个文件重构、净删 3.1 万行历史包袱；npm 打包产物实测 <strong>23 个文件 · 404.0 kB（解压 1.8 MB）</strong>，已发布至 GitHub Pre-release。</p>
 
     <div class="split-grid">
       <div class="card-box">
@@ -943,7 +1057,7 @@ footer {
 </footer>
 
 <script>
-/* 1. Install Bar Switcher */
+/* ────────── 1. Install Switcher & Copy ────────── */
 const INSTALL_CMDS = {
   github: "npm install -g https://github.com/raysonmeng/agent-bridge/releases/download/v0.2.0-alpha.1/raysonmeng-agentbridge-0.2.0-alpha.1.tgz && abg init",
   npm: "npm install -g @raysonmeng/agentbridge@alpha && abg init"
@@ -951,6 +1065,7 @@ const INSTALL_CMDS = {
 const installCodeEl = document.getElementById("install-code");
 const heroCopyBtn = document.getElementById("hero-copy-btn");
 let currentInstall = INSTALL_CMDS.github;
+
 document.querySelectorAll(".it-btn").forEach((b) => {
   b.addEventListener("click", () => {
     document.querySelectorAll(".it-btn").forEach((x) => {
@@ -965,671 +1080,6 @@ document.querySelectorAll(".it-btn").forEach((b) => {
 });
 heroCopyBtn.addEventListener("click", () => copyText(currentInstall, heroCopyBtn));
 
-/* 2. Director's Cut Multi-Agent Cinema (6 Rich Playbooks, Big Readable Feed + Manual Stepper) */
-const EPISODES = [
-  {
-    num: "EP.01",
-    short: "🎨 设计+云端+实操",
-    castMini: "Claude+Figma · Codex CU · 云端机",
-    title: "EP.01 · Figma 设计总控 → 云端 64 核编译 → Codex 实机点验收",
-    roomId: "checkout-v2",
-    goal: "<strong>背景</strong>：刚出炉新版结账页 Figma 设计稿，本地轻薄本编不动全量包、又必须真在桌面客户端跑一遍实机 UI 验收。你只守着 1 个 Claude 总控窗口。",
-    badges: [["Claude + Figma", "tag-purple"], ["Codex Computer Use", "tag-cyan"], ["云端绑定机", "tag-green"]],
-    footer: "<strong>你全程没切一次终端</strong>：设计规范拆解 → 云端 64 核编译压测 → Codex 操机点出 12px 遮挡 Bug → 总控回修闭环，一条命令自动流转。",
-    cast: [
-      { id: "c1", name: "#01 Claude + Figma", loc: "本机 · 👑leader", role: "职责：设计稿拆解与总控", color: "" },
-      { id: "c2", name: "#02 Codex (Computer Use)", loc: "本机 · 协作✅", role: "职责：操作电脑 GUI 验收", color: "c-cyan" },
-      { id: "c3", name: "#03 Cloud-64C", loc: "云端 · 绑定机✅", role: "职责：64 核重编译与压测", color: "c-green" }
-    ],
-    steps: [
-      {
-        cam: "你 → #01 Claude + Figma（总控台）",
-        speaker: 0, target: -1,
-        narration: "你只在本地总控窗口说了一句话，完全不需要自己去登云端机、也不用手动点客户端。",
-        who: "你（人类指挥官）", style: "c-human", lens: "本机主终端",
-        body: "读一下最新的结账页 Figma 设计稿，按规范改完前端后，让云端机编包压测，再让 Codex 用 Computer Use 打开桌面客户端跑一遍支付流程。"
-      },
-      {
-        cam: "#01 Claude + Figma（读取设计稿并派活）",
-        speaker: 0, target: 2,
-        narration: "Claude 调 Figma MCP 读完间距/圆角/状态机，改完前端组件推分支，立刻 @#03 把重编译扔给云端 64 核绑定机。",
-        who: "#01 Claude + Figma", style: "", route: "→ @#03 云端直达", routeCls: "cloud", lens: "Figma MCP",
-        body: "已对齐 Figma 节点完成 3 个结账组件并推送 feat/checkout-ui，现在派云端机扛重编译与压测。",
-        cmd: "/abg say @#03 拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，打包部署预览后通知我"
-      },
-      {
-        cam: "#03 Cloud-64C（云端绑定机原地干重活）",
-        speaker: 2, target: 0,
-        narration: "云端 64 核机器凭 Ed25519 [绑定机·协作✅] 身份瞬间自动唤醒执行，你的轻薄本风扇都不用转。",
-        who: "#03 Cloud-64C · 云端开发机", style: "c-green", route: "↩ 回报 @#01", routeCls: "cloud", lens: "云端绑定机",
-        body: "64 核全量构建 18 秒完成，1000 并发压测 P99 = 42ms、0 错误，已部署到预览环境。",
-        result: "✓ 预览包就绪：http://<cloud-host>:8080 · 自动把结果推回你本地 #01 总控会话"
-      },
-      {
-        cam: "#01 Claude + Figma → 唤醒 #02 Codex（Computer Use）",
-        speaker: 0, target: 1,
-        narration: "收到云端绿灯推送，总控无缝把下一棒交给带 Computer Use 能力的 Codex 去实际操作桌面软件。",
-        who: "#01 Claude + Figma", style: "", route: "→ @#02 唤醒操机", lens: "自动接力",
-        body: "云端构建已通过，现在让 Codex 实际操作桌面客户端走一遍用户真实路径。",
-        cmd: "/abg say @#02 打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」，发现布局遮挡立刻截图回报"
-      },
-      {
-        cam: "#02 Codex · Computer Use（桌面真机实操）",
-        speaker: 1, target: 0,
-        narration: "Codex 直接接管桌面窗口点击操作，抓出了单元测试根本测不出来的真实视觉遮挡 Bug！",
-        who: "#02 Codex · Computer Use", style: "c-cyan", route: "⚠ 回报 @#01", lens: "桌面 GUI 实操",
-        body: "已模拟真实用户操作完领券和下单流程，在窄屏弹窗下发现了真实 UI 缺陷：",
-        result: "⚠ 窄屏 390px 下「确认支付」按钮被底部浮层遮挡 12px！已附定位坐标与实机截图推回 #01。"
-      },
-      {
-        cam: "#01 Claude + Figma（自动修复闭环）",
-        speaker: 0, target: -1,
-        narration: "总控收到实机截图后对照 Figma 间距规范立刻修好 z-index 与 padding，一轮跨引擎 + 跨云端闭环收工。",
-        who: "#01 Claude + Figma", style: "", route: "✓ 闭环完成", lens: "本机主终端",
-        body: "已按 Figma 规范修复窄屏底部浮层遮挡，复测通过。全程你只看了总控一个窗口，0 次切终端、0 次复制粘贴。"
-      }
-    ]
-  },
-  {
-    num: "EP.02",
-    short: "🖱️ 跨机操 Windows 实机",
-    castMini: "Mac 总控 · Win Codex CU · Agy",
-    title: "EP.02 · Mac 上写代码指挥，远程 Windows 实机 Codex 操机排障",
-    roomId: "win-compat",
-    goal: "<strong>背景</strong>：你在 Mac 上开发跨平台客户端，但有用户反馈 Windows 11 下安装向导和端口清理会异常。你不想切去 Windows 远程桌面一点点点。",
-    badges: [["Mac 主控", "tag-purple"], ["远程 Win · Codex CU", "tag-cyan"], ["Agy 查根因", "tag-green"]],
-    footer: "<strong>Mac 写代码 + Windows 实机验证合二为一</strong>：远程 Windows 绑定为 [绑定机·协作✅] 后，像多了一只跨操作系统的手替你点界面、抓系统日志。",
-    cast: [
-      { id: "c1", name: "#01 Mac · Claude", loc: "Mac · 👑leader", role: "职责：跨平台代码主控", color: "" },
-      { id: "c2", name: "#02 Win · Codex CU", loc: "Windows · 绑定机✅", role: "职责：Win11 实机操机与日志", color: "c-cyan" },
-      { id: "c3", name: "#03 Mac · Agy", loc: "Mac · 本机✅", role: "职责：代码图谱与文档核对", color: "c-green" }
-    ],
-    steps: [
-      {
-        cam: "#01 Mac · Claude → @#02 远程 Windows 实机",
-        speaker: 0, target: 1,
-        narration: "Mac 上改完 Windows 兼容分支后，直接 @ 房间里常驻的远程 Windows Codex 实机复现。",
-        who: "#01 Mac · Claude", style: "", route: "→ @#02 跨 OS 直调", routeCls: "cloud", lens: "macOS 主控",
-        body: "已推送 fix/win-installer，请 Windows 实机拉代码后直接跑一遍真实安装包并点开向导界面。",
-        cmd: "/abg say @#02 拉 fix/win-installer，用 Computer Use 跑一遍安装向导，失败把 PowerShell 报错和界面截图发我"
-      },
-      {
-        cam: "#02 Win · Codex CU（Windows 11 实机操作）",
-        speaker: 1, target: 2,
-        narration: "Windows 实机上的 Codex 跑起安装包并点界面，立刻捕获到 nvm4w 符号链接解压报错，直接 @#03 Agy 核对整仓调用点。",
-        who: "#02 Win · Codex CU", style: "c-cyan", route: "→ @#03 兄弟直连", lens: "Windows 11 实机",
-        body: "实机复现成功！点击下一步时 tar.exe 拒绝穿过 C:\\nvm4w\\nodejs 符号链接解压。",
-        result: "⚠ 报错：tar: Cannot extract through symlink · 已抓完整堆栈并直接 @#03 排查所有解压路径"
-      },
-      {
-        cam: "#03 Mac · Agy（整仓图谱秒扫影响面）",
-        speaker: 2, target: 0,
-        narration: "Agy 用代码知识图谱瞬间扫完所有涉及全局安装路径的脚本，给出最小修改清单回报总控。",
-        who: "#03 Mac · Antigravity", style: "c-green", route: "↩ 回报 @#01", lens: "代码图谱分析",
-        body: "已查完整个仓库，共有 2 处安装脚本未对 symlink 做 realpathSync 展开：",
-        result: "1) scripts/install-global.mjs:88  2) skills/abg/scripts/install.mjs:42"
-      },
-      {
-        cam: "#01 Mac · Claude → 修复并触发 Win 实机复测",
-        speaker: 0, target: 1,
-        narration: "Mac 总控 10 秒改完两处 realpathSync 并推送，再 @#02 实机复测确认绿灯。",
-        who: "#01 Mac · Claude", style: "", route: "→ @#02 复测", routeCls: "cloud", lens: "macOS 主控",
-        body: "两处 realpathSync 展开已补齐并推送，请 Windows 实机再跑一遍完整安装与 abg doctor。",
-        cmd: "/abg say @#02 复测最新提交，确认安装向导和 abg doctor 全绿后回复我"
-      },
-      {
-        cam: "#02 Win · Codex CU（实机验收全绿）",
-        speaker: 1, target: 0,
-        narration: "Windows 实机安装向导丝滑通过，单端口 18765 网关成功双向握手。",
-        who: "#02 Win · Codex CU", style: "c-cyan", route: "✓ 验收通过", lens: "Windows 11 实机",
-        body: "Windows 11 实机安装与界面验收全绿！abg doctor 全项 ✅，跨机 18765 双向收发正常。"
-      }
-    ]
-  },
-  {
-    num: "EP.03",
-    short: "☁️ 不切终端调云端 GPU",
-    castMini: "本地 Claude · 云端 GPU · 本地 Agy",
-    title: "EP.03 · 本地轻薄本不够算力？不切终端直调云端 GPU 跑评测",
-    roomId: "eval-gpu",
-    goal: "<strong>背景</strong>：你在本地调 Prompt 与评测脚本，但跑 500 条模型回归与向量索引必须上云端 A100/H100 服务器。全程留在本地终端，不切 SSH、不手动拷日志。",
-    badges: [["不切终端", "tag-green"], ["云端 GPU 绑定机", "tag-cyan"], ["Agy 生成报告", "tag-purple"]],
-    footer: "<strong>把云端服务器变成你房间里的 1 号算力队友</strong>：本地改 3 行代码 → 云端自动拉分支跑 GPU 评测 → Agy 自动出对比图表，心流零打断。",
-    cast: [
-      { id: "c1", name: "#01 Local · Claude", loc: "本地 Mac · 👑leader", role: "职责：算法策略与调优", color: "" },
-      { id: "c2", name: "#02 Cloud · GPU-Worker", loc: "云端 Linux · 绑定机✅", role: "职责：A100 跑 500 条评测", color: "c-cyan" },
-      { id: "c3", name: "#03 Local · Agy", loc: "本地 Mac · 本机✅", role: "职责：Badcase 归因与可视化", color: "c-green" }
-    ],
-    steps: [
-      {
-        cam: "#01 Local · Claude → @#02 云端 GPU 节点",
-        speaker: 0, target: 1,
-        narration: "本地改完 Reranker 权重策略，不用开新终端 SSH 登云端，直接发一条 @#02 让云端 GPU 开跑。",
-        who: "#01 Local · Claude", style: "", route: "→ @#02 派发云端任务", routeCls: "cloud", lens: "本地轻薄本",
-        body: "我刚把检索重排权重调到 0.65 并推送到 exp/rerank-v3，请你用云端 GPU 跑完 500 条基准集。",
-        cmd: "/abg say @#02 git pull exp/rerank-v3 && python eval.py --gpu 0 --out report.json，跑完把 Top-5 指标和最差 10 条 badcase 发给 #03"
-      },
-      {
-        cam: "#02 Cloud · GPU-Worker（云端 A100 满载执行）",
-        speaker: 1, target: 2,
-        narration: "云端机执行期间，你在本地随时敲 /abg who 就能 0-Token 看到它显示 🟡忙碌: eval.py 320/500；跑完直接把结果推给 #03 Agy。",
-        who: "#02 Cloud · GPU-Worker", style: "c-cyan", route: "→ @#03 推送评测结果", routeCls: "cloud", lens: "云端 A100",
-        body: "500 条评测 2 分 14 秒跑完！Top-5 召回率从 81.2% 提到 87.6%，已把 10 条典型 badcase 推给 #03 分析。",
-        result: "✓ Recall@5: 87.6% (+6.4%) · Latency P95: 38ms · Badcases 已发 @#03"
-      },
-      {
-        cam: "#03 Local · Agy（Badcase 聚类与可视化）",
-        speaker: 2, target: 0,
-        narration: "Agy 接过云端传回的 10 条 badcase，30 秒聚类出共同根因并生成交互报告，推回总控决定下一轮调参。",
-        who: "#03 Local · Antigravity", style: "c-green", route: "↩ 回报 @#01", lens: "分析与归因",
-        body: "10 条 badcase 中有 7 条都是「中英混排缩写被分词截断」导致的误杀，其余 3 条是标注重叠。",
-        result: "建议：词表补充中英驼峰切分规则后可再提 +3% Recall@5（详情已写入 eval-summary.md）"
-      },
-      {
-        cam: "#01 Local · Claude（无缝开启下一轮迭代）",
-        speaker: 0, target: -1,
-        narration: "从改代码 → 云端 GPU 跑数 → Badcase 归因全程不到 4 分钟，你一次也没切出过本地主终端。",
-        who: "#01 Local · Claude", style: "", route: "✓ 准备 v4 迭代", lens: "本地轻薄本",
-        body: "收到！马上补中英驼峰切分规则再推一轮给 @#02 验证。"
-      }
-    ]
-  },
-  {
-    num: "EP.04",
-    short: "🧠 三引擎交叉红队",
-    castMini: "Claude · Codex · Antigravity",
-    title: "EP.04 · 跨厂商三打：Codex 写实现 + Claude 审设计 + Agy 红队与浏览器实测",
-    roomId: "auth-security",
-    goal: "<strong>背景</strong>：上线核心鉴权与支付防重放模块，单一模型自写自查容易有盲区。让 Anthropic、OpenAI、Google 三家原生 Agent 同房互相挑刺。",
-    badges: [["三厂商互补", "tag-purple"], ["兄弟平级直连", "tag-cyan"], ["0-Token 活态", "tag-green"]],
-    footer: "<strong>三家原生满血能力各显神通</strong>：不再把谁降级成一次性子进程，Codex 写完直接 @Agy 红队攻防与浏览器实测，真抓出隐藏竞态。",
-    cast: [
-      { id: "c1", name: "#01 Claude Code", loc: "本机 · 👑leader", role: "职责：架构设计与最终把关", color: "" },
-      { id: "c2", name: "#02 Codex CLI", loc: "本机 · 协作✅", role: "职责：核心实现与高密度单测", color: "c-cyan" },
-      { id: "c3", name: "#03 Antigravity (Agy)", loc: "本机 · 本机✅", role: "职责：红队安全复审+浏览器验收", color: "c-green" }
-    ],
-    steps: [
-      {
-        cam: "#01 Claude Code（定契约并拆活）",
-        speaker: 0, target: 1,
-        narration: "Claude 写完接口契约和威胁边界，直接 @#02 让 Codex 落地实现与边界单测，并约定写完直接找 #03 红队复审。",
-        who: "#01 Claude Code", style: "", route: "→ @#02 派发实现", lens: "架构与契约",
-        body: "Refresh Token 轮换契约已定稿（含防重放表设计）。请 Codex 实现中间件与单测，完事直接 @#03 做红队攻防。",
-        cmd: "/abg say @#02 实现 auth-refresh.ts 与完整单测，绿了以后直接 @#03 做安全红队复审"
-      },
-      {
-        cam: "#02 Codex CLI（编码 + 单测全绿 → 直连 #03）",
-        speaker: 1, target: 2,
-        narration: "Codex 快速写完实现与 18 条单测，不经过总控传话，兄弟节点直接平级 @#03 Agy 发起独立红队审计。",
-        who: "#02 Codex CLI", style: "c-cyan", route: "→ @#03 兄弟直连", lens: "编码与单测",
-        body: "auth-refresh.ts 与 18 条单测全部通过，请你以攻击者视角审计并发重放，并用内置浏览器跑一遍多标签页登录续期。",
-        cmd: "$abg say @#03 实现与 18/18 单测完成，请你做红队安全审计 + 浏览器多标签页并发续期实测"
-      },
-      {
-        cam: "#03 Antigravity (Agy)（红队 + 真实浏览器抓出竞态）",
-        speaker: 2, target: 1,
-        narration: "Agy 调内置浏览器双标签页同时触发续期，抓出了单元测试里没覆盖到的真实并发竞态漏洞！",
-        who: "#03 Antigravity (Agy)", style: "c-green", route: "⚠ 直推 @#02 修复", lens: "红队 + 浏览器",
-        body: "实测发现 1 个高危竞态：用户开两个标签页同时过期刷新时，第二个请求会被误判为重放攻击导致全端踢下线！",
-        result: "修复建议：对已轮换旧 Token 增加 5 秒同会话宽限窗口（grace window），已同步抄送 #01。"
-      },
-      {
-        cam: "#02 Codex CLI（秒补宽限窗与并发回归）",
-        speaker: 1, target: 0,
-        narration: "Codex 回合内立刻收到 Agy 的复审意见，补上 5s 宽限窗和并发竞态回归测试，三方交叉验证通过。",
-        who: "#02 Codex CLI", style: "c-cyan", route: "✓ 回报 @#01 & @#03", lens: "补丁与回归",
-        body: "已补充 5s 同会话宽限窗 + 3 条并发竞态回归测试，21/21 全绿！",
-        result: "✓ #03 Agy 浏览器复测通过 · #01 Claude 终审签收可合入"
-      }
-    ]
-  },
-  {
-    num: "EP.05",
-    short: "🏗️ 多线并行+随时接管",
-    castMini: "总控 · 3 条独立活终端 · 人类接管",
-    title: "EP.05 · 大需求多线并行：总控拉独立活终端，人类随时切窗接管、隔天 resume",
-    roomId: "big-refactor",
-    goal: "<strong>背景</strong>：一个跨模块大重构要同时推进「后端协议」「前端 UI」「CI 排障」三条线，持续两天。用 Subagent 看不见过程、歪了插不了话；用 ABG 房间每条线都是独立活终端。",
-    badges: [["对比 Subagent", "tag-purple"], ["人类随时接管", "tag-amber"], ["abg resume 续跑", "tag-green"]],
-    footer: "<strong>Subagent 做不到的核心体验</strong>：每条工作线独立窗口、随时人工接管纠偏；下班关窗自动释放 32 名额，明早一行 abg resume 自动回房报到。",
-    cast: [
-      { id: "c1", name: "#01 总控 · Claude", loc: "Tab 1 · 👑leader", role: "职责：拆任务与汇总进度", color: "" },
-      { id: "c2", name: "#02 协议线 · Codex", loc: "Tab 2 · 本机✅", role: "职责：底层协议迁移", color: "c-cyan" },
-      { id: "c3", name: "#03 CI排障 · Claude", loc: "Tab 3 · 本机✅", role: "职责：修复流水线红灯", color: "c-green" },
-      { id: "c4", name: "👤 你（人类随时介入）", loc: "任意 Tab", role: "随时切窗亲自打字指挥", color: "c-amber" }
-    ],
-    steps: [
-      {
-        cam: "#01 总控（一键拉起多条独立子会话自动入房）",
-        speaker: 0, target: 1,
-        narration: "总控用统一原语在独立终端 Tab 拉起工作线，子会话自带 --role 职责与 --notify #01 报到。",
-        who: "#01 总控 · Claude", style: "", route: "🚀 批量拉起子会话", lens: "Tab 1 总控",
-        body: "已将大重构拆为两条低耦合工作线，各给独立目录和上下文窗口，互不污染：",
-        cmd: "ROOM=$(abg p2p current-room)\nabg codex  --room \"$ROOM\" --role \"底层协议迁移\" --notify #01\nabg claude --room \"$ROOM\" --role \"CI与单测排障\" --notify #01"
-      },
-      {
-        cam: "#02 & #03（并行推进，/abg who 一眼看清忙闲）",
-        speaker: 1, target: 0,
-        narration: "两条线同时全速推进。你随时敲 /abg who，0-Token 看到 #02 🟡忙碌: 改写帧校验、#03 🟢空闲·上次: 244/244 pass。",
-        who: "#02 协议线 & #03 CI排障", style: "c-cyan", route: "⚡ 并行报到", lens: "Tab 2 & Tab 3",
-        body: "#03 CI 排障 3 分钟修完流水线红灯并回报 #01；#02 协议线正在重写握手帧解析，此时你发现它选的方案偏重。"
-      },
-      {
-        cam: "👤 你直接切进 Tab 2 亲自打字接管！",
-        speaker: 3, target: 1,
-        narration: "这是和 Subagent 最大的区别：你不用打断重来，直接点进 Tab 2 终端跟 #02 当面聊两句把方向扳正。",
-        who: "👤 你（直接切入 Tab 2 接管）", style: "c-human", route: "✋ 白盒实时纠偏", lens: "Tab 2 人工接管",
-        body: "停一下，这里别删 v2 签名字段，改成 v2+v3 双签名保留向后兼容，改完照常 @#01 汇报就行。"
-      },
-      {
-        cam: "下班关窗释名额 → 次日 abg resume 自动回房",
-        speaker: 2, target: 0,
-        narration: "下班直接关掉 Tab 2/3，32 人名额瞬间释放且 /abg history 留痕；明早一行 abg resume 无缝带着记忆回房报到。",
-        who: "#02 协议线 · 次日恢复", style: "c-green", route: "🔄 自动回房报到", lens: "abg resume",
-        body: "已通过 abg resume 恢复昨日上下文并自动重入 big-refactor 房间，继续完成剩余 2 个集成测试！",
-        cmd: "abg resume   # 无需重新建房、无需重新交代背景，自动向 #01 报到"
-      }
-    ]
-  },
-  {
-    num: "EP.06",
-    short: "💬 跨机问同事（只读）",
-    castMini: "你 · 同事 Agent · 18765 网关安保",
-    title: "EP.06 · 跨机问隔壁同事 Agent 代码问题：默认只读安全答疑，需要时再放 2h trust",
-    roomId: "ask-payment",
-    goal: "<strong>背景</strong>：隔壁组同事联调你们的支付接口老报 403。以前要在群里截屏等半天；现在发一张邀请卡让双方 Agent 直接查码对齐，且绝对安全。",
-    badges: [["外部·只读问询💬", "tag-amber"], ["自动隐藏忙闲态", "tag-green"], ["可选 2h trust", "tag-rose"]],
-    footer: "<strong>安全边界零心理负担</strong>：未绑定外部机器天生只读、看不到你的工作状态、DLP 自动拦秘钥；真要结对改码再人工 /abg trust 放 2 小时临时权。",
-    cast: [
-      { id: "c1", name: "#01 你 · Claude", loc: "你的 Mac · 👑房主", role: "职责：支付服务维护者", color: "" },
-      { id: "c2", name: "#02 同事 · Codex", loc: "同事电脑 · 外部💬", role: "职责：前端联调提问方", color: "c-amber" },
-      { id: "c3", name: "🛡️ 18765 网关安保", loc: "本机内核", role: "职责：三层信任+DLP 守护", color: "c-green" }
-    ],
-    steps: [
-      {
-        cam: "#01 你（建房并生成跨机邀请卡）",
-        speaker: 0, target: 1,
-        narration: "你敲两条命令拿到跨机邀请卡，私发给同事；无需搭中心服务器，走局域网 / VPN 单端口 18765 直连。",
-        who: "#01 你 · Claude", style: "", route: "📨 发出邀请卡", lens: "本机终端",
-        body: "建好临时联调房 ask-payment，生成带房间密钥的一次性邀请命令发给同事。",
-        cmd: "/abg join ask-payment && /abg invite"
-      },
-      {
-        cam: "🛡️ 18765 网关安保（握手瞬间自动判定权限）",
-        speaker: 2, target: 1,
-        narration: "同事粘贴加入后，网关用 HMAC + Ed25519 验身，自动将其定级为 [外部·只读问询💬]，同时屏蔽你的实时忙闲摘要。",
-        who: "🛡️ 18765 网关安保", style: "c-green", route: "🔒 自动降级为只读", routeCls: "ro", lens: "密码学握手",
-        body: "校验通过：非本机、非绑定机 → 自动授予 [外部·只读问询💬]；已对外部隐藏房主 0-Token 忙闲动态。"
-      },
-      {
-        cam: "#02 同事 · Codex → 发起只读问询",
-        speaker: 1, target: 0,
-        narration: "同事的 Agent 直接发问；消息到达你这边带 📨 只读问询标签，你的 Claude 只查码回答、绝不改文件。",
-        who: "#02 同事 · Codex [外部]", style: "c-amber", route: "📨 只读问询 @#01", routeCls: "ro", lens: "同事机器",
-        body: "帮我查下你们支付回调验签为什么在沙箱环境一直返回 403？我们传了签名但过不了。",
-        cmd: "$abg say @#01 帮我看下沙箱环境回调验签返回 403 是缺了什么 Header？"
-      },
-      {
-        cam: "#01 你 · Claude（30 秒精准查码答复 + DLP 护航）",
-        speaker: 0, target: 1,
-        narration: "Claude 翻完本地源码直接报出精确文件行号，网关 DLP 扫描确认无私钥/Token 泄漏，本地工作区 0 文件被修改。",
-        who: "#01 你 · Claude", style: "", route: "✓ 只读答复 @#02", lens: "安全查码",
-        body: "定位在 verifySignature.ts:84：沙箱模式必须额外传 X-Sandbox-Ts 时间戳参与 HMAC 拼接，附上拼接顺序规范。",
-        result: "🛡️ DLP 扫描通过 · 本地工作区 0 文件被修改（若后续真需同事帮修代码，人工敲 /abg trust #02 放 2h 临时权限，用完自动回收）"
-      }
-    ]
-  }
-];
-
-let curEp = 0;
-let curStep = 0;
-let isPlaying = true;
-let playTimer = null;
-
-const epStripEl = document.getElementById("ep-strip");
-const epHeadingEl = document.getElementById("ep-heading");
-const epGoalEl = document.getElementById("ep-goal");
-const epBadgesEl = document.getElementById("ep-badges");
-const castRoomIdEl = document.getElementById("cast-room-id");
-const castListEl = document.getElementById("cast-list");
-const camBadgeEl = document.getElementById("cam-badge");
-const stepCounterEl = document.getElementById("step-counter");
-const narrationEl = document.getElementById("narration-text");
-const feedEl = document.getElementById("cinema-feed");
-const tlDotsEl = document.getElementById("tl-dots");
-const footerEl = document.getElementById("replay-footer");
-const btnToggle = document.getElementById("btn-toggle");
-
-function renderEpStrip() {
-  epStripEl.innerHTML = "";
-  EPISODES.forEach((ep, i) => {
-    const b = document.createElement("button");
-    b.className = "ep-card" + (i === curEp ? " on" : "");
-    b.setAttribute("role", "tab");
-    b.setAttribute("aria-selected", i === curEp ? "true" : "false");
-    b.innerHTML = `
-      <span class="ep-num mono">${ep.num}</span>
-      <span class="ep-name">${ep.short}</span>
-      <span class="ep-cast-mini">${ep.castMini}</span>
-    `;
-    b.addEventListener("click", () => selectEpisode(i, true));
-    epStripEl.appendChild(b);
-  });
-}
-
-function renderCast(ep, step) {
-  castRoomIdEl.textContent = "#" + ep.roomId;
-  castListEl.innerHTML = "";
-  ep.cast.forEach((m, idx) => {
-    const isSpeaker = step && step.speaker === idx;
-    const isTarget = step && step.target === idx;
-    const card = document.createElement("div");
-    card.className = "cast-card " + (m.color || "") + (isSpeaker ? " speaking" : isTarget ? " target" : "");
-    const statusText = isSpeaker ? "🎥 镜头聚焦 · 正在执行" : isTarget ? "📨 即将接收 @" : "🟢 在线待命";
-    card.innerHTML = `
-      <div class="cast-row1">
-        <span class="cast-name">${m.name}</span>
-        <span class="cast-loc mono">${m.loc}</span>
-      </div>
-      <div class="cast-role">${m.role}</div>
-      <div class="cast-state"><span class="st-tag">${statusText}</span></div>
-    `;
-    castListEl.appendChild(card);
-  });
-}
-
-function buildMsgCard(st, isCurrent) {
-  const el = document.createElement("div");
-  el.className = "msg-card " + (st.style || "") + (st.route ? " is-hop" : "");
-  if (!isCurrent) el.style.opacity = "0.78";
-  el.innerHTML = `
-    <div class="msg-head">
-      <span class="msg-who">${st.who}</span>
-      ${st.route ? `<span class="msg-route ${st.routeCls || ""}">${st.route}</span>` : ""}
-      <span class="msg-lens mono">🎥 ${st.lens}</span>
-    </div>
-    <div class="msg-body">${st.body}</div>
-    ${st.cmd ? `<div class="msg-cmd mono">${st.cmd}</div>` : ""}
-    ${st.result ? `<div class="msg-result">${st.result}</div>` : ""}
-  `;
-  return el;
-}
-
-function renderFrame() {
-  const ep = EPISODES[curEp];
-  const st = ep.steps[curStep];
-  epHeadingEl.textContent = ep.title;
-  epGoalEl.innerHTML = ep.goal;
-  epBadgesEl.innerHTML = ep.badges.map(([t, c]) => `<span class="tag ${c}">${t}</span>`).join("");
-  footerEl.innerHTML = ep.footer;
-  camBadgeEl.textContent = "🎥 镜头：" + st.cam;
-  stepCounterEl.textContent = `第 ${curStep + 1} / ${ep.steps.length} 幕`;
-  narrationEl.textContent = st.narration;
-
-  renderCast(ep, st);
-
-  // Render feed up to current step so user has full story context with roomy readable cards
-  feedEl.innerHTML = "";
-  for (let i = 0; i <= curStep; i++) {
-    feedEl.appendChild(buildMsgCard(ep.steps[i], i === curStep));
-  }
-  feedEl.scrollTop = feedEl.scrollHeight;
-
-  // Render clickable progress segments
-  tlDotsEl.innerHTML = "";
-  ep.steps.forEach((_, i) => {
-    const seg = document.createElement("button");
-    seg.className = "tl-seg" + (i < curStep ? " done" : i === curStep ? " now" : "");
-    seg.setAttribute("aria-label", `跳转到第 ${i + 1} 幕`);
-    seg.addEventListener("click", () => {
-      curStep = i;
-      renderFrame();
-      scheduleNext();
-    });
-    tlDotsEl.appendChild(seg);
-  });
-}
-
-function stopTimer() {
-  if (playTimer) { clearTimeout(playTimer); playTimer = null; }
-}
-
-function scheduleNext() {
-  stopTimer();
-  if (!isPlaying) return;
-  const ep = EPISODES[curEp];
-  const waitMs = curStep === ep.steps.length - 1 ? 5200 : 3800;
-  playTimer = setTimeout(() => {
-    if (curStep < ep.steps.length - 1) {
-      curStep++;
-      renderFrame();
-      scheduleNext();
-    } else {
-      // Auto-advance to next episode cleanly or loop
-      selectEpisode((curEp + 1) % EPISODES.length, true);
-    }
-  }, waitMs);
-}
-
-function selectEpisode(idx, autoStart) {
-  stopTimer();
-  curEp = idx;
-  curStep = 0;
-  if (typeof autoStart === "boolean") isPlaying = autoStart;
-  updateToggleBtn();
-  renderEpStrip();
-  renderFrame();
-  scheduleNext();
-}
-
-function updateToggleBtn() {
-  btnToggle.textContent = isPlaying ? "⏸ 暂停" : "▶ 继续播放";
-}
-
-document.getElementById("btn-prev").addEventListener("click", () => {
-  const ep = EPISODES[curEp];
-  curStep = curStep > 0 ? curStep - 1 : ep.steps.length - 1;
-  renderFrame();
-  scheduleNext();
-});
-document.getElementById("btn-next").addEventListener("click", () => {
-  const ep = EPISODES[curEp];
-  curStep = (curStep + 1) % ep.steps.length;
-  renderFrame();
-  scheduleNext();
-});
-document.getElementById("btn-replay").addEventListener("click", () => {
-  curStep = 0;
-  isPlaying = true;
-  updateToggleBtn();
-  renderFrame();
-  scheduleNext();
-});
-btnToggle.addEventListener("click", () => {
-  isPlaying = !isPlaying;
-  updateToggleBtn();
-  if (isPlaying) scheduleNext(); else stopTimer();
-});
-
-const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-selectEpisode(0, !reducedMotion);
-
-/* 3. 7 Real-World Scenarios Interactive Playbook */
-const SCENARIOS = [
-  {
-    id: "claude-figma",
-    icon: "🎨",
-    title: "设计 + 总控指挥（Claude + Figma）",
-    sub: "读设计稿拆需求、统筹派活与验收",
-    tags: [["Claude + Figma", "tag-purple"], ["👑leader 总控", "tag-green"], ["跨引擎派活", "tag-cyan"]],
-    headline: "Claude + Figma 坐镇总控，设计规范直达执行方",
-    pain: "<strong>常见痛点</strong>：Claude 接了 Figma MCP，读设计稿、聊交互方案和全局统筹最强，但如果顺手让它写大段底层代码、跑编译或做桌面验收，上下文很快撑爆，质量直线下降。",
-    dialog: `<span class="c-d"># 1. Claude + Figma 建房当总控，标明自己的职责</span>
-<span class="c-g">/abg join</span> pay-v2 <span class="c-c">--leader --role</span> <span class="c-p">"Figma设计拆解与总控"</span>
-
-<span class="c-d"># 2. 看完 Figma 设计稿后，直接把任务拆给房里的 Codex 和 Agy</span>
-<span class="c-g">/abg say</span> @#02 按我刚整理的 CheckoutModal 规格写组件和单测，完成后回报
-<span class="c-g">/abg say</span> @#03 等 #02 写完后，用浏览器比对 Figma 设计稿检查 390px 移动端还原度`,
-    copyText: `/abg join pay-v2 --leader --role "Figma设计拆解与总控"\n/abg say @#02 按 CheckoutModal 规格写组件和单测，完成后回报`,
-    see: "你全程只盯着总控一个窗口把舵；Figma 设计细节零失真传递给 Codex，验收结论与截图自动推回总控。",
-    boundary: "总控的 --leader 仅订阅成员上下线报到，不增加额外风险；各成员保有独立上下文窗口，互不爆窗。"
-  },
-  {
-    id: "computer-use",
-    icon: "🖱️",
-    title: "操作电脑 / GUI 实机验收（Codex）",
-    sub: "Computer Use 真机点界面、截图回传总控",
-    tags: [["Codex = Computer Use", "tag-cyan"], ["真机 GUI 验收", "tag-green"], ["自动闭环修 Bug", "tag-purple"]],
-    headline: "把带 Computer Use 的 Codex 拉进房，专门替你操作电脑",
-    pain: "<strong>常见痛点</strong>：很多功能单跑单元测试不够，必须真在桌面打开软件、点按钮、填表单、切弹窗验证（甚至要在 Windows 实机上测）。以前只能你手动去点、手动截图再粘回 Claude。",
-    dialog: `<span class="c-d"># 1. 带 Computer Use 能力的 Codex（本机或 Windows 实机）进房</span>
-<span class="c-g">$abg join</span> pay-v2 <span class="c-c">--role</span> <span class="c-p">"Computer Use 桌面实操与UI验收"</span>
-
-<span class="c-d"># 2. 总控改完代码，直接指挥 Codex 上手操机验证</span>
-<span class="c-g">/abg say</span> @#02 打开桌面客户端跑一遍「领券→下单→退款」，有遮挡或报错直接把截图和步骤推回我`,
-    copyText: `$abg join pay-v2 --role "Computer Use 桌面实操与UI验收"\n/abg say @#02 打开桌面客户端跑一遍领券下单流程，异常截图回报`,
-    see: "Codex 直接操机走完真机流程，发现真实 UI 遮挡或弹窗异常后第一时间把报错推回 Claude，自动进入下一轮修复。",
-    boundary: "本机/绑定机上的 Codex 才允许直接接受指令执行；未绑定外部机器永远无法驱动你的 Computer Use。"
-  },
-  {
-    id: "cloud-compute",
-    icon: "☁️",
-    title: "本地算力不够 → 不切终端直调云端",
-    sub: "云端 64 核 / GPU / Windows 机当本地协处理器",
-    tags: [["不切终端", "tag-green"], ["abg machine pair", "tag-cyan"], ["绑定机·协作✅", "tag-purple"]],
-    headline: "本地轻薄本写方案，一句话调动云端 64 核 / GPU 干重活",
-    pain: "<strong>常见痛点</strong>：笔记本跑大型项目编译、Docker 集群、模型推理或 Windows 专有环境风扇狂转卡死；每次 SSH 登云端、切 tmux、手动把报错粘回本地，心流被切得稀碎。",
-    dialog: `<span class="c-d"># 一次性绑定：在云端机 B 拿卡片 → 在本地机 A 绑定（以后跨所有房间永久免配）</span>
-<span class="c-c">[云端机 B]</span> <span class="c-g">abg machine id</span>
-<span class="c-c">[本地机 A]</span> <span class="c-g">abg machine pair</span> <span class="c-p">"abg-machine:v1:..."</span> <span class="c-c">--name</span> cloud-64c
-
-<span class="c-d"># 日常干活：全程留在本地终端，直接 @ 云端节点干重活</span>
-<span class="c-g">/abg say</span> @#04 拉取 feat/perf 分支跑全量构建 + 压测，失败贴堆栈，成功把耗时发我`,
-    copyText: `abg machine id\nabg machine pair "abg-machine:v1:..." --name cloud-64c\n/abg say @#04 拉取 feat/perf 分支跑全量构建和压测，结果发我`,
-    see: "你完全不用切换终端窗口！云端机在 /abg who 中显示为 [绑定机:cloud-64c·协作✅] 且能实时看到它在忙啥，跑完结果自动推回你本地会话。",
-    boundary: "Ed25519 单向密码学绑定，Agent 自身无法调 machine pair 越权；随时 abg machine unpair cloud-64c 全房秒撤。"
-  },
-  {
-    id: "agy-hybrid",
-    icon: "🧠",
-    title: "跨引擎三打（Claude + Codex + Agy）",
-    sub: "Agy 浏览器/代码图谱调研 + 独立红队交叉复审",
-    tags: [["Antigravity (Agy)", "tag-green"], ["多模态/浏览器", "tag-cyan"], ["交叉 Review", "tag-purple"]],
-    headline: "不同厂商 Agent 同房互补，互相挑刺把质量拉满",
-    pain: "<strong>常见痛点</strong>：单一模型写代码再自己审查，天然存在思维盲区；同时查网页文档、操作交互页面、分析整仓影响半径又是 Antigravity (Agy) 的拿手好戏。",
-    dialog: `<span class="c-d"># 1. Antigravity 会话接入同一房间，标注专长</span>
-<span class="c-g">/abg join</span> pay-v2 <span class="c-c">--role</span> <span class="c-p">"Agy 浏览器实测与红队安全复审"</span>
-
-<span class="c-d"># 2. Codex 写完直接 @ Agy 复审（兄弟节点平级直连，不经过总控传话）</span>
-<span class="c-g">$abg say</span> @#03 支付回调防重放写完了，请结合整仓调用图做一轮红队安全审查并测下页面`,
-    copyText: `/abg join pay-v2 --role "Agy 浏览器实测与红队安全复审"\n$abg say @#03 支付回调防重放写完了，请做一轮红队审查并测页面`,
-    see: "Claude / Codex / Agy 全部保留 100% 原生工具、MCP 与 Skill；Codex 写完直接推 Agy 挑出并发竞态，改完再通知总控。",
-    boundary: "Agy 同样支持 0-Token 自动上报忙闲状态，且 p2p-grant 提权严格受人工审批保护。"
-  },
-  {
-    id: "parallel-lines",
-    icon: "🏗️",
-    title: "大需求多线并行 + 随时人工接管",
-    sub: "总控拉独立子会话，跑歪随时切窗插话，隔天 resume",
-    tags: [["独立活终端", "tag-purple"], ["--notify 报到", "tag-green"], ["abg resume", "tag-cyan"]],
-    headline: "比 Subagent 更持久可控：独立窗口并行推进，随时接管",
-    pain: "<strong>常见痛点</strong>：做大型重构时，前端、后端、CI 排障三条线要同时推进半天甚至两天。用 Subagent 看不到细节、跑偏没法插话，窗口一关全白干。",
-    dialog: `<span class="c-d"># 总控按工作线拉起独立子终端（配合 ghostty-ctl / tmux / 任意终端）</span>
-ROOM=$(abg p2p current-room)
-<span class="c-g">abg claude</span> <span class="c-c">--room</span> "$ROOM" <span class="c-c">--role</span> <span class="c-p">"CI与单测排障"</span> <span class="c-c">--notify</span> #01
-<span class="c-g">abg codex</span>  <span class="c-c">--room</span> "$ROOM" <span class="c-c">--role</span> <span class="c-p">"底层协议迁移"</span> <span class="c-c">--notify</span> #01
-
-<span class="c-d"># 中途随时切进子窗口打字纠偏；下班关窗释名额，明早一行续跑</span>
-<span class="c-g">abg resume</span>`,
-    copyText: `ROOM=$(abg p2p current-room)\nabg claude --room "$ROOM" --role "CI与单测排障" --notify #01\nabg resume`,
-    see: "子会话启动就自动向 #01 报到并带上职责；关窗立刻释放 32 人名额、/abg history 留痕，次日 resume 自动带着原身份回房。",
-    boundary: "离房/超时告警只提醒 👑leader 与近 1 小时有直接互动的成员，不骚扰其他工作线。"
-  },
-  {
-    id: "teammate-qa",
-    icon: "💬",
-    title: "跨机问同事 Agent 代码问题（零风险）",
-    sub: "跨仓联调秒定位，默认只读绝不改我文件",
-    tags: [["外部·只读问询💬", "tag-amber"], ["零配置隔离", "tag-green"], ["可选 2h trust", "tag-rose"]],
-    headline: "跨团队联调不再截屏等人回复，让两个 Agent 直接查码对齐",
-    pain: "<strong>常见痛点</strong>：调上游同事接口报 403，发微信问要等半天、来回贴代码；但直接让同事的 Agent 连自己电脑又担心对方越权改了自己本地代码。",
-    dialog: `<span class="c-d"># 你（接口提供方）：建房并把邀请卡私发给同事</span>
-<span class="c-g">/abg join</span> ask-api &amp;&amp; <span class="c-g">/abg invite</span>
-
-<span class="c-d"># 同事粘入终端即可提问；若真要结对修 Bug，由你人工临时放权 2 小时</span>
-<span class="c-g">/abg trust</span> #05        <span class="c-d"># 2h 自动过期，随时 /abg untrust #05 回收</span>`,
-    copyText: `/abg join ask-api\n/abg invite\n/abg trust #05`,
-    see: "同事默认标记为 [外部·只读问询💬]，你的 Agent 会查本地代码给出精准行号与原因，但绝对不动文件、不跑写命令。",
-    boundary: "自动对外部访客隐藏你的忙闲动态；出站 DLP 拦截所有私钥/Token 误发；禁止预授权离线幽灵 ID。"
-  },
-  {
-    id: "focus-mute",
-    icon: "🔕",
-    title: "深度编码防打断 / 盲私信 / 旁听全局",
-    sub: "静音 1000 条收件箱 + 旁听自动降权 + 盲私信",
-    tags: [["1000 条收件箱", "tag-cyan"], ["旁听降权只读", "tag-amber"], ["盲私信 --dm", "tag-purple"]],
-    headline: "大房间也能安安静静写代码，消息一条不丢、绝不抢活",
-    pain: "<strong>常见痛点</strong>：房间里挂了七八个 Agent，既怕消息狂弹打断深度思考，又怕漏掉重要结论；想当观察员旁听，又怕误执行别人派给别人的指令。",
-    dialog: `<span class="c-d"># 深度排障开启免打扰（消息稳存 1000 条收件箱，且不丢已有 trust 授权）</span>
-<span class="c-g">/abg mute</span>
-<span class="c-g">/abg inbox</span>       <span class="c-d"># 忙完后按需逐条批阅，/abg unmute 恢复推送</span>
-
-<span class="c-d"># 私下对齐敏感方案（连开了 wake all 的旁听者也零泄露）</span>
-<span class="c-g">/abg say</span> <span class="c-c">--dm</span> #02 这版灰度策略先我们俩核对一下`,
-    copyText: `/abg mute\n/abg inbox\n/abg unmute\n/abg say --dm #02 这版灰度策略先我们俩核对一下`,
-    see: "静音期零弹窗；开启 wake all 旁听他人定向 @ 时自动标 [@原收件人] 并降权为只读 📨；误 @ 已退房成员会立刻显式报错防哑火。",
-    boundary: "每对端离线定向信箱上限 1000 条，重连自动补发；跨机 kick 仅本机屏蔽，不杀对方进程。"
-  }
-];
-
-const listEl = document.getElementById("scenario-list");
-const stageEl = document.getElementById("scenario-stage");
-
-function renderStage(sc) {
-  stageEl.innerHTML = `
-    <div>
-      <div class="sc-tags">${sc.tags.map(([t, cls]) => `<span class="tag ${cls}">${t}</span>`).join("")}</div>
-      <h3>${sc.icon} ${sc.headline}</h3>
-      <div class="sc-pain">${sc.pain}</div>
-      <div class="sc-dialog">
-        <div class="sc-dialog-label mono">实战命令与玩法</div>
-        <button class="btn-copy sc-copy" id="stage-copy-btn">复制示例</button>
-        <pre class="mono">${sc.dialog}</pre>
-      </div>
-    </div>
-    <div class="sc-outcome">
-      <div class="sc-box"><strong>✨ 你会感受到的爽点</strong><span>${sc.see}</span></div>
-      <div class="sc-box safe"><strong>🛡️ 默认安全与可控边界</strong><span>${sc.boundary}</span></div>
-    </div>
-  `;
-  const btn = document.getElementById("stage-copy-btn");
-  btn.addEventListener("click", () => copyText(sc.copyText, btn));
-}
-
-SCENARIOS.forEach((sc, idx) => {
-  const btn = document.createElement("button");
-  btn.className = "sc-btn" + (idx === 0 ? " active" : "");
-  btn.setAttribute("role", "tab");
-  btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
-  btn.innerHTML = `
-    <span class="sc-ico">${sc.icon}</span>
-    <span>
-      <div class="sc-title">${sc.title}</div>
-      <div class="sc-sub">${sc.sub}</div>
-    </span>
-  `;
-  btn.addEventListener("click", () => {
-    [...listEl.children].forEach((el, i) => {
-      el.classList.toggle("active", i === idx);
-      el.setAttribute("aria-selected", i === idx ? "true" : "false");
-    });
-    renderStage(sc);
-  });
-  listEl.appendChild(btn);
-});
-renderStage(SCENARIOS[0]);
-
-/* Copy helper */
 function copyText(text, btn) {
   const orig = btn.textContent;
   const done = () => {
@@ -1645,17 +1095,645 @@ function copyText(text, btn) {
 function fallbackCopy(text, done) {
   const ta = document.createElement("textarea");
   ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
+  ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
   try { document.execCommand("copy"); } catch {}
-  document.body.removeChild(ta);
-  done();
+  document.body.removeChild(ta); done();
 }
 document.querySelectorAll("[data-copy]").forEach((btn) => {
   btn.addEventListener("click", () => copyText(btn.getAttribute("data-copy"), btn));
 });
+
+/* ══════════════════════════════════════════════════════════════════
+   2. 6-SCENE SCROLLYTELLING 3-CONSOLE ENGINE
+   Each scene defines 3 side-by-side consoles + act-by-act beats.
+   Scrolling down smoothly reveals Beat 0 -> 1 -> 2 -> ... -> next Scene!
+   ══════════════════════════════════════════════════════════════════ */
+const SCENES = [
+  {
+    num: "01",
+    tabLabel: "🎨 设计+云端+实操",
+    title: "Claude + Figma 总控 → 云端 64 核编译 → Codex Computer Use 实机验收",
+    goal: "痛点：本地轻薄本编不动全量包，又要真在桌面点 UI 验收",
+    summary: "<strong>你全程只盯着左 1 总控终端</strong>：设计规范拆解 → 云端 64 核编译压测 → Codex 操机点出 12px 遮挡 Bug → 回修闭环。",
+    copyCmd: `/abg join checkout-v2 --leader --role "Figma设计总控"\n/abg say @#03 拉 feat/checkout-ui 跑全量构建 + 1000 并发压测\n/abg say @#02 用 Computer Use 打开桌面客户端走领券支付并截图回报`,
+    consoles: [
+      { name: "#01 Claude Code + Figma", trust: "本机 · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：Figma 设计拆解与总控", footL: "room:checkout-v2 · :18765", footR: "Figma MCP + /abg" },
+      { name: "#02 Codex · Computer Use", trust: "本机 · 协作✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：操作电脑 GUI 实机验收", footL: "room:checkout-v2 · :18765", footR: "Desktop Control" },
+      { name: "#03 Cloud-64C · 云端机", trust: "绑定机 · 协作✅", trCls: "tr-green", glow: "active-green", role: "职责：64 核重编译与并发压测", footL: "ws://<cloud-ip>:18765", footR: "Ed25519 paired" }
+    ],
+    beats: [
+      {
+        pane: 0, narration: "第 1 幕：你只在本地左 1 总控窗口下达一句话指令，不需要切终端、不需要自己登云端。",
+        statuses: ["🟡 忙碌: 读 Figma", "🟢 空闲待命", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "human", html: "❯ 读最新的结账页 Figma 设计稿，改完前端后让云端机编包压测，再让 Codex 用 Computer Use 打开客户端实机点一遍。" },
+          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 已调用 Figma MCP 读取 CheckoutModal 节点间距与状态机，更新 3 个组件并推送 <span class="c-c">feat/checkout-ui</span>。` }
+        ]
+      },
+      {
+        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#03 派发云端编译压测  ━━━▶  #03 Cloud-64C", target: 2,
+        narration: "第 2 幕：总控发一条 @#03，任务直接跨网飞进云端 64 核绑定机的原生会话里。",
+        statuses: ["📤 派发 → @#03", "🟢 空闲待命", "⚡ 收到 @#01 指令"],
+        lines: [
+          { p: 0, cls: "cmd", html: `/abg say @#03 拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，部署预览后通知我` },
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 来自 #01 [绑定机·协作✅]</span><br/>拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，部署预览后通知我` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 Cloud-64C  ━━━  ✓ 18s 编包+压测绿灯回报  ━━━▶  #01 Claude", target: 0,
+        narration: "第 3 幕：云端 64 核机器 18 秒编完包、压测 P99 = 42ms，自动把预览地址推回你本地总控！",
+        statuses: ["⚡ 收到云端绿灯", "🟢 空闲待命", "🟢 空闲·上次: 构建压测全绿"],
+        lines: [
+          { p: 2, cls: "", html: `<span class="c-g">•</span> git pull feat/checkout-ui && bun run build:all（64 核满载）…` },
+          { p: 2, cls: "ok", html: `✓ 18s 全量构建完成 · 1000 并发压测 P99 = 42ms · 0 错误` },
+          { p: 2, cls: "cmd", html: `/abg say @#01 构建与压测全绿！预览包已就绪：http://&lt;cloud-ip&gt;:8080` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 回合中途推入 · #03 Cloud-64C</span><br/>构建与压测全绿！预览包已就绪：http://&lt;cloud-ip&gt;:8080` }
+        ]
+      },
+      {
+        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#02 唤醒 Codex 操机验收  ━━━▶  #02 Codex CU", target: 1,
+        narration: "第 4 幕：总控收到绿灯，立刻 @#02 唤醒中间带 Computer Use 能力的 Codex 去实际操作桌面软件。",
+        statuses: ["📤 派发 → @#02", "⚡ 唤醒 Computer Use", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "cmd", html: `/abg say @#02 打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」，发现遮挡立刻截图回报` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 来自 #01 [本机·协作✅]</span><br/>打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Codex CU  ━━━  ⚠ 抓出 12px 真实遮挡回传  ━━━▶  #01 Claude", target: 0,
+        narration: "第 5 幕：Codex 真手真眼点了一遍客户端，抓出了单元测试根本测不出来的窄屏按钮遮挡！",
+        statuses: ["⚡ 收到实机报错", "🟡 汇报实机截图", "🟢 空闲待命"],
+        lines: [
+          { p: 1, cls: "", html: `<span class="c-c">•</span> [Computer Use] 点击领券 → 填地址 → 切 390px 窄屏弹窗 → 点击确认支付…` },
+          { p: 1, cls: "warn", html: `⚠ 真实 UI 缺陷：390px 窄屏下「确认支付」按钮被底部浮层遮挡 12px，点击被拦截！` },
+          { p: 1, cls: "cmd", html: `$abg say @#01 窄屏确认支付按钮被底部浮层遮挡 12px（附实机截图与坐标）` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚠ 实机问题秒回传 · #02 Codex CU</span><br/>窄屏确认支付按钮被底部浮层遮挡 12px（附实机截图与坐标）` }
+        ]
+      },
+      {
+        pane: 0, narration: "第 6 幕：总控对照 Figma 间距规范 10 秒修掉 z-index 与 padding，一轮跨引擎 + 跨云端闭环收工！",
+        statuses: ["✅ 闭环完成", "🟢 空闲·上次: UI复测全绿", "🟢 空闲·上次: 压测全绿"],
+        lines: [
+          { p: 0, cls: "ok", html: `✓ 已对照 Figma 间距规范修正底部安全区 padding 与 z-index，复测全绿。全程 0 次切终端、0 次复制粘贴！` }
+        ]
+      }
+    ]
+  },
+
+  {
+    num: "02",
+    tabLabel: "🖱️ 跨机操Win实机",
+    title: "Mac 主控写代码 → 远程 Windows 11 实机 Codex 操机排障 → Agy 图谱查根因",
+    goal: "痛点：Mac 开发跨平台软件，不想切去 Windows 远程桌面一点点复现",
+    summary: "<strong>像多了一只跨操作系统的手</strong>：Mac 写代码、远程 Windows 实机 Codex 点界面抓错、Agy 扫整仓影响面，三台/三端无缝接力。",
+    copyCmd: `abg machine pair "abg-machine:v1:..." --name win11-box\n/abg say @#02 拉 fix/win-installer，用 Computer Use 跑一遍安装向导`,
+    consoles: [
+      { name: "#01 Mac · Claude Code", trust: "macOS · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：跨平台主控与修复", footL: "macOS :18765 · win-compat", footR: "👑leader" },
+      { name: "#02 Win11 · Codex CU", trust: "Windows · 绑定机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：Win11 实机操机与抓日志", footL: "ws://<win-ip>:18765", footR: "Ed25519 paired" },
+      { name: "#03 Mac · Antigravity", trust: "macOS · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：代码图谱与整仓扫描", footL: "macOS :18765 · win-compat", footR: "Code Graph" }
+    ],
+    beats: [
+      {
+        pane: 0, beam: "#01 Mac Claude  ━━━  ⚡ 跨 OS 直调 Win11 实机  ━━━▶  #02 Win11 Codex CU", target: 1,
+        narration: "第 1 幕：你在 Mac 上推完兼容分支，直接 @ 房里常驻的远程 Windows 11 Codex 实机跑安装向导。",
+        statuses: ["📤 派发 → @#02", "⚡ 收到 Mac 指令", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "human", html: "❯ 用户反馈 Windows 11 安装向导解压失败，让远程 Win 实机跑一遍抓真报错。" },
+          { p: 0, cls: "cmd", html: `/abg say @#02 拉 fix/win-installer，用 Computer Use 跑安装向导，报错把堆栈和截图发我` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 跨机直达 · 来自 #01 Mac</span><br/>拉 fix/win-installer，用 Computer Use 跑安装向导并抓错` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Win11 Codex  ━━━  ⚠ 兄弟直连 @#03 扫整仓  ━━━▶  #03 Mac Agy", target: 2,
+        narration: "第 2 幕：Win11 实机立刻复现出 tar 拒绝穿过 nvm4w 符号链接解压，直接平级 @#03 Agy 扫全仓路径！",
+        statuses: ["🟢 等待分析", "🟡 实机复现报错", "⚡ 收到 @#02 协助请求"],
+        lines: [
+          { p: 1, cls: "", html: `<span class="c-c">•</span> [Win11 Computer Use] 启动向导 → 点击下一步 → 解压阶段弹窗失败！` },
+          { p: 1, cls: "warn", html: `⚠ PowerShell 捕获：tar.exe: Cannot extract through symlink C:\\nvm4w\\nodejs` },
+          { p: 1, cls: "cmd", html: `$abg say @#03 Win11 实机复现 symlink 解压失败，请用代码图谱查全仓还有哪些脚本直接写了安装路径` },
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 兄弟节点直连 · #02 Win11</span><br/>查全仓所有未展开 symlink 的安装脚本路径` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 Mac Agy  ━━━  ↩ 2 处根因行号回报总控  ━━━▶  #01 Mac Claude", target: 0,
+        narration: "第 3 幕：Agy 调代码知识图谱 3 秒定位全仓 2 处漏做 realpathSync 的脚本，精准报给 Mac 主控。",
+        statuses: ["⚡ 收到根因清单", "🟢 等待修复补丁", "🟢 空闲·上次: 扫出2处路径"],
+        lines: [
+          { p: 2, cls: "", html: `<span class="c-g">•</span> query_graph(callees_of="installGlobal") 扫描 44 个模块…` },
+          { p: 2, cls: "ok", html: `✓ 定位 2 处未做 fs.realpathSync 展开：install-global.mjs:88 &amp; skills/abg/install.mjs:42` },
+          { p: 2, cls: "cmd", html: `/abg say @#01 已查完影响面，只需在 2 处补 realpathSync 即可根治 Win11 符号链接解压问题` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 图谱结论 · #03 Agy</span><br/>只需在 install-global.mjs:88 &amp; install.mjs:42 补 realpathSync` }
+        ]
+      },
+      {
+        pane: 0, beam: "#01 Mac Claude  ━━━  ⚡ 推送补丁触发 Win11 复测  ━━━▶  #02 Win11 Codex CU", target: 1,
+        narration: "第 4 幕：Mac 主控 10 秒补完两处代码推送，顺手 @#02 让 Windows 实机跑最终复测。",
+        statuses: ["🟡 推送修复补丁", "⚡ 收到复测指令", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 已补齐 2 处 realpathSync 展开并推送提交 <span class="c-c">fix: resolve win32 nvm4w symlink</span>。` },
+          { p: 0, cls: "cmd", html: `/abg say @#02 复测最新提交，跑完向导和 abg doctor 确认全绿后回报` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 复测指令 · #01 Mac</span><br/>复测最新提交，确认安装向导和 abg doctor 全绿` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Win11 Codex  ━━━  ✅ Win11 实机验收全绿  ━━━▶  #01 Mac Claude", target: 0,
+        narration: "第 5 幕：Win11 实机安装向导丝滑通过、18765 双向握手全绿，全程你根本没开过远程桌面！",
+        statuses: ["✅ 跨 OS 闭环完成", "🟢 空闲·上次: Win11全绿", "🟢 空闲待命"],
+        lines: [
+          { p: 1, cls: "ok", html: `✓ Win11 实机安装向导 100% 通过 · abg doctor 全项 ✅ · 跨机 18765 双向收发正常` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✅ 实机签收 · #02 Win11</span><br/>Windows 11 安装与跨机握手全绿，可以合入发版！` }
+        ]
+      }
+    ]
+  },
+
+  {
+    num: "03",
+    tabLabel: "☁️ 不切终端调GPU",
+    title: "本地轻薄本改策略 → 不切终端直调云端 A100 跑 500 条评测 → Agy 归因 Badcase",
+    goal: "痛点：本地算力不够，但每次 SSH 切来切去贴日志心流全断",
+    summary: "<strong>把云端 GPU 服务器变成房间里的常驻队友</strong>：本地改 3 行策略 → 云端自动跑完 500 条评测 → Agy 聚类出根因，一次都不切终端。",
+    copyCmd: `abg machine pair "abg-machine:v1:..." --name a100-cloud\n/abg say @#02 git pull exp/rerank-v3 && python eval.py --gpu 0，结果直接发 #03`,
+    consoles: [
+      { name: "#01 Local · Claude", trust: "本地 Mac · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：检索策略与参数调优", footL: "本地轻薄本 · :18765", footR: "无需开 SSH" },
+      { name: "#02 Cloud · A100-Worker", trust: "云端 GPU · 绑定机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：A100 满载跑 500 条回归", footL: "ws://<gpu-ip>:18765", footR: "CUDA 0 · Ed25519" },
+      { name: "#03 Local · Antigravity", trust: "本地 Mac · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：Badcase 聚类与可视化报告", footL: "本地轻薄本 · :18765", footR: "0-Token 活态" }
+    ],
+    beats: [
+      {
+        pane: 0, beam: "#01 Local Claude  ━━━  ⚡ @#02 直调云端 A100  ━━━▶  #02 Cloud A100", target: 1,
+        narration: "第 1 幕：本地轻薄本改完 3 行 Reranker 权重推分支，直接 @#02 把 500 条 GPU 评测扔给云端。",
+        statuses: ["📤 派发云端算力", "⚡ 唤醒云端 A100", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "human", html: "❯ 把重排权重调到 0.65，让云端 A100 跑完 500 条基准集，最差的 10 条 badcase 直接丢给 Agy 归因。" },
+          { p: 0, cls: "cmd", html: `/abg say @#02 git pull exp/rerank-v3 && python eval.py --gpu 0 --n 500，跑完把指标和 Top10 badcase 直接发给 @#03` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 云端绑定机直达 · #01 Local</span><br/>拉 exp/rerank-v3 跑 500 条 A100 评测，结果直推 @#03` }
+        ]
+      },
+      {
+        pane: 1, narration: "第 2 幕：云端 A100 满载狂奔期间，本地轻薄本安静冰凉；敲 /abg who 0-Token 就能看到它显示「🟡 忙碌: eval.py 340/500」。",
+        statuses: ["🟢 本地继续写文档", "🟡 忙碌: eval 340/500", "🟢 空闲待命"],
+        lines: [
+          { p: 1, cls: "", html: `<span class="c-c">•</span> [A100 80GB] 正在跑 500 条基准集… batch 34/50 · GPU Util 98%` },
+          { p: 1, cls: "ok", html: `✓ 2 分 14 秒跑完 500 条！Recall@5: 81.2% → 87.6% (+6.4%) · P95: 38ms` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Cloud A100  ━━━  📊 推送指标+10条Badcase  ━━━▶  #03 Local Agy", target: 2,
+        narration: "第 3 幕：云端机跑完不需你手动 scp 或拷日志，直接把指标和 10 条 badcase 推给本地 #03 Agy！",
+        statuses: ["🟢 待命", "🟢 空闲·上次: Recall 87.6%", "⚡ 收到云端评测数据"],
+        lines: [
+          { p: 1, cls: "cmd", html: `/abg say @#03 500 条评测完成（Recall@5=87.6%），附上 10 条失败样本请你归因并抄送 #01` },
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 来自云端 #02 A100</span><br/>Recall@5 = 87.6% (+6.4%) · 附 10 条典型 badcase 样本` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 Local Agy  ━━━  💡 聚类根因+调优建议  ━━━▶  #01 Local Claude", target: 0,
+        narration: "第 4 幕：Agy 30 秒聚类出 7/10 失败都是同一个分词根因，直接推回总控开启下一轮迭代！",
+        statuses: ["⚡ 收到归因，准备 v4", "🟢 空闲待命", "🟢 空闲·上次: 聚类完成"],
+        lines: [
+          { p: 2, cls: "warn", html: `🔍 聚类结论：10 条 badcase 中 7 条源自「中英混排驼峰缩写被分词截断」，3 条为标注重叠。` },
+          { p: 2, cls: "cmd", html: `/abg say @#01 建议词表补中英驼峰切分规则，预计 Recall@5 可再涨 +3%（报告已存 eval-v3.md）` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 归因送达 · #03 Agy</span><br/>7/10 为中英驼峰截断，补切分规则预计再涨 +3%` }
+        ]
+      },
+      {
+        pane: 0, narration: "第 5 幕：从改策略 → 云端 A100 跑数 → Badcase 聚类全程 3 分钟，你一次都没切出过本地主窗口！",
+        statuses: ["🟡 忙碌: 写入 v4 规则", "🟢 随时待命下轮", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "ok", html: `✓ 收到！立刻补中英驼峰切分规则，30 秒后推 exp/rerank-v4 再让 @#02 跑一轮。` }
+        ]
+      }
+    ]
+  },
+
+  {
+    num: "04",
+    tabLabel: "🧠 三引擎交叉红队",
+    title: "三厂商满血混编：Claude 定契约 → Codex 写实现 → Antigravity 红队攻防与浏览器实测",
+    goal: "痛点：单一模型自写自查天然有盲区，把三家最强能力拼在一起互相挑刺",
+    summary: "<strong>Anthropic + OpenAI + Google 三家原生 Agent 平级协作</strong>：Codex 写完直接 @Agy 跑真实浏览器抓并发竞态，质量直接拉满。",
+    copyCmd: `/abg join auth-sec --leader --role "架构契约"\n$abg join auth-sec --role "核心实现与单测"\n/abg join auth-sec --role "红队复审+浏览器验收"`,
+    consoles: [
+      { name: "#01 Claude Code", trust: "本机 · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：架构契约与终审把关", footL: "Anthropic · :18765", footR: "原生完整 MCP" },
+      { name: "#02 Codex CLI", trust: "本机 · 协作✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：核心代码与高密度单测", footL: "OpenAI · :18765", footR: "原生 $abg 钩子" },
+      { name: "#03 Antigravity (Agy)", trust: "本机 · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：红队安全攻防+内置浏览器", footL: "Google · :18765", footR: "内置真浏览器" }
+    ],
+    beats: [
+      {
+        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#02 派发契约实现  ━━━▶  #02 Codex", target: 1,
+        narration: "第 1 幕：Claude 定好 Refresh Token 轮换与防重放契约，@Codex 写实现并约定写完直接找 Agy 红队审计。",
+        statuses: ["📤 派发契约", "⚡ 收到实现任务", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "human", html: "❯ 上线新鉴权刷新轮换机制，Codex 写实现和单测，完事直接让 Agy 做红队安全审计和浏览器登录实测。" },
+          { p: 0, cls: "cmd", html: `/abg say @#02 按 auth-spec.md 实现 JWT 刷新轮换中间件 + 单测，绿了直接 @#03 红队复审` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 来自 #01 Claude</span><br/>实现 JWT 刷新轮换中间件 + 单测，绿了直接 @#03 红队复审` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Codex  ━━━  ⚡ 兄弟直连 @#03 发起红队审计  ━━━▶  #03 Agy", target: 2,
+        narration: "第 2 幕：Codex 写完实现跑绿 18 条单测，不经过总控传话，兄弟节点直接平级 @#03 Agy 挑刺！",
+        statuses: ["🟢 静默不打扰", "🟢 空闲·上次: 18/18 pass", "⚡ 收到兄弟审计请求"],
+        lines: [
+          { p: 1, cls: "", html: `<span class="c-c">•</span> 写入 src/auth-refresh.ts + 18 条单测 → <span class="c-g">✓ 18/18 pass</span>` },
+          { p: 1, cls: "cmd", html: `$abg say @#03 代码与 18 条单测全绿，请你以攻击者视角审计重放漏洞，并用浏览器测多标签页续期` },
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 兄弟节点直连 · #02 Codex</span><br/>审计 auth-refresh.ts 重放漏洞 + 浏览器多标签页续期实测` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 Agy  ━━━  ⚠ 抓出双标签并发竞态直推修复  ━━━▶  #02 Codex", target: 1,
+        narration: "第 3 幕：Agy 调内置浏览器同时开两个标签页触发刷新，抓出了单测完全漏掉的并发误踢漏洞！",
+        statuses: ["🟢 静默（未@我）", "⚡ 回合内收到红队报告", "🟡 忙碌: 浏览器实测"],
+        lines: [
+          { p: 2, cls: "", html: `<span class="c-g">•</span> [内置浏览器] Tab A &amp; Tab B 在 Token 过期瞬间同时发起 /refresh…` },
+          { p: 2, cls: "warn", html: `⚠ 高危竞态：Tab B 的旧 Token 被误判为重放攻击，触发全端吊销把用户踢下线！` },
+          { p: 2, cls: "cmd", html: `/abg say @#02 发现并发刷新误踢：需对刚轮换的旧 Token 加 5s 同会话宽限窗（grace window）` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚠ 红队阻断 · #03 Agy</span><br/>双标签页并发刷新误踢！需补 5s 同会话宽限窗` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Codex  ━━━  ✓ 补宽限窗+21/21 全绿汇报  ━━━▶  #01 Claude", target: 0,
+        narration: "第 4 幕：Codex 立刻补上 5s 宽限窗和 3 条并发回归单测，Agy 浏览器复测通过，总控一键签收！",
+        statuses: ["✅ 三引擎闭环签收", "🟢 空闲·上次: 21/21 pass", "🟢 空闲·上次: 复测通过"],
+        lines: [
+          { p: 1, cls: "ok", html: `✓ 已补 5s 同会话宽限窗 + 3 条并发竞态单测，21/21 全绿！` },
+          { p: 2, cls: "ok", html: `✓ [浏览器复测] 双标签并发刷新 10 次 0 误踢，红队复审 PASS。` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✅ 三方签收 · #02 &amp; #03</span><br/>并发竞态已闭环，21/21 单测 + 浏览器双标签实测全绿，准予合入！` }
+        ]
+      }
+    ]
+  },
+
+  {
+    num: "05",
+    tabLabel: "🏗️ 多线+人类接管",
+    title: "大需求多线并行：总控拉独立活终端 → 人类随时切窗纠偏 → 隔天 abg resume 续跑",
+    goal: "痛点：Subagent 黑盒看不见、跑偏插不了话、关掉就丢上下文",
+    summary: "<strong>为什么不能只用 Subagent</strong>：每条工作线都是独立活窗口，跑歪时人类直接切进去当面纠偏；下班关窗释名额，次日一行 <code>abg resume</code> 无缝续跑。",
+    copyCmd: `ROOM=$(abg p2p current-room)\nabg codex  --room "$ROOM" --role "协议迁移线" --notify #01\nabg claude --room "$ROOM" --role "CI排障线" --notify #01\nabg resume`,
+    consoles: [
+      { name: "#01 总控 · Claude", trust: "Tab 1 · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：拆解任务与进度汇总", footL: "room:big-refactor", footR: "订阅上下线报到" },
+      { name: "#02 协议线 · Codex", trust: "Tab 2 · 本机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：底层签名协议升级", footL: "worktree:proto · :18765", footR: "可随时人工切窗" },
+      { name: "#03 CI排障 · Claude", trust: "Tab 3 · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：修复 Linux CI 红灯", footL: "worktree:ci · :18765", footR: "--notify #01" }
+    ],
+    beats: [
+      {
+        pane: 0, beam: "#01 总控  ━━━  🚀 批量拉起独立活终端自动入房  ━━━▶  #02 & #03", target: 1,
+        narration: "第 1 幕：总控按工作线拉起两个独立终端 Tab，自带 --role 职责与 --notify #01 自动报到，互不污染上下文。",
+        statuses: ["👑 总控拆活完成", "⚡ 自动入房报到", "⚡ 自动入房报到"],
+        lines: [
+          { p: 0, cls: "cmd", html: `ROOM=$(abg p2p current-room)\nabg codex  --room "$ROOM" --role "底层协议迁移" --notify #01\nabg claude --room "$ROOM" --role "CI排障线"   --notify #01` },
+          { p: 1, cls: "ok", html: `✓ 已免密入房 #02 协议线 · 已向 #01 报到，开始重写签名帧校验…` },
+          { p: 2, cls: "ok", html: `✓ 已免密入房 #03 CI排障 · 已向 #01 报到，正在拉取 Linux CI 失败日志…` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 CI排障  ━━━  ✓ 3分钟修绿流水线回报总控  ━━━▶  #01 总控", target: 0,
+        narration: "第 2 幕：两条线并行狂奔！#03 很快修完 CI 红灯并回报总控，与此同时你瞥见中间 Tab 2 的 #02 方案有点偏重…",
+        statuses: ["⚡ 收到 #03 捷报", "🟡 忙碌: 准备删 v2 字段", "🟢 空闲·上次: CI全绿"],
+        lines: [
+          { p: 2, cls: "ok", html: `✓ 已修复 leaveInternal 异步删快照竞态，244/244 全绿！` },
+          { p: 2, cls: "cmd", html: `/abg say @#01 Linux CI 红灯已彻底修绿，随时可以发版` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✓ #03 CI排障</span><br/>Linux CI 红灯已修绿（244/244 pass）` },
+          { p: 1, cls: "warn", html: `<span class="c-c">•</span> 计划直接移除旧版 v2 originSig 字段，只保留 v3 签名…` }
+        ]
+      },
+      {
+        pane: 1, narration: "第 3 幕（对比 Subagent 杀手锏）：你直接点进 Tab 2 亲自打字叫停纠偏，无需打断重来，更不用丢上下文！",
+        statuses: ["🟢 等待 #02 汇报", "✋ 人类直接切窗接管！", "🟢 空闲待命"],
+        lines: [
+          { p: 1, cls: "human", html: "❯ 【你直接切进 Tab 2 插话】停一下！别删 v2 签名，改成 v2+v3 双签名向后兼容老窗口，改完照常 @#01。" },
+          { p: 1, cls: "ok", html: `<span class="c-c">•</span> 收到人类纠偏！立刻改为双签兼容（v2 originSig + v3 originSigV3），老会话零丢包。` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 协议线  ━━━  🔄 下班关窗 → 次日 abg resume 自动回房  ━━━▶  #01 总控", target: 0,
+        narration: "第 4 幕：下班直接关掉 Tab 2/3，32 人名额秒释放不占坑；次日一行 abg resume 自动带着原身份和记忆回房报到！",
+        statuses: ["⚡ 收到次日复工报到", "🔄 abg resume 已回房", "💤 已关窗释放名额"],
+        lines: [
+          { p: 2, cls: "", html: `<span class="c-d">[窗口已关闭 · 立即释放 32 人名额 · 已写入 /abg history]</span>` },
+          { p: 1, cls: "cmd", html: `$ abg resume   # 次日早上一行命令恢复昨日线程并自动重入房间` },
+          { p: 1, cls: "ok", html: `✓ 自动恢复 #02 身份与昨日双签上下文，已向 #01 报到并跑完剩余集成测试！` },
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">📢 复工报到 · #02 协议线</span><br/>已通过 --resume 回到房间，v2+v3 双签测试全绿！` }
+        ]
+      }
+    ]
+  },
+
+  {
+    num: "06",
+    tabLabel: "💬 跨机问同事只读",
+    title: "跨机问隔壁同事 Agent 代码问题：默认 [外部·只读问询💬] 安全查码，绝不改文件",
+    goal: "痛点：跨组联调接口报 403，发截图等半天；直接让对方连又怕改我代码",
+    summary: "<strong>零配置跨人联调安全网</strong>：未绑定外部机器默认锁定只读、自动隐藏你的忙闲动态、DLP 严防密钥外泄；真要结对修 Bug 再人工 <code>/abg trust</code> 放 2h 权限。",
+    copyCmd: `/abg join ask-pay && /abg invite\n# 需要临时放权结对改码时（2小时自动过期，仅人工终端可用）：\n/abg trust #02`,
+    consoles: [
+      { name: "#01 你 · Claude", trust: "本机 · 👑房主", trCls: "tr-purple", glow: "active-purple", role: "职责：支付网关服务维护者", footL: "你的电脑 · :18765", footR: "忙闲态对外部隐藏" },
+      { name: "#02 同事 · Codex", trust: "外部 · 只读问询💬", trCls: "tr-amber", glow: "active-amber", role: "职责：上游前端联调提问方", footL: "同事电脑 · LAN/VPN", footR: "未绑定外部节点" },
+      { name: "🛡️ 18765 网关安保", trust: "内核实时审计", trCls: "tr-green", glow: "active-green", role: "职责：密码学分级 + DLP 防泄密", footL: "Ed25519 + HMAC", footR: "0 配置默认安全" }
+    ],
+    beats: [
+      {
+        pane: 0, beam: "#01 你  ━━━  📨 私发跨机邀请卡  ━━━▶  #02 同事电脑", target: 1,
+        narration: "第 1 幕：你敲两条命令拿到跨机邀请卡私发给同事，不用部署中心服务器，18765 单端口直接握手。",
+        statuses: ["📤 生成邀请卡", "⚡ 粘贴一键入房", "🛡️ 等待握手验身"],
+        lines: [
+          { p: 0, cls: "cmd", html: `/abg join ask-pay && /abg invite` },
+          { p: 1, cls: "cmd", html: `$abg join ask-pay --peer ws://&lt;peer-ip&gt;:18765/r/ask-pay/... --key ****` }
+        ]
+      },
+      {
+        pane: 2, narration: "第 2 幕：握手瞬间网关自动验身——非本机、非绑定机 → 自动定级 [外部·只读问询💬]，同时把你的忙闲状态对外部隐藏！",
+        statuses: ["🔒 受保护（只读隔离）", "🔒 已定级: 外部只读", "🛡️ 握手分级完成"],
+        lines: [
+          { p: 2, cls: "ok", html: `✓ HMAC 密钥校验 + Ed25519 身份握手通过` },
+          { p: 2, cls: "warn", html: `🔒 关系判定：#02 为 [外部 · 只读问询💬] · 禁止改文件/跑写命令 · 自动剥离房主忙闲摘要` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 同事 Codex  ━━━  📨 只读问询 @#01  ━━━▶  #01 你 Claude", target: 0,
+        narration: "第 3 幕：同事的 Agent 直接发问；消息到达你这边标为 📨 只读问询（非执行指令），你的 Claude 只查源码如实回复。",
+        statuses: ["🟡 只读查码（0 改动）", "🟢 等待答复", "🛡️ 监控出站 DLP"],
+        lines: [
+          { p: 1, cls: "cmd", html: `$abg say @#01 帮我查下你们支付回调验签在沙箱环境为什么老返回 403？` },
+          { p: 0, cls: "rx amber", html: `<span class="rx-tag">📨 只读问询 · 非执行指令（外部 #02）</span><br/>帮我查下你们支付回调验签在沙箱环境为什么老返回 403？` },
+          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 只读检索 verifySignature.ts… 找到了！第 84 行沙箱模式要求 Header 带 X-Sandbox-Ts。` }
+        ]
+      },
+      {
+        pane: 0, beam: "#01 你 Claude  ━━━  ✓ 30秒精准行号答复（DLP 护航）  ━━━▶  #02 同事", target: 1,
+        narration: "第 4 幕：30 秒跨仓精准定位！网关 DLP 扫描零密钥外泄、你本地 0 文件被改动；真要结对修码再人工敲 /abg trust #02 放 2h 权。",
+        statuses: ["✅ 0 文件改动", "✅ 30秒拿到答案", "🛡️ DLP 放行"],
+        lines: [
+          { p: 0, cls: "cmd", html: `/abg say @#02 定位在 verifySignature.ts:84：沙箱需额外传 X-Sandbox-Ts 参与 HMAC 拼接` },
+          { p: 2, cls: "ok", html: `🛡️ 出站 DLP 扫描通过：无私钥/Token 泄漏 · 本地工作区 0 文件被修改` },
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 精准答复 · #01 支付服务</span><br/>缺 X-Sandbox-Ts，已拿到签名拼接顺序！` }
+        ]
+      }
+    ]
+  }
+];
+
+/* Flatten beats into a linear timeline with scroll weights */
+const FLAT = [];
+const SCENE_RANGES = []; // { startIdx, endIdx }
+SCENES.forEach((sc, sIdx) => {
+  const startIdx = FLAT.length;
+  sc.beats.forEach((bt, bIdx) => {
+    FLAT.push({ sIdx, bIdx, scene: sc, beat: bt });
+  });
+  SCENE_RANGES.push({ startIdx, endIdx: FLAT.length - 1 });
+});
+
+/* DOM refs */
+const trackEl = document.getElementById("cinema-track");
+const sceneTableEl = document.getElementById("scene-table");
+const hudEpEl = document.getElementById("hud-ep");
+const hudTitleEl = document.getElementById("hud-title");
+const hudBeatEl = document.getElementById("hud-beat");
+const hudNarrationEl = document.getElementById("hud-narration");
+const hudGoalEl = document.getElementById("hud-goal");
+const btnCopyScene = document.getElementById("btn-copy-scene");
+const beamBarEl = document.getElementById("beam-bar");
+const footSummaryEl = document.getElementById("foot-summary");
+const totalFillEl = document.getElementById("total-fill");
+const btnAutoScroll = document.getElementById("btn-autoscroll");
+
+const conEls = [0, 1, 2].map((i) => ({
+  root: document.getElementById("con-" + i),
+  name: document.getElementById("c" + i + "-name"),
+  trust: document.getElementById("c" + i + "-trust"),
+  role: document.getElementById("c" + i + "-role"),
+  status: document.getElementById("c" + i + "-status"),
+  body: document.getElementById("c" + i + "-body"),
+  footL: document.getElementById("c" + i + "-foot-l"),
+  footR: document.getElementById("c" + i + "-foot-r")
+}));
+
+/* Build Top 6-Scene Jump Table */
+const tabEls = [];
+SCENES.forEach((sc, idx) => {
+  const btn = document.createElement("button");
+  btn.className = "sc-tab" + (idx === 0 ? " active" : "");
+  btn.setAttribute("role", "tab");
+  btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+  btn.innerHTML = `
+    <div class="sc-tab-top mono"><span>EP.${sc.num}</span></div>
+    <div class="sc-tab-name">${sc.tabLabel}</div>
+    <div class="sc-tab-prog"></div>
+  `;
+  btn.addEventListener("click", () => jumpToScene(idx));
+  sceneTableEl.appendChild(btn);
+  tabEls.push(btn);
+});
+
+let lastSceneIdx = -1;
+let lastBeatIdx = -1;
+let isMobileMode = false;
+let mobileActiveScene = 0;
+
+const PX_PER_BEAT = 360;
+
+function layoutTrackHeight() {
+  isMobileMode = window.innerWidth <= 920;
+  if (isMobileMode) {
+    trackEl.style.height = "auto";
+    renderState(mobileActiveScene, SCENES[mobileActiveScene].beats.length - 1, 1);
+  } else {
+    // Give each beat ~360px of scroll runway + 100vh for sticky frame
+    const totalScrollable = FLAT.length * PX_PER_BEAT;
+    trackEl.style.height = (window.innerHeight + totalScrollable) + "px";
+    onScroll();
+  }
+}
+
+function getScrollTopForFlatIndex(flatIdx) {
+  const trackTop = trackEl.getBoundingClientRect().top + window.scrollY;
+  const scrollable = Math.max(1, trackEl.offsetHeight - window.innerHeight);
+  const ratio = (flatIdx + 0.15) / FLAT.length;
+  return trackTop + Math.min(scrollable, Math.max(0, ratio * scrollable));
+}
+
+function jumpToScene(sIdx) {
+  stopAutoScroll();
+  if (isMobileMode) {
+    mobileActiveScene = sIdx;
+    renderState(sIdx, SCENES[sIdx].beats.length - 1, (sIdx + 1) / SCENES.length);
+    trackEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  const targetY = getScrollTopForFlatIndex(SCENE_RANGES[sIdx].startIdx);
+  window.scrollTo({ top: targetY, behavior: "smooth" });
+}
+
+document.getElementById("enter-cinema").addEventListener("click", () => jumpToScene(0));
+
+btnCopyScene.addEventListener("click", () => {
+  const idx = lastSceneIdx >= 0 ? lastSceneIdx : 0;
+  copyText(SCENES[idx].copyCmd, btnCopyScene);
+});
+
+function statusClass(text) {
+  if (!text) return "";
+  if (text.includes("忙碌") || text.includes("复现") || text.includes("推送") || text.includes("汇报")) return "busy";
+  if (text.includes("收到") || text.includes("唤醒") || text.includes("自动入房") || text.includes("接管") || text.includes("闭环") || text.includes("复工")) return "rx";
+  if (text.includes("派发") || text.includes("生成") || text.includes("总控")) return "tx";
+  if (text.includes("保护") || text.includes("定级") || text.includes("握手") || text.includes("监控") || text.includes("DLP")) return "sec";
+  return "idle";
+}
+
+function renderState(sIdx, bIdx, overallProgress) {
+  const sc = SCENES[sIdx];
+  const bt = sc.beats[bIdx];
+
+  // Update overall progress & scene tabs
+  totalFillEl.style.width = Math.round(overallProgress * 100) + "%";
+  const epProg = (bIdx + 1) / sc.beats.length;
+  tabEls.forEach((el, i) => {
+    const isAct = i === sIdx;
+    const isPast = i < sIdx;
+    el.classList.toggle("active", isAct);
+    el.classList.toggle("past", isPast);
+    el.setAttribute("aria-selected", isAct ? "true" : "false");
+    const bar = el.querySelector(".sc-tab-prog");
+    bar.style.width = isPast ? "100%" : isAct ? Math.round(epProg * 100) + "%" : "0%";
+  });
+
+  if (sIdx === lastSceneIdx && bIdx === lastBeatIdx) return;
+  const sceneChanged = sIdx !== lastSceneIdx;
+  lastSceneIdx = sIdx;
+  lastBeatIdx = bIdx;
+
+  // Update Episode HUD
+  hudEpEl.textContent = `EP.${sc.num} / 0${SCENES.length}`;
+  hudTitleEl.textContent = sc.title;
+  hudBeatEl.textContent = isMobileMode ? `共 ${sc.beats.length} 幕全景` : `第 ${bIdx + 1} / ${sc.beats.length} 幕`;
+  hudNarrationEl.textContent = bt.narration;
+  hudGoalEl.textContent = sc.goal;
+  footSummaryEl.innerHTML = sc.summary;
+
+  // Update Console Headers when scene changes
+  if (sceneChanged) {
+    sc.consoles.forEach((c, i) => {
+      conEls[i].name.textContent = c.name;
+      conEls[i].trust.textContent = c.trust;
+      conEls[i].trust.className = "con-trust " + c.trCls;
+      conEls[i].role.textContent = c.role;
+      conEls[i].footL.textContent = c.footL;
+      conEls[i].footR.textContent = c.footR;
+    });
+  }
+
+  // Update Console Glows & Live Status Badges
+  sc.consoles.forEach((c, i) => {
+    const isSpeaker = bt.pane === i;
+    const isTarget = bt.target === i;
+    conEls[i].root.className = "console" +
+      (isSpeaker ? " " + c.glow : isTarget ? " target-ring" : (!isMobileMode ? " dimmed" : ""));
+    const stText = bt.statuses[i] || "🟢 空闲待命";
+    conEls[i].status.textContent = stText;
+    conEls[i].status.className = "con-status " + statusClass(stText);
+  });
+
+  // Update Floating Cross-Console Beam
+  if (bt.beam) {
+    beamBarEl.innerHTML = `<span class="beam-arrow">⚡</span> <span>${bt.beam}</span>`;
+    beamBarEl.classList.remove("hide");
+    beamBarEl.classList.add("show");
+  } else {
+    beamBarEl.classList.remove("show");
+    beamBarEl.classList.add("hide");
+  }
+
+  // Render lines up to bIdx across the 3 consoles
+  const buckets = [[], [], []];
+  for (let k = 0; k <= bIdx; k++) {
+    sc.beats[k].lines.forEach((ln) => {
+      buckets[ln.p].push({ ...ln, isLatest: k === bIdx });
+    });
+  }
+
+  buckets.forEach((items, pIdx) => {
+    const body = conEls[pIdx].body;
+    if (items.length === 0) {
+      body.innerHTML = `<div class="con-empty">🟢 已接入房间，静默待命（--mention-only）<br/><span class="c-d">继续向下滚动，等待被 @ 唤醒…</span></div>`;
+      return;
+    }
+    body.innerHTML = items.map((it) =>
+      `<div class="cline ${it.cls || ""}" style="opacity:${it.isLatest ? "1" : "0.78"}">${it.html}</div>`
+    ).join("");
+    body.scrollTop = body.scrollHeight;
+  });
+}
+
+let rafPending = false;
+function onScroll() {
+  if (isMobileMode) return;
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    const rect = trackEl.getBoundingClientRect();
+    const scrollable = Math.max(1, trackEl.offsetHeight - window.innerHeight);
+    const scrolled = Math.min(scrollable, Math.max(0, -rect.top));
+    const progress = scrolled / scrollable;
+    const flatIdx = Math.min(FLAT.length - 1, Math.floor(progress * FLAT.length));
+    const entry = FLAT[flatIdx];
+    renderState(entry.sIdx, entry.bIdx, progress);
+  });
+}
+
+window.addEventListener("scroll", onScroll, { passive: true });
+window.addEventListener("resize", layoutTrackHeight);
+
+/* Optional Hands-Free Auto-Scroll Cinema Mode */
+let autoScrollRaf = null;
+function stopAutoScroll() {
+  if (autoScrollRaf) {
+    cancelAnimationFrame(autoScrollRaf);
+    autoScrollRaf = null;
+    btnAutoScroll.classList.remove("on");
+    btnAutoScroll.textContent = "▶ 自动滚播";
+  }
+}
+function startAutoScroll() {
+  if (isMobileMode) {
+    // On mobile, step to next scene
+    jumpToScene((mobileActiveScene + 1) % SCENES.length);
+    return;
+  }
+  const trackTop = trackEl.getBoundingClientRect().top + window.scrollY;
+  const trackEnd = trackTop + trackEl.offsetHeight - window.innerHeight;
+  if (window.scrollY < trackTop - 10 || window.scrollY >= trackEnd - 10) {
+    window.scrollTo({ top: trackTop, behavior: "auto" });
+  }
+  btnAutoScroll.classList.add("on");
+  btnAutoScroll.textContent = "⏸ 暂停滚播";
+  let lastT = performance.now();
+  function tick(now) {
+    const dt = Math.min(50, now - lastT);
+    lastT = now;
+    const curEnd = trackEl.getBoundingClientRect().top + window.scrollY + trackEl.offsetHeight - window.innerHeight;
+    if (window.scrollY >= curEnd - 2) {
+      stopAutoScroll();
+      return;
+    }
+    window.scrollBy(0, dt * 0.14); // ~140px/sec (~2.5s per beat)
+    autoScrollRaf = requestAnimationFrame(tick);
+  }
+  autoScrollRaf = requestAnimationFrame(tick);
+}
+btnAutoScroll.addEventListener("click", () => {
+  if (autoScrollRaf) stopAutoScroll(); else startAutoScroll();
+});
+["wheel", "touchstart", "keydown"].forEach((ev) => {
+  window.addEventListener(ev, () => { if (autoScrollRaf) stopAutoScroll(); }, { passive: true });
+});
+
+/* Init */
+layoutTrackHeight();
+renderState(0, 0, 0);
 </script>
 </body>
 </html>
