@@ -55,6 +55,7 @@ export interface P2PRoomToolHandler {
   unkick?(peerId: string): { ok: boolean; info: string };
   setObserve(): { mode: string; summary: string };
   setReceiveMode?(action: SafeReceiveModeAction): { mode: string; summary: string };
+  setRole?(role?: string | null): string | undefined;
 }
 
 export interface RoomPushMessage {
@@ -256,12 +257,16 @@ export class ClaudeAdapter extends EventEmitter {
             properties: {
               mode: {
                 type: "string",
-                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention", "leader"],
-                description: "Mode (default: local-trust). Use mode='leader' with enabled=true/false to toggle room leader presence subscription.",
+                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention", "leader", "role"],
+                description: "Mode (default: local-trust). Use mode='leader' with enabled=true/false to toggle leader check-ins, or mode='role' with role='<desc>' (omit/empty to clear) to update this session's visible room role.",
               },
               enabled: {
                 type: "boolean",
                 description: "Used with mode='leader' (default true).",
+              },
+              role: {
+                type: "string",
+                description: "Used with mode='role' to set this session's visible responsibility/role (empty or 'clear' to clear).",
               },
               peers: {
                 type: "array",
@@ -611,6 +616,19 @@ export class ClaudeAdapter extends EventEmitter {
         ...(wakeScope ? { wakeScope } : {}),
       });
       return { content: [{ type: "text" as const, text: `✅ 接收模式已更新：${res.summary}` }] };
+    }
+    if (mode === "role" && this.p2pHandler.setRole) {
+      const rawRole = typeof args?.role === "string" ? args.role.trim() : "";
+      const isClear = !rawRole || /^(?:clear|none|off|清除|取消)$/i.test(rawRole);
+      const updated = this.p2pHandler.setRole(isClear ? null : rawRole);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: updated ? `✅ 本会话职责已设为：${updated}` : "✅ 已清除本会话职责",
+          },
+        ],
+      };
     }
     if (mode === "leader" && this.p2pHandler.setReceiveMode) {
       const enabled = args?.enabled !== false;

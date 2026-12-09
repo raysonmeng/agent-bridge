@@ -195,10 +195,17 @@ export class P2PGatewayServer {
       log: this.log,
     });
 
+    // Prefer clean short `abg` command in Agy reply hints whenever `abg` is installed on PATH;
+    // only fall back to the bundled script path if `abg` is absent.
     const selfScript = process.argv[1] ?? "";
     const wrapperSibling = selfScript ? join(dirname(selfScript), "run-with-bun.mjs") : "";
-    this.agyReplyRunner =
-      selfScript && existsSync(wrapperSibling)
+    const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
+    const hasGlobalAbg = pathDirs.some((dir) =>
+      existsSync(join(dir, process.platform === "win32" ? "abg.cmd" : "abg")),
+    );
+    this.agyReplyRunner = hasGlobalAbg
+      ? "abg"
+      : selfScript && existsSync(wrapperSibling)
         ? `node "${wrapperSibling}" "${selfScript}"`
         : selfScript
           ? `"${process.execPath}" "${selfScript}"`

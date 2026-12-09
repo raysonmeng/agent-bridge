@@ -15251,12 +15251,16 @@ class ClaudeAdapter extends EventEmitter {
             properties: {
               mode: {
                 type: "string",
-                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention", "leader"],
-                description: "Mode (default: local-trust). Use mode='leader' with enabled=true/false to toggle room leader presence subscription."
+                enum: ["local-trust", "observe", "silent", "watch", "unwatch", "mention", "leader", "role"],
+                description: "Mode (default: local-trust). Use mode='leader' with enabled=true/false to toggle leader check-ins, or mode='role' with role='<desc>' (omit/empty to clear) to update this session's visible room role."
               },
               enabled: {
                 type: "boolean",
                 description: "Used with mode='leader' (default true)."
+              },
+              role: {
+                type: "string",
+                description: "Used with mode='role' to set this session's visible responsibility/role (empty or 'clear' to clear)."
               },
               peers: {
                 type: "array",
@@ -15603,6 +15607,19 @@ ${lines.join(`
       });
       return { content: [{ type: "text", text: `\u2705 \u63A5\u6536\u6A21\u5F0F\u5DF2\u66F4\u65B0\uFF1A${res.summary}` }] };
     }
+    if (mode === "role" && this.p2pHandler.setRole) {
+      const rawRole = typeof args?.role === "string" ? args.role.trim() : "";
+      const isClear = !rawRole || /^(?:clear|none|off|\u6E05\u9664|\u53D6\u6D88)$/i.test(rawRole);
+      const updated = this.p2pHandler.setRole(isClear ? null : rawRole);
+      return {
+        content: [
+          {
+            type: "text",
+            text: updated ? `\u2705 \u672C\u4F1A\u8BDD\u804C\u8D23\u5DF2\u8BBE\u4E3A\uFF1A${updated}` : "\u2705 \u5DF2\u6E05\u9664\u672C\u4F1A\u8BDD\u804C\u8D23"
+          }
+        ]
+      };
+    }
     if (mode === "leader" && this.p2pHandler.setReceiveMode) {
       const enabled = args?.enabled !== false;
       const res = this.p2pHandler.setReceiveMode({ mode: "leader", enabled });
@@ -15674,10 +15691,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("4f21add", "source"),
+  commit: defineString("7e8ad8f", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("bb022ca42155", "source")
+  codeHash: defineString("882fd2d798ac", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -20464,7 +20481,8 @@ claude.setP2PRoomHandler({
       }
     });
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
-  }
+  },
+  setRole: (role) => p2pNode.setRole(role)
 });
 function shutdown(signal) {
   if (shuttingDown)

@@ -897,6 +897,7 @@ claude.setP2PRoomHandler({
     });
     return { mode: p2pNode.policy.getMode(), summary: formatModeSummary(p2pNode.policy) };
   },
+  setRole: (role) => p2pNode.setRole(role),
 });
 
 function shutdown(signal: string) {

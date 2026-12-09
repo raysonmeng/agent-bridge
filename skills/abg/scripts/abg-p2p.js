@@ -3721,10 +3721,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("4f21add", "source"),
+    commit: defineString("7e8ad8f", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("bb022ca42155", "source")
+    codeHash: defineString("882fd2d798ac", "source")
   });
 });
 
@@ -8074,7 +8074,9 @@ class P2PGatewayServer {
     });
     const selfScript = process.argv[1] ?? "";
     const wrapperSibling = selfScript ? join18(dirname4(selfScript), "run-with-bun.mjs") : "";
-    this.agyReplyRunner = selfScript && existsSync17(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
+    const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
+    const hasGlobalAbg = pathDirs.some((dir) => existsSync17(join18(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
+    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync17(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
   }
   get lanPort() {
     return this.router.port;
