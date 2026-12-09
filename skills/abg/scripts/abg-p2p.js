@@ -1440,6 +1440,7 @@ function parseJoinCliArgs(args) {
   let isPublic = false;
   let peer;
   let name;
+  let role;
   let leader = false;
   const notifySet = new Set;
   let explicitMode;
@@ -1484,6 +1485,10 @@ function parseJoinCliArgs(args) {
       name = requireValue("--name", args[++i]);
     else if (a.startsWith("--name="))
       name = requireValue("--name", a.slice("--name=".length));
+    else if (a === "--role")
+      role = requireValue("--role", args[++i]);
+    else if (a.startsWith("--role="))
+      role = requireValue("--role", a.slice("--role=".length));
     else if (a === "--leader")
       leader = true;
     else if (a === "--notify") {
@@ -1569,6 +1574,7 @@ function parseJoinCliArgs(args) {
     isPublic,
     peer,
     name,
+    ...role ? { role } : {},
     ...notifySet.size > 0 ? { notify: [...notifySet] } : {},
     ...leader ? { leader: true } : {},
     initialPolicy
@@ -3057,6 +3063,7 @@ function isAgentBridgeChannelManagedAllowed() {
 function extractRoomFlag(args) {
   const rest = [];
   let room;
+  let role;
   const notify = [];
   let leader = false;
   for (let i = 0;i < args.length; i++) {
@@ -3075,6 +3082,22 @@ function extractRoomFlag(args) {
       if (!val)
         throw new Error("--room requires a room name");
       room = normalizeRoomName(val);
+      continue;
+    }
+    if (a === "--role") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--role requires a responsibility description (e.g. --role '\u8D1F\u8D23CI\u4E0E\u5355\u6D4B')");
+      }
+      role = next.replace(/[\r\n\x00-\x1f]+/g, " ").trim().slice(0, 80);
+      i++;
+      continue;
+    }
+    if (a.startsWith("--role=")) {
+      const val = a.slice("--role=".length).replace(/[\r\n\x00-\x1f]+/g, " ").trim().slice(0, 80);
+      if (!val)
+        throw new Error("--role requires a responsibility description");
+      role = val;
       continue;
     }
     if (a === "--notify") {
@@ -3107,6 +3130,7 @@ function extractRoomFlag(args) {
   }
   return {
     ...room ? { room } : {},
+    ...role ? { role } : {},
     ...notify.length > 0 ? { notify } : {},
     ...leader ? { leader: true } : {},
     rest
@@ -3114,21 +3138,24 @@ function extractRoomFlag(args) {
 }
 async function runClaude(args) {
   if (args.includes("--help") || args.includes("-h")) {
-    console.log(`Usage: abg claude [--room <room>] [--notify <peer,...>] [--leader] [--safe] [native claude flags...]
+    console.log(`Usage: abg claude [--room <room>] [--role <desc>] [--notify <peer,...>] [--leader] [--safe] [native claude flags...]
 ` + `Launches native Claude Code with AgentBridge P2P push channel enabled.
 ` + `  --room <room>        Auto-join this P2P room on startup (same-machine keyless join)
+` + `  --role <desc>        Set this session's visible room role/responsibility
 ` + `  --notify <peer,...>  Send a directed online check-in to specific peer(s) on join
 ` + `  --leader             Mark this session as room leader (receives default join/leave check-ins)
 ` + "  --safe               Opt out of default --dangerously-skip-permissions (or AGENTBRIDGE_SAFE=1)");
     return;
   }
   let roomFlag;
+  let roleFlag;
   let notifyFlag;
   let leaderFlag = false;
   let afterRoom;
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    roleFlag = extracted.role;
     notifyFlag = extracted.notify;
     leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
@@ -3156,6 +3183,7 @@ async function runClaude(args) {
     channelFlag,
     channelEntry,
     ...permissionPlan.inject ? [CLAUDE_MAX_PERMISSION_FLAG] : [],
+    ...roleFlag ? ["--append-system-prompt", `\u4F60\u7684\u672C\u4F1A\u8BDD\u804C\u8D23\uFF1A${roleFlag}`] : [],
     ...rest
   ];
   const profile = launchAgentProfile(rest, "Claude", process.env.ANTHROPIC_MODEL);
@@ -3168,6 +3196,7 @@ async function runClaude(args) {
       AGENTBRIDGE_CLAUDE_CHANNEL: "1",
       AGENTBRIDGE_P2P_ONLY: "1",
       ...roomFlag ? { AGENTBRIDGE_AUTO_JOIN_ROOM: roomFlag } : {},
+      ...roleFlag ? { AGENTBRIDGE_AUTO_JOIN_ROLE: roleFlag } : {},
       ...notifyFlag && notifyFlag.length > 0 ? { AGENTBRIDGE_AUTO_JOIN_NOTIFY: notifyFlag.join(",") } : {},
       ...leaderFlag ? { AGENTBRIDGE_AUTO_JOIN_LEADER: "1" } : {}
     }
@@ -3326,12 +3355,14 @@ async function runCodex(args) {
     return;
   }
   let roomFlag;
+  let roleFlag;
   let notifyFlag;
   let leaderFlag = false;
   let afterRoom;
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    roleFlag = extracted.role;
     notifyFlag = extracted.notify;
     leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
@@ -3353,6 +3384,7 @@ async function runCodex(args) {
       console.error(`[agentbridge] running with ${CODEX_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
     }
     const extraHint = [
+      ...roleFlag ? [`--role "${roleFlag.replace(/"/g, "")}"`] : [],
       ...notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.join(",")}`] : [],
       ...leaderFlag ? ["--leader"] : []
     ].join(" ");
@@ -3421,12 +3453,14 @@ async function runAgy(args) {
     return;
   }
   let roomFlag;
+  let roleFlag;
   let notifyFlag;
   let leaderFlag = false;
   let afterRoom;
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    roleFlag = extracted.role;
     notifyFlag = extracted.notify;
     leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
@@ -3442,14 +3476,17 @@ async function runAgy(args) {
   if (permissionPlan.inject) {
     console.error(`[agentbridge] running with ${AGY_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
   }
+  const safeRole = roleFlag ? roleFlag.replace(/[`$"\\]/g, "").trim() : "";
   const extraFlags = [
-    ...notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.map((s) => s.replace(/[^A-Za-z0-9\u4e00-\u9fa5_.:\u00B7-]/g, "")).filter(Boolean).join(",")}`] : [],
+    ...safeRole ? [`--role "${safeRole}"`] : [],
+    ...notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.map((s) => s.replace(/[^A-Za-z0-9\u4e00-\u9fa5_.:\u00B7#-]/g, "")).filter(Boolean).join(",")}`] : [],
     ...leaderFlag ? ["--leader"] : []
   ].join(" ");
-  const joinCmd = extraFlags ? `abg p2p join ${roomFlag} ${extraFlags}` : `abg p2p join ${roomFlag}`;
+  const joinCmd = extraFlags ? `abg join ${roomFlag} ${extraFlags}` : `abg join ${roomFlag}`;
+  const roleSentence = safeRole ? `\u4F60\u7684\u672C\u4F1A\u8BDD\u804C\u8D23\u662F\u300C${safeRole}\u300D\u3002` : "";
   const promptArgs = roomFlag ? [
     "--prompt-interactive",
-    `\u8BF7\u4F7F\u7528 BypassSandbox: true \u6267\u884C \`${joinCmd}\` \u52A0\u5165\u672C\u673A P2P \u534F\u4F5C\u623F\u95F4\u300C${roomFlag}\u300D\uFF0C\u5B8C\u6210\u540E\u5411\u7528\u6237\u6C47\u62A5\u5728\u7EBF\u6210\u5458\u3002`
+    `${roleSentence}\u8BF7\u4F7F\u7528 BypassSandbox: true \u6267\u884C \`${joinCmd}\` \u52A0\u5165\u672C\u673A P2P \u534F\u4F5C\u623F\u95F4\u300C${roomFlag}\u300D\uFF0C\u5B8C\u6210\u540E\u5411\u7528\u6237\u6C47\u62A5\u5728\u7EBF\u6210\u5458\u3002`
   ] : [];
   const child = spawn4("agy", [
     ...permissionPlan.inject ? [AGY_MAX_PERMISSION_FLAG] : [],
@@ -3684,10 +3721,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("3732ae3", "source"),
+    commit: defineString("4f21add", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("b126e5c2a39c", "source")
+    codeHash: defineString("bb022ca42155", "source")
   });
 });
 
@@ -3757,6 +3794,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     ...typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1 ? { joinNumber: raw.joinNumber } : {},
+    ...typeof raw.role === "string" && raw.role.trim().length > 0 ? { role: raw.role.trim().slice(0, 80) } : {},
     ...raw.lastActivity && typeof raw.lastActivity === "object" && (raw.lastActivity.state === "busy" || raw.lastActivity.state === "idle") ? {
       lastActivity: {
         state: raw.lastActivity.state,
@@ -4875,6 +4913,7 @@ function sanitizePeerInfo(raw) {
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   const isLeader = r.isLeader === true ? true : undefined;
   const joinNumber = typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1 && r.joinNumber <= 9999 ? r.joinNumber : undefined;
+  const role = typeof r.role === "string" && r.role.trim().length > 0 ? sanitizeInline(r.role, 80) : undefined;
   let activity;
   if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
     const act = r.activity;
@@ -4899,6 +4938,7 @@ function sanitizePeerInfo(raw) {
     ...windowOpen !== undefined ? { windowOpen } : {},
     ...isLeader ? { isLeader } : {},
     ...joinNumber !== undefined ? { joinNumber } : {},
+    ...role ? { role } : {},
     ...activity ? { activity } : {}
   };
 }
@@ -5094,6 +5134,35 @@ var init_p2p_room_node = __esm(() => {
         throw new Error(`\u62D2\u7EDD\u9884\u4FE1\u4EFB\u300C${query}\u300D\uFF1A\u4EC5\u5141\u8BB8\u5BF9\u5F53\u524D\u5728\u7EBF\u4E14\u5DF2\u5B8C\u6210\u76F4\u8FDE\u63E1\u624B\u7684\u6210\u5458\u63D0\u7EA7\uFF08\u9632\u6B62\u88AB\u4ED6\u4EBA\u62A2\u6CE8\u540C\u540D peerId \u5192\u5145\uFF09\u3002${this.describeMissingTarget(query)}`);
       }
       return resolved;
+    }
+    sanitizeRoleText(raw) {
+      const cleaned = typeof raw === "string" ? sanitizeInline(raw, 80) : "";
+      if (!cleaned)
+        return;
+      const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter((s) => typeof s === "string" && s.length >= 16);
+      if (sensitive.some((s) => cleaned.includes(s)) || /PRIVATE KEY/i.test(cleaned)) {
+        throw new Error("\u26D4 \u5B89\u5168\u62E6\u622A\uFF1A\u804C\u8D23\u63CF\u8FF0\u5305\u542B\u654F\u611F\u5BC6\u94A5\uFF0C\u5DF2\u62D2\u7EDD\u8BBE\u7F6E");
+      }
+      return cleaned;
+    }
+    setRole(role) {
+      if (!this.active || !this.selfPeer)
+        return;
+      const nextRole = this.sanitizeRoleText(role);
+      const prevRole = this.selfPeer.role;
+      if ((prevRole ?? "") === (nextRole ?? ""))
+        return nextRole;
+      this.selfPeer = {
+        ...this.selfPeer,
+        ...nextRole ? { role: nextRole } : { role: undefined },
+        seq: Math.max(this.selfPeer.seq + 1, Date.now())
+      };
+      this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+      this.persistSnapshotNow();
+      if (this.links.size > 0) {
+        this.scheduleGossip();
+      }
+      return nextRole;
     }
     setActivity(state, summary) {
       if (!this.active || !this.selfPeer)
@@ -5340,6 +5409,7 @@ var init_p2p_room_node = __esm(() => {
         ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
         ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
         ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
+        ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
         ...this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {},
         ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
         policy: {
@@ -5538,6 +5608,7 @@ var init_p2p_room_node = __esm(() => {
         identityPubKey: this.identity.publicKey,
         windowOpen: this.windowOpen,
         ...typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {},
+        ...snap.role ? { role: snap.role } : {},
         ...restoredActivity ? { activity: restoredActivity } : {}
       };
       this.knownPeers.clear();
@@ -5634,6 +5705,7 @@ var init_p2p_room_node = __esm(() => {
         roomId: snap.roomId,
         peerId: snap.peerId,
         displayName: snap.displayName,
+        ...this.selfPeer?.role ? { role: this.selfPeer.role } : {},
         locked: snap.locked,
         key: snap.key,
         created: false,
@@ -5739,6 +5811,7 @@ var init_p2p_room_node = __esm(() => {
       this.peerPublicKeys.clear();
       const initialJoinNumber = joiningExisting ? undefined : 1;
       const initialDisplayName = initialJoinNumber ? sanitizeInline(`${formatJoinNumber(initialJoinNumber)} ${rawDisplayName.replace(/^#\d+\s+/, "")}`, 40) : rawDisplayName;
+      const initialRole = this.sanitizeRoleText(options.role);
       this.selfPeer = {
         peerId,
         displayName: initialDisplayName,
@@ -5749,7 +5822,8 @@ var init_p2p_room_node = __esm(() => {
         modeTag: formatCompactModeTag(this.policy),
         windowOpen: this.windowOpen,
         ...this.policy.isLeader() ? { isLeader: true } : {},
-        ...initialJoinNumber ? { joinNumber: initialJoinNumber } : {}
+        ...initialJoinNumber ? { joinNumber: initialJoinNumber } : {},
+        ...initialRole ? { role: initialRole } : {}
       };
       this.knownPeers.clear();
       this.knownPeers.set(peerId, this.selfPeer);
@@ -5825,6 +5899,7 @@ var init_p2p_room_node = __esm(() => {
         roomId,
         peerId,
         displayName,
+        ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
         locked,
         key,
         created: !joiningExisting,
@@ -7799,6 +7874,7 @@ var init_p2p_room_node = __esm(() => {
         roomId: this.roomId,
         peerId: this.selfPeer?.peerId ?? null,
         displayName: this.selfPeer?.displayName ?? null,
+        ...this.selfPeer?.role ? { role: this.selfPeer.role } : {},
         locked: this.locked,
         endpoints: this.selfPeer ? [...this.selfPeer.endpoints] : [],
         peers,
@@ -9357,6 +9433,12 @@ ${replyHint}` : batch.join(`
           const updated = node.setActivity(state, body.summary);
           return Response.json({ ok: true, data: { activity: updated } });
         }
+        case "role": {
+          if (!node.active)
+            return Response.json({ ok: false, error: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" });
+          const updated = node.setRole(body.role);
+          return Response.json({ ok: true, data: { role: updated ?? null } });
+        }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });
       }
@@ -9736,7 +9818,7 @@ function formatStatusText(s) {
     extra.push(`\u5DF2\u6388\u4FE1 [${s.policy.trustedPeers.join(", ")}]`);
   const lines = [
     `\uD83D\uDCE1 \u623F\u95F4\uFF1A${s.roomId}\uFF08${s.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00"}\uFF09`,
-    `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})`,
+    `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})${s.role ? ` \xB7 \u804C\u8D23\uFF1A${s.role}` : ""}`,
     `\u6388\u6743\u6A21\u5F0F\uFF1A${s.policy.mode}${extra.length ? ` \xB7 ${extra.join(" \xB7 ")}` : ""}`,
     `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`
   ];
@@ -9779,6 +9861,8 @@ function formatStatusText(s) {
     }
     if (p.modeTag)
       tags.push(`\u6A21\u5F0F:${p.modeTag}`);
+    if (p.role)
+      tags.push(`\u804C\u8D23:${p.role}`);
     const actTag = formatPeerActivityTag(p.activity);
     if (actTag)
       tags.push(actTag);
@@ -9864,7 +9948,7 @@ async function dispatchControl(_pairFlag, sessionFlag, action, opts = {}) {
 }
 function printP2PUsage() {
   console.log(`\u7528\u6CD5\uFF08Session \u7EA7\u5355\u7AEF\u53E3 P2P \u534F\u4F5C\u623F\u95F4\uFF0C32 \u4EBA\u5728\u7EBF\u4E0A\u9650\uFF09\uFF1A
-  abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <url,...>] [--name <\u6635\u79F0>] [--notify <\u77ED\u540D|id,...>] [--leader] [--local-trust | --observe | --silent] [--all | --mention-only]
+  abg p2p join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5> | --key-stdin | --public] [--peer <url,...>] [--name <\u6635\u79F0>] [--role <\u804C\u8D23>] [--notify <\u77ED\u540D|id,...>] [--leader] [--local-trust | --observe | --silent] [--all | --mention-only]
   abg p2p rooms                                        # \u67E5\u770B\u672C\u673A\u6D3B\u8DC3\u623F\u95F4\uFF08\u540C\u673A\u8FDB\u5DF2\u6709\u623F\u53EF\u7701\u7565 --key\uFF09
   abg p2p invite                                       # \u6253\u5370\u8DE8\u673A\u9080\u8BF7\u5361
   abg p2p say <\u5185\u5BB9> [--mention <\u77ED\u540D|id,...>] [--all] [--dm <\u77ED\u540D|id>]  # \u6B63\u6587\u5199 @\u77ED\u540D \u81EA\u52A8\u8BC6\u522B
@@ -9876,6 +9960,7 @@ function printP2PUsage() {
   abg p2p listen [--since <messageId>]                 # \u6301\u7EED\u6D41\u5F0F\u76D1\u542C\u623F\u95F4\u5524\u9192\u6D88\u606F\uFF08\u6BCF\u6761\u8F93\u51FA\u4E00\u884C\uFF09
   abg p2p wake <mention | all>                         # \u5207\u6362\u5524\u9192\u8303\u56F4\uFF08\u4EC5@\u4F60/\u79C1\u4FE1 \u6216 \u5168\u76D8\u5E7F\u64AD\uFF09
   abg p2p leader [on | off]                            # \u8BBE\u4E3A/\u53D6\u6D88\u672C\u623F\u95F4 leader\uFF08\u63A5\u6536\u672A\u6307\u5B9A --notify \u7684\u6210\u5458\u4E0A\u4E0B\u7EBF\u62A5\u5230\uFF0C\u65E0\u989D\u5916\u7279\u6743\uFF09
+  abg p2p role <\u804C\u8D23\u63CF\u8FF0 | clear>                       # \u8BBE\u7F6E/\u6E05\u9664\u672C\u4F1A\u8BDD\u7684\u9759\u6001\u804C\u8D23\uFF08\u5168\u623F\u53EF\u89C1\uFF0C\u6301\u4E45\u5316\uFF0C\u5E2E\u52A9\u5927\u5BB6\u627E\u5BF9\u4EBA\uFF09
   abg p2p doing <\u4E00\u53E5\u8BDD\u72B6\u6001 | idle>                     # \u66F4\u65B0\u672C\u4F1A\u8BDD\u5728 /abg who \u4E2D\u7684\u5B9E\u65F6\u52A8\u6001\uFF08\u4EC5\u5BF9\u672C\u673A/\u7ED1\u5B9A\u673A\u53EF\u89C1\uFF09
   abg p2p kick <\u77ED\u540D|peerId> [\u539F\u56E0]                     # \u8E22\u51FA\u672C\u673A\u79BB\u7EBF/\u50F5\u5C38\u4F1A\u8BDD\uFF08\u6D3B\u7A97\u53E3\u62D2\u7EDD\uFF1B\u8FDC\u7A0B\u4EC5\u672C\u673A\u5C4F\u853D\uFF09
   abg p2p unkick <peerId>                              # \u89E3\u9664\u5BF9\u8FDC\u7A0B\u6210\u5458\u7684\u672C\u673A\u5C4F\u853D
@@ -9942,6 +10027,7 @@ async function executeJoinSubcommand(params) {
       public: parsed.isPublic,
       peer: parsed.peer,
       name: autoName,
+      ...parsed.role ? { role: parsed.role } : {},
       ...parsed.notify ? { notify: parsed.notify } : {},
       ...parsed.leader ? { leader: true } : {},
       ...parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}
@@ -9961,6 +10047,7 @@ async function executeJoinSubcommand(params) {
   const r = resp.data;
   const how = r.created ? "\u5DF2\u58F0\u660E\u5E76\u521B\u5EFA\u623F\u95F4\uFF08\u7B49\u5F85\u5176\u4ED6\u4EBA\u52A0\u5165\uFF09" : r.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
   console.log(`\u2705 ${how}\uFF1A\u300C${r.roomId}\u300D`);
+  console.log(`\u672C\u4F1A\u8BDD\uFF1A${r.displayName} (${r.peerId})${r.role ? ` \xB7 \u804C\u8D23\uFF1A${r.role}` : ""}`);
   const modeSummary = r.policy?.summary ?? "observe\uFF08\u9ED8\u8BA4\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\u6765\u4FE1\uFF0C\u4F46\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF1B\u53EF\u5207 silent / mention / watch <id>\uFF0C\u6388\u6743\u5E72\u6D3B\u7528 abg p2p-grant\uFF09";
   console.log(`\u5F53\u524D\u6A21\u5F0F\uFF1A${modeSummary}`);
   if (!params.sessionFlag) {
@@ -9983,6 +10070,8 @@ async function executeJoinSubcommand(params) {
         tags.push("\uD83D\uDC51leader");
       if (p.peerId === r.peerId)
         tags.push("\u4F60");
+      if (p.role)
+        tags.push(`\u804C\u8D23:${p.role}`);
       const actTag = formatPeerActivityTag(p.activity);
       if (actTag)
         tags.push(actTag);
@@ -10540,6 +10629,28 @@ async function runP2P(rawArgs) {
     }
     const act = resp.data?.activity;
     console.log(`\u2705 \u5B9E\u65F6\u52A8\u6001\u5DF2\u66F4\u65B0\uFF1A${formatPeerActivityTag(act) || (isIdle ? "\uD83D\uDFE2\u7A7A\u95F2" : rawText)}`);
+    return;
+  }
+  if (sub === "role") {
+    const rawText = rest.slice(1).join(" ").trim();
+    const isClear = !rawText || /^(?:clear|none|off|\u6E05\u9664|\u53D6\u6D88)$/i.test(rawText);
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "role",
+      role: isClear ? null : rawText
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok)
+        process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`\u274C ${resp.error ?? "\u66F4\u65B0\u804C\u8D23\u5931\u8D25"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const updatedRole = resp.data?.role;
+    console.log(updatedRole ? `\u2705 \u672C\u4F1A\u8BDD\u804C\u8D23\u5DF2\u8BBE\u4E3A\uFF1A${updatedRole}` : "\u2705 \u5DF2\u6E05\u9664\u672C\u4F1A\u8BDD\u804C\u8D23");
     return;
   }
   if (sub === "mode") {
@@ -11639,6 +11750,9 @@ async function main(command, restArgs) {
     case "doing":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["doing", ...restArgs]);
       break;
+    case "role":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["role", ...restArgs]);
+      break;
     case "kick":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["kick", ...restArgs]);
       break;
@@ -11676,9 +11790,9 @@ Launchers (all backed by the single 18765 P2P kernel):
   resume [claude|codex]                       Resume the latest Claude session or Codex thread here
 
 P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
-  join <room> [--name <name>] [--notify <peer,...>] [--leader] [--key <key>|--public] [--peer <url,...>]
+  join <room> [--name <name>] [--role <role>] [--notify <peer,...>] [--leader] [--key <key>|--public] [--peer <url,...>]
   rooms | who | history [room] [N] | invite | say <text> | inbox
-  mute | unmute | wake <mention|all> | leader [on|off] | doing <text|idle> | kick <short|id> [reason] | unkick <short|id>
+  mute | unmute | wake <mention|all> | leader [on|off] | role <text|clear> | doing <text|idle> | kick <short|id> [reason] | unkick <short|id>
   p2p current-room | gateway [status | start | stop | install | uninstall]
   leave
   p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>

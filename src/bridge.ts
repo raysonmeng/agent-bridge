@@ -196,6 +196,7 @@ if (autoJoinRoom) {
     .map((s) => s.trim())
     .filter(Boolean);
   const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
+  const autoJoinRole = process.env.AGENTBRIDGE_AUTO_JOIN_ROLE?.trim() || "";
   void (async () => {
     if (boundClaudeSessionId) {
       await new Promise((r) => setTimeout(r, 800));
@@ -205,6 +206,7 @@ if (autoJoinRoom) {
       const res = await p2pNode.join({
         room: autoJoinRoom,
         name: autoJoinName,
+        ...(autoJoinRole ? { role: autoJoinRole } : {}),
         ...(autoJoinNotify.length > 0 ? { notify: autoJoinNotify } : {}),
         ...(autoJoinLeader ? { leader: true } : {}),
       });
@@ -253,7 +255,7 @@ function formatQuickStatusText(): string {
   }
   const lines = [
     `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
-    `本会话：${s.displayName} (${s.peerId})`,
+    `本会话：${s.displayName} (${s.peerId})${s.role ? ` · 职责：${s.role}` : ""}`,
     `授权模式：${formatModeSummary(p2pNode.policy)}`,
     ...(claudeUsedUnapprovedChannels
       ? [
@@ -279,6 +281,7 @@ function formatQuickStatusText(): string {
       else if (p.watched) tags.push("定向接收👁️");
       else if (p.peerId !== s.peerId) tags.push("只读问询💬");
       if (p.modeTag) tags.push(`模式:${p.modeTag}`);
+      if (p.role) tags.push(`职责:${p.role}`);
       const actTag = formatPeerActivityTag(p.activity);
       if (actTag) tags.push(actTag);
       return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
@@ -465,6 +468,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
               const tags: string[] = [p.agentType];
               if (p.isLeader) tags.push("👑leader");
               if (p.peerId === res.peerId) tags.push("你");
+              if (p.role) tags.push(`职责:${p.role}`);
               const actTag = formatPeerActivityTag(p.activity);
               if (actTag) tags.push(actTag);
               return `  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
@@ -473,7 +477,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
         : [];
     const lines = [
       `✅ ${how}：「${res.roomId}」（${res.locked ? "🔒 已加密" : "🔓 公开房"}）`,
-      `本会话节点：${res.displayName} (${res.peerId})`,
+      `本会话节点：${res.displayName} (${res.peerId})${res.role ? ` · 职责：${res.role}` : ""}`,
       `授权模式：${res.policy.summary}`,
       ...peerLines,
       `节点地址：${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
@@ -518,6 +522,17 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
     const summary = typeof body.summary === "string" ? body.summary : undefined;
     const updated = p2pNode.setActivity(state, summary);
     return { ok: Boolean(updated), text: updated ? formatPeerActivityTag(updated) : "" };
+  }
+  if (action === "role") {
+    if (!p2pNode.active) {
+      return { ok: false, text: "当前未加入任何 P2P 房间，请先 `/abg join <房间名>`。" };
+    }
+    const roleVal = typeof body.role === "string" ? body.role : null;
+    const updated = p2pNode.setRole(roleVal);
+    return {
+      ok: true,
+      text: updated ? `✅ 本会话职责已设为：${updated}` : "✅ 已清除本会话职责",
+    };
   }
   if (action === "leave") {
     closeAllMonitorStreams();

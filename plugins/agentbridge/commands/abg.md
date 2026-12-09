@@ -11,7 +11,7 @@ If the user runs bare `/abg` or `/abg help`, display this concise cheat-sheet im
 
 ```text
 常用命令：
-  /abg join <房名> [--name <昵称>] [--notify <对方>] [--leader]  建房/进房（本机已有房免密直入；--notify 定向报到）
+  /abg join <房名> [--name <昵称>] [--role <职责>] [--notify <对方>] [--leader]  建房/进房（自动分配 #01/#02 编号）
   /abg who                               查看在线成员与最终权限（[本机]/[绑定机]/[外部]）
   /abg say @对方 <内容>                   定向 @ 发言（正文 @短名 自动识别；另支持 --all / --dm <短名>）
   /abg rooms                             查看本机活跃房间列表
@@ -24,7 +24,8 @@ If the user runs bare `/abg` or `/abg help`, display this concise cheat-sheet im
   /abg mute | /abg unmute                免打扰（收进消息盒子，不丢提级名单）/ 恢复
   /abg wake <mention | all>              切换唤醒范围（仅@你/私信 或 全盘广播，不改变信任关系）
   /abg leader [on | off]                 设为/取消本房 👑leader（接收未带 --notify 的上下线报到，无额外特权）
-  /abg doing <一句话动态 | idle>          更新在 /abg who 里的实时动态（Claude 自动追踪，仅对本机/绑定机可见）
+  /abg role <职责描述 | clear>            设置/清除本会话的静态职责（全房可见，持久化）
+  /abg doing <一句话动态 | idle>          更新在 /abg who 里的实时动态（自动追踪，仅对本机/绑定机可见）
   /abg invite                            打印带局域网地址 + 密钥的跨机邀请卡
   /abg history [房名] [条数]              查看来过房间的历史成员（关窗释放名额后仍可查）
   /abg inbox [top|bottom [N]] [--keep]   双端消息盒子（默认拉顶部最旧 1 条；支持 peek/count/max）

@@ -29,8 +29,8 @@ const ABG_P2P_JS = join(__dirname, "abg-p2p.js");
 
 const HELP_CHEATSHEET = [
   "常用命令：",
-  "  $abg join <房名> [--name <昵称>] [--notify <对方>] [--leader]  # 建房/进房（自动分配 #01/#02 编号，本机免密直入）",
-  "  $abg who | status                            # 查看在线成员、编号、权限与实时忙闲动态",
+  "  $abg join <房名> [--name <昵称>] [--role <职责>] [--notify <对方>] [--leader]  # 建房/进房（自动分配 #01/#02 编号）",
+  "  $abg who | status                            # 查看在线成员、编号、职责、权限与实时忙闲动态",
   "  $abg say @对方 <内容>                         # 定向 @ 发言（支持 @#01 / @短名；另支持 --all / --dm <短名>）",
   "  $abg rooms                                   # 查看本机活跃房间列表",
   "  $abg leave                                   # 退出当前房间并清除快照",
@@ -40,6 +40,7 @@ const HELP_CHEATSHEET = [
   "  $abg mute | $abg unmute                      # 静音免打扰（收进消息盒子，保留提级名单）/ 恢复",
   "  $abg wake <mention | all>                    # 切换唤醒范围（仅@你/私信 或 全盘旁听，不改信任关系）",
   "  $abg leader [on | off]                       # 设为/取消本房 👑leader（接收未带 --notify 的上下线报到）",
+  "  $abg role <职责描述 | clear>                  # 设置/清除本会话的静态职责（全房可见，重启保留）",
   "  $abg doing <一句话动态 | idle>                # 更新在 $abg who 里的实时动态",
   "  $abg invite                                  # 打印带局域网地址+密钥的跨机邀请卡",
   "  $abg history [房名] [条数]                    # 查看来过房间的历史成员（关窗退房释放名额后仍可查）",
@@ -101,6 +102,7 @@ function parseCodexAbgPrompt(prompt) {
   if (sub === "unmute") return { sub: "unmute", tokens: [] };
   if (sub === "wake") return { sub: "wake", tokens: rest ? tokenize(rest) : [] };
   if (sub === "leader") return { sub: "leader", tokens: rest ? tokenize(rest) : [] };
+  if (sub === "role") return { sub: "role", tokens: rest ? tokenize(rest) : [] };
   if (sub === "doing") return { sub: "doing", tokens: rest ? tokenize(rest) : [] };
   if (["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "gateway", "leave"].includes(sub)) {
     return { sub, tokens: rest ? tokenize(rest) : [] };

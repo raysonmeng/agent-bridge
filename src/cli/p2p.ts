@@ -242,7 +242,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
   if (s.policy.trustedPeers?.length) extra.push(`已授信 [${s.policy.trustedPeers.join(", ")}]`);
   const lines = [
     `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
-    `本会话：${s.displayName} (${s.peerId})`,
+    `本会话：${s.displayName} (${s.peerId})${s.role ? ` · 职责：${s.role}` : ""}`,
     `授权模式：${s.policy.mode}${extra.length ? ` · ${extra.join(" · ")}` : ""}`,
     `在线成员（${s.peers.length}）：`,
   ];
@@ -275,6 +275,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
       tags.push("只读问询💬");
     }
     if (p.modeTag) tags.push(`模式:${p.modeTag}`);
+    if (p.role) tags.push(`职责:${p.role}`);
     const actTag = formatPeerActivityTag(p.activity);
     if (actTag) tags.push(actTag);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
@@ -371,7 +372,7 @@ async function dispatchControl(
 
 function printP2PUsage(): void {
   console.log(`用法（Session 级单端口 P2P 协作房间，32 人在线上限）：
-  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <url,...>] [--name <昵称>] [--notify <短名|id,...>] [--leader] [--local-trust | --observe | --silent] [--all | --mention-only]
+  abg p2p join <房间名> [--key <密钥> | --key-stdin | --public] [--peer <url,...>] [--name <昵称>] [--role <职责>] [--notify <短名|id,...>] [--leader] [--local-trust | --observe | --silent] [--all | --mention-only]
   abg p2p rooms                                        # 查看本机活跃房间（同机进已有房可省略 --key）
   abg p2p invite                                       # 打印跨机邀请卡
   abg p2p say <内容> [--mention <短名|id,...>] [--all] [--dm <短名|id>]  # 正文写 @短名 自动识别
@@ -383,6 +384,7 @@ function printP2PUsage(): void {
   abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行）
   abg p2p wake <mention | all>                         # 切换唤醒范围（仅@你/私信 或 全盘广播）
   abg p2p leader [on | off]                            # 设为/取消本房间 leader（接收未指定 --notify 的成员上下线报到，无额外特权）
+  abg p2p role <职责描述 | clear>                       # 设置/清除本会话的静态职责（全房可见，持久化，帮助大家找对人）
   abg p2p doing <一句话状态 | idle>                     # 更新本会话在 /abg who 中的实时动态（仅对本机/绑定机可见）
   abg p2p kick <短名|peerId> [原因]                     # 踢出本机离线/僵尸会话（活窗口拒绝；远程仅本机屏蔽）
   abg p2p unkick <peerId>                              # 解除对远程成员的本机屏蔽
@@ -464,6 +466,7 @@ async function executeJoinSubcommand(params: {
         public: parsed.isPublic,
         peer: parsed.peer,
         name: autoName,
+        ...(parsed.role ? { role: parsed.role } : {}),
         ...(parsed.notify ? { notify: parsed.notify } : {}),
         ...(parsed.leader ? { leader: true } : {}),
         ...(parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}),
@@ -488,6 +491,7 @@ async function executeJoinSubcommand(params: {
       ? "已通过本机唯一房间名自动发现并加入"
       : "已加入房间";
   console.log(`✅ ${how}：「${r.roomId}」`);
+  console.log(`本会话：${r.displayName} (${r.peerId})${r.role ? ` · 职责：${r.role}` : ""}`);
   const modeSummary =
     r.policy?.summary ??
     "observe（默认实时推送让你看见来信，但绝不自动干活；可切 silent / mention / watch <id>，授权干活用 abg p2p-grant）";
@@ -511,6 +515,7 @@ async function executeJoinSubcommand(params: {
       const tags: string[] = [p.agentType];
       if (p.isLeader) tags.push("👑leader");
       if (p.peerId === r.peerId) tags.push("你");
+      if (p.role) tags.push(`职责:${p.role}`);
       const actTag = formatPeerActivityTag(p.activity);
       if (actTag) tags.push(actTag);
       console.log(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
@@ -1113,6 +1118,28 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     }
     const act = (resp.data as { activity?: { state: "busy" | "idle"; summary?: string; updatedAt: number } })?.activity;
     console.log(`✅ 实时动态已更新：${formatPeerActivityTag(act) || (isIdle ? "🟢空闲" : rawText)}`);
+    return;
+  }
+
+  if (sub === "role") {
+    const rawText = rest.slice(1).join(" ").trim();
+    const isClear = !rawText || /^(?:clear|none|off|清除|取消)$/i.test(rawText);
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "role",
+      role: isClear ? null : rawText,
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error ?? "更新职责失败"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const updatedRole = (resp.data as { role?: string | null })?.role;
+    console.log(updatedRole ? `✅ 本会话职责已设为：${updatedRole}` : "✅ 已清除本会话职责");
     return;
   }
 

@@ -77,12 +77,14 @@ export async function runCodex(args: string[]) {
   }
 
   let roomFlag: string | undefined;
+  let roleFlag: string | undefined;
   let notifyFlag: string[] | undefined;
   let leaderFlag = false;
   let afterRoom: string[];
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    roleFlag = extracted.role;
     notifyFlag = extracted.notify;
     leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
@@ -106,6 +108,7 @@ export async function runCodex(args: string[]) {
       console.error(`[agentbridge] running with ${CODEX_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
     }
     const extraHint = [
+      ...(roleFlag ? [`--role "${roleFlag.replace(/"/g, "")}"`] : []),
       ...(notifyFlag && notifyFlag.length > 0 ? [`--notify ${notifyFlag.join(",")}`] : []),
       ...(leaderFlag ? ["--leader"] : []),
     ].join(" ");

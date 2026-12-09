@@ -149,6 +149,7 @@ export interface ParsedJoinCliArgs {
   isPublic: boolean;
   peer?: string;
   name?: string;
+  role?: string;
   notify?: string[];
   leader?: boolean;
   initialPolicy?: InitialRoomPolicy;
@@ -181,6 +182,7 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
   let isPublic = false;
   let peer: string | undefined;
   let name: string | undefined;
+  let role: string | undefined;
   let leader = false;
   const notifySet = new Set<string>();
 
@@ -221,6 +223,8 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     else if (a.startsWith("--peer=")) peer = requireValue("--peer", a.slice("--peer=".length));
     else if (a === "--name") name = requireValue("--name", args[++i]);
     else if (a.startsWith("--name=")) name = requireValue("--name", a.slice("--name=".length));
+    else if (a === "--role") role = requireValue("--role", args[++i]);
+    else if (a.startsWith("--role=")) role = requireValue("--role", a.slice("--role=".length));
     else if (a === "--leader") leader = true;
     else if (a === "--notify") {
       splitPeerIdList(requireValue("--notify", args[++i]), notifySet, "--notify");
@@ -305,6 +309,7 @@ export function parseJoinCliArgs(args: string[]): ParsedJoinCliArgs {
     isPublic,
     peer,
     name,
+    ...(role ? { role } : {}),
     ...(notifySet.size > 0 ? { notify: [...notifySet] } : {}),
     ...(leader ? { leader: true } : {}),
     initialPolicy,

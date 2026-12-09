@@ -167,6 +167,7 @@ export class ClaudeAdapter extends EventEmitter {
               public: { type: "boolean", description: "Set true to create an unlocked public room (default false: auto-locked)." },
               peer: { type: "string", description: "Optional seed peer URL(s) comma-separated (ws://ip:port,...) to join a remote peer's room." },
               name: { type: "string", description: "Optional display nickname for this session in the room." },
+              role: { type: "string", description: "Optional static role/responsibility label shown in `who` and `join` (e.g. '负责CI流水线与单测')." },
               notify: {
                 type: "array",
                 items: { type: "string" },
@@ -344,6 +345,7 @@ export class ClaudeAdapter extends EventEmitter {
         public: args?.public === true,
         peer: typeof args?.peer === "string" ? args.peer : undefined,
         name: typeof args?.name === "string" ? args.name : undefined,
+        ...(typeof args?.role === "string" && args.role.trim() ? { role: args.role.trim() } : {}),
         ...(notify && notify.length > 0 ? { notify } : {}),
         ...(args?.leader === true ? { leader: true } : {}),
       });
@@ -361,6 +363,7 @@ export class ClaudeAdapter extends EventEmitter {
                 const tags: string[] = [p.agentType];
                 if (p.isLeader) tags.push("👑leader");
                 if (p.peerId === res.peerId) tags.push("你");
+                if (p.role) tags.push(`职责:${p.role}`);
                 const actTag = formatPeerActivityTag(p.activity);
                 if (actTag) tags.push(actTag);
                 return `  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
@@ -369,7 +372,7 @@ export class ClaudeAdapter extends EventEmitter {
           : [];
       const lines = [
         `✅ ${how}：「${res.roomId}」（${res.locked ? "🔒 已加密" : "🔓 公开房"}）`,
-        `本会话节点：${res.displayName} (${res.peerId})`,
+        `本会话节点：${res.displayName} (${res.peerId})${res.role ? ` · 职责：${res.role}` : ""}`,
         `授权模式：${res.policy.summary}`,
         ...peerLines,
         `节点地址：${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
@@ -448,7 +451,7 @@ export class ClaudeAdapter extends EventEmitter {
     }
     const lines = [
       `📡 房间：${s.roomId}（${s.locked ? "🔒 已加密" : "🔓 公开"}）`,
-      `本会话：${s.displayName} (${s.peerId})`,
+      `本会话：${s.displayName} (${s.peerId})${s.role ? ` · 职责：${s.role}` : ""}`,
       `授权模式：${s.policy.mode}${s.policy.watchedPeers?.length ? ` · 定向接收 [${s.policy.watchedPeers.join(", ")}]` : ""}${s.policy.trustedPeers.length ? ` · 已授信 [${s.policy.trustedPeers.join(", ")}]` : ""}`,
       `在线成员（${s.peers.length}）：`,
       ...s.peers.map((p) => {
@@ -465,6 +468,7 @@ export class ClaudeAdapter extends EventEmitter {
         else if (p.watched) tags.push("定向接收👁️");
         else if (p.peerId !== s.peerId) tags.push("只读问询💬");
         if (p.modeTag) tags.push(`模式:${p.modeTag}`);
+        if (p.role) tags.push(`职责:${p.role}`);
         const actTag = formatPeerActivityTag(p.activity);
         if (actTag) tags.push(actTag);
         return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;

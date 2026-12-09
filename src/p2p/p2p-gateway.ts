@@ -1824,6 +1824,11 @@ export class P2PGatewayServer {
           const updated = node.setActivity(state, body.summary);
           return Response.json({ ok: true, data: { activity: updated } });
         }
+        case "role": {
+          if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
+          const updated = node.setRole(body.role);
+          return Response.json({ ok: true, data: { role: updated ?? null } });
+        }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });
       }

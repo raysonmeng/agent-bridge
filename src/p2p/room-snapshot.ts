@@ -35,6 +35,8 @@ export interface P2PRoomSnapshot {
   blockedPeers?: string[];
   /** Optional sequential 1-based join number in this room (`#01`, `#02`, ...). */
   joinNumber?: number;
+  /** Optional static role/responsibility label for this session in the room. */
+  role?: string;
   /** Last known live activity (persisted so `--resume` / gateway restarts keep `🟢空闲·上次: ...` visible). */
   lastActivity?: PeerActivity;
   /** Optional peer refs to notify on join/resume (`--notify <short|id,...>`). */
@@ -175,6 +177,9 @@ function parseSnapshotRaw(
       : {}),
     ...(typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1
       ? { joinNumber: raw.joinNumber }
+      : {}),
+    ...(typeof raw.role === "string" && raw.role.trim().length > 0
+      ? { role: raw.role.trim().slice(0, 80) }
       : {}),
     ...(raw.lastActivity &&
     typeof raw.lastActivity === "object" &&

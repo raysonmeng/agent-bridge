@@ -3273,7 +3273,7 @@ describe("Restart persistence with exact authorization restoration", () => {
     const snapDir2 = mkTemp("abg-num-s2-");
     const snapDir3 = mkTemp("abg-num-s3-");
     const histDir = mkTemp("abg-num-hist-");
-    const sec = "num-local-sec";
+    const sec = "num-local-secret-123456";
 
     const p1 = new P2PRoomNode({
       agentType: "claude",
@@ -3367,5 +3367,21 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(p2Resumed.getStatus().peers.find((p) => p.peerId === r2.peerId)?.activity?.state).toBe("idle");
     expect(p2Resumed.getStatus().peers.find((p) => p.peerId === r2.peerId)?.activity?.summary).toBe("跑端到端脚本");
     await waitFor(() => p1Wakes.some((e) => e.originPeerId === r2.peerId && e.text.includes("已重新上线")));
+
+    // Static role (`--role` / `setRole`): visible room-wide (including external guests), persisted across resume, DLP-guarded!
+    const { parseJoinCliArgs } = await import("../p2p/mode-grant");
+    const { extractRoomFlag } = await import("../cli/claude");
+    expect(parseJoinCliArgs(["num-room", "--role", "负责CI与单测"]).role).toBe("负责CI与单测");
+    expect(extractRoomFlag(["--room", "num-room", "--role", "负责后端鉴权"]).role).toBe("负责后端鉴权");
+
+    p2Resumed.setRole("负责CI流水线与单测");
+    await waitFor(() => p1.getStatus().peers.find((p) => p.peerId === r2.peerId)?.role === "负责CI流水线与单测");
+    expect(p2Resumed.getStatus().role).toBe("负责CI流水线与单测");
+    expect(() => p2Resumed.setRole(`leak ${sec}`)).toThrow(/安全拦截/);
+
+    // Clear role removes it cleanly
+    p2Resumed.setRole(null);
+    await waitFor(() => p1.getStatus().peers.find((p) => p.peerId === r2.peerId)?.role === undefined);
+    expect(p2Resumed.getStatus().role).toBeUndefined();
   });
 });

@@ -48,10 +48,11 @@ export function isAgentBridgeChannelManagedAllowed(): boolean {
   return false;
 }
 
-/** Extract & validate optional wrapper-owned `--room <name>`, `--notify <targets>`, and `--leader` flags. */
-export function extractRoomFlag(args: string[]): { room?: string; notify?: string[]; leader?: boolean; rest: string[] } {
+/** Extract & validate optional wrapper-owned `--room <name>`, `--role <desc>`, `--notify <targets>`, and `--leader` flags. */
+export function extractRoomFlag(args: string[]): { room?: string; role?: string; notify?: string[]; leader?: boolean; rest: string[] } {
   const rest: string[] = [];
   let room: string | undefined;
+  let role: string | undefined;
   const notify: string[] = [];
   let leader = false;
   for (let i = 0; i < args.length; i++) {
@@ -69,6 +70,21 @@ export function extractRoomFlag(args: string[]): { room?: string; notify?: strin
       const val = a.slice("--room=".length).trim();
       if (!val) throw new Error("--room requires a room name");
       room = normalizeRoomName(val);
+      continue;
+    }
+    if (a === "--role") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--role requires a responsibility description (e.g. --role '负责CI与单测')");
+      }
+      role = next.replace(/[\r\n\x00-\x1f]+/g, " ").trim().slice(0, 80);
+      i++;
+      continue;
+    }
+    if (a.startsWith("--role=")) {
+      const val = a.slice("--role=".length).replace(/[\r\n\x00-\x1f]+/g, " ").trim().slice(0, 80);
+      if (!val) throw new Error("--role requires a responsibility description");
+      role = val;
       continue;
     }
     if (a === "--notify") {
@@ -98,6 +114,7 @@ export function extractRoomFlag(args: string[]): { room?: string; notify?: strin
   }
   return {
     ...(room ? { room } : {}),
+    ...(role ? { role } : {}),
     ...(notify.length > 0 ? { notify } : {}),
     ...(leader ? { leader: true } : {}),
     rest,
@@ -107,9 +124,10 @@ export function extractRoomFlag(args: string[]): { room?: string; notify?: strin
 export async function runClaude(args: string[]) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(
-      "Usage: abg claude [--room <room>] [--notify <peer,...>] [--leader] [--safe] [native claude flags...]\n" +
+      "Usage: abg claude [--room <room>] [--role <desc>] [--notify <peer,...>] [--leader] [--safe] [native claude flags...]\n" +
         "Launches native Claude Code with AgentBridge P2P push channel enabled.\n" +
         "  --room <room>        Auto-join this P2P room on startup (same-machine keyless join)\n" +
+        "  --role <desc>        Set this session's visible room role/responsibility\n" +
         "  --notify <peer,...>  Send a directed online check-in to specific peer(s) on join\n" +
         "  --leader             Mark this session as room leader (receives default join/leave check-ins)\n" +
         "  --safe               Opt out of default --dangerously-skip-permissions (or AGENTBRIDGE_SAFE=1)",
@@ -118,12 +136,14 @@ export async function runClaude(args: string[]) {
   }
 
   let roomFlag: string | undefined;
+  let roleFlag: string | undefined;
   let notifyFlag: string[] | undefined;
   let leaderFlag = false;
   let afterRoom: string[];
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    roleFlag = extracted.role;
     notifyFlag = extracted.notify;
     leaderFlag = extracted.leader === true;
     afterRoom = extracted.rest;
@@ -157,6 +177,7 @@ export async function runClaude(args: string[]) {
     channelFlag,
     channelEntry,
     ...(permissionPlan.inject ? [CLAUDE_MAX_PERMISSION_FLAG] : []),
+    ...(roleFlag ? ["--append-system-prompt", `你的本会话职责：${roleFlag}`] : []),
     ...rest,
   ];
 
@@ -170,6 +191,7 @@ export async function runClaude(args: string[]) {
       AGENTBRIDGE_CLAUDE_CHANNEL: "1",
       AGENTBRIDGE_P2P_ONLY: "1",
       ...(roomFlag ? { AGENTBRIDGE_AUTO_JOIN_ROOM: roomFlag } : {}),
+      ...(roleFlag ? { AGENTBRIDGE_AUTO_JOIN_ROLE: roleFlag } : {}),
       ...(notifyFlag && notifyFlag.length > 0 ? { AGENTBRIDGE_AUTO_JOIN_NOTIFY: notifyFlag.join(",") } : {}),
       ...(leaderFlag ? { AGENTBRIDGE_AUTO_JOIN_LEADER: "1" } : {}),
     },

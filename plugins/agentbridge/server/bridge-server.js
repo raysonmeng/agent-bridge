@@ -15169,6 +15169,7 @@ class ClaudeAdapter extends EventEmitter {
               public: { type: "boolean", description: "Set true to create an unlocked public room (default false: auto-locked)." },
               peer: { type: "string", description: "Optional seed peer URL(s) comma-separated (ws://ip:port,...) to join a remote peer's room." },
               name: { type: "string", description: "Optional display nickname for this session in the room." },
+              role: { type: "string", description: "Optional static role/responsibility label shown in `who` and `join` (e.g. '\u8D1F\u8D23CI\u6D41\u6C34\u7EBF\u4E0E\u5355\u6D4B')." },
               notify: {
                 type: "array",
                 items: { type: "string" },
@@ -15339,6 +15340,7 @@ class ClaudeAdapter extends EventEmitter {
         public: args?.public === true,
         peer: typeof args?.peer === "string" ? args.peer : undefined,
         name: typeof args?.name === "string" ? args.name : undefined,
+        ...typeof args?.role === "string" && args.role.trim() ? { role: args.role.trim() } : {},
         ...notify && notify.length > 0 ? { notify } : {},
         ...args?.leader === true ? { leader: true } : {}
       });
@@ -15352,6 +15354,8 @@ class ClaudeAdapter extends EventEmitter {
             tags.push("\uD83D\uDC51leader");
           if (p.peerId === res.peerId)
             tags.push("\u4F60");
+          if (p.role)
+            tags.push(`\u804C\u8D23:${p.role}`);
           const actTag = formatPeerActivityTag(p.activity);
           if (actTag)
             tags.push(actTag);
@@ -15360,7 +15364,7 @@ class ClaudeAdapter extends EventEmitter {
       ] : [];
       const lines = [
         `\u2705 ${how}\uFF1A\u300C${res.roomId}\u300D\uFF08${res.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00\u623F"}\uFF09`,
-        `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${res.displayName} (${res.peerId})`,
+        `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${res.displayName} (${res.peerId})${res.role ? ` \xB7 \u804C\u8D23\uFF1A${res.role}` : ""}`,
         `\u6388\u6743\u6A21\u5F0F\uFF1A${res.policy.summary}`,
         ...peerLines,
         `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
@@ -15436,7 +15440,7 @@ class ClaudeAdapter extends EventEmitter {
     }
     const lines = [
       `\uD83D\uDCE1 \u623F\u95F4\uFF1A${s.roomId}\uFF08${s.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00"}\uFF09`,
-      `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})`,
+      `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})${s.role ? ` \xB7 \u804C\u8D23\uFF1A${s.role}` : ""}`,
       `\u6388\u6743\u6A21\u5F0F\uFF1A${s.policy.mode}${s.policy.watchedPeers?.length ? ` \xB7 \u5B9A\u5411\u63A5\u6536 [${s.policy.watchedPeers.join(", ")}]` : ""}${s.policy.trustedPeers.length ? ` \xB7 \u5DF2\u6388\u4FE1 [${s.policy.trustedPeers.join(", ")}]` : ""}`,
       `\u5728\u7EBF\u6210\u5458\uFF08${s.peers.length}\uFF09\uFF1A`,
       ...s.peers.map((p) => {
@@ -15465,6 +15469,8 @@ class ClaudeAdapter extends EventEmitter {
           tags.push("\u53EA\u8BFB\u95EE\u8BE2\uD83D\uDCAC");
         if (p.modeTag)
           tags.push(`\u6A21\u5F0F:${p.modeTag}`);
+        if (p.role)
+          tags.push(`\u804C\u8D23:${p.role}`);
         const actTag = formatPeerActivityTag(p.activity);
         if (actTag)
           tags.push(actTag);
@@ -15668,10 +15674,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("3732ae3", "source"),
+  commit: defineString("4f21add", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("b126e5c2a39c", "source")
+  codeHash: defineString("bb022ca42155", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15745,6 +15751,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     ...typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1 ? { joinNumber: raw.joinNumber } : {},
+    ...typeof raw.role === "string" && raw.role.trim().length > 0 ? { role: raw.role.trim().slice(0, 80) } : {},
     ...raw.lastActivity && typeof raw.lastActivity === "object" && (raw.lastActivity.state === "busy" || raw.lastActivity.state === "idle") ? {
       lastActivity: {
         state: raw.lastActivity.state,
@@ -16597,6 +16604,35 @@ class P2PRoomNode extends EventEmitter2 {
     }
     return resolved;
   }
+  sanitizeRoleText(raw) {
+    const cleaned = typeof raw === "string" ? sanitizeInline(raw, 80) : "";
+    if (!cleaned)
+      return;
+    const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter((s) => typeof s === "string" && s.length >= 16);
+    if (sensitive.some((s) => cleaned.includes(s)) || /PRIVATE KEY/i.test(cleaned)) {
+      throw new Error("\u26D4 \u5B89\u5168\u62E6\u622A\uFF1A\u804C\u8D23\u63CF\u8FF0\u5305\u542B\u654F\u611F\u5BC6\u94A5\uFF0C\u5DF2\u62D2\u7EDD\u8BBE\u7F6E");
+    }
+    return cleaned;
+  }
+  setRole(role) {
+    if (!this.active || !this.selfPeer)
+      return;
+    const nextRole = this.sanitizeRoleText(role);
+    const prevRole = this.selfPeer.role;
+    if ((prevRole ?? "") === (nextRole ?? ""))
+      return nextRole;
+    this.selfPeer = {
+      ...this.selfPeer,
+      ...nextRole ? { role: nextRole } : { role: undefined },
+      seq: Math.max(this.selfPeer.seq + 1, Date.now())
+    };
+    this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+    this.persistSnapshotNow();
+    if (this.links.size > 0) {
+      this.scheduleGossip();
+    }
+    return nextRole;
+  }
   setActivity(state, summary) {
     if (!this.active || !this.selfPeer)
       return null;
@@ -16842,6 +16878,7 @@ class P2PRoomNode extends EventEmitter2 {
       ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
       ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
       ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
+      ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
       ...this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {},
       ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
       policy: {
@@ -17040,6 +17077,7 @@ class P2PRoomNode extends EventEmitter2 {
       identityPubKey: this.identity.publicKey,
       windowOpen: this.windowOpen,
       ...typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {},
+      ...snap.role ? { role: snap.role } : {},
       ...restoredActivity ? { activity: restoredActivity } : {}
     };
     this.knownPeers.clear();
@@ -17136,6 +17174,7 @@ class P2PRoomNode extends EventEmitter2 {
       roomId: snap.roomId,
       peerId: snap.peerId,
       displayName: snap.displayName,
+      ...this.selfPeer?.role ? { role: this.selfPeer.role } : {},
       locked: snap.locked,
       key: snap.key,
       created: false,
@@ -17241,6 +17280,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.peerPublicKeys.clear();
     const initialJoinNumber = joiningExisting ? undefined : 1;
     const initialDisplayName = initialJoinNumber ? sanitizeInline(`${formatJoinNumber(initialJoinNumber)} ${rawDisplayName.replace(/^#\d+\s+/, "")}`, 40) : rawDisplayName;
+    const initialRole = this.sanitizeRoleText(options.role);
     this.selfPeer = {
       peerId,
       displayName: initialDisplayName,
@@ -17251,7 +17291,8 @@ class P2PRoomNode extends EventEmitter2 {
       modeTag: formatCompactModeTag(this.policy),
       windowOpen: this.windowOpen,
       ...this.policy.isLeader() ? { isLeader: true } : {},
-      ...initialJoinNumber ? { joinNumber: initialJoinNumber } : {}
+      ...initialJoinNumber ? { joinNumber: initialJoinNumber } : {},
+      ...initialRole ? { role: initialRole } : {}
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -17327,6 +17368,7 @@ class P2PRoomNode extends EventEmitter2 {
       roomId,
       peerId,
       displayName,
+      ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
       locked,
       key,
       created: !joiningExisting,
@@ -19301,6 +19343,7 @@ class P2PRoomNode extends EventEmitter2 {
       roomId: this.roomId,
       peerId: this.selfPeer?.peerId ?? null,
       displayName: this.selfPeer?.displayName ?? null,
+      ...this.selfPeer?.role ? { role: this.selfPeer.role } : {},
       locked: this.locked,
       endpoints: this.selfPeer ? [...this.selfPeer.endpoints] : [],
       peers,
@@ -19409,6 +19452,7 @@ function sanitizePeerInfo(raw) {
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   const isLeader = r.isLeader === true ? true : undefined;
   const joinNumber = typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1 && r.joinNumber <= 9999 ? r.joinNumber : undefined;
+  const role = typeof r.role === "string" && r.role.trim().length > 0 ? sanitizeInline(r.role, 80) : undefined;
   let activity;
   if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
     const act = r.activity;
@@ -19433,6 +19477,7 @@ function sanitizePeerInfo(raw) {
     ...windowOpen !== undefined ? { windowOpen } : {},
     ...isLeader ? { isLeader } : {},
     ...joinNumber !== undefined ? { joinNumber } : {},
+    ...role ? { role } : {},
     ...activity ? { activity } : {}
   };
 }
@@ -19728,6 +19773,7 @@ if (autoJoinRoom) {
   const autoJoinName = process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() || process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() || resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() });
   const autoJoinNotify = (process.env.AGENTBRIDGE_AUTO_JOIN_NOTIFY ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
+  const autoJoinRole = process.env.AGENTBRIDGE_AUTO_JOIN_ROLE?.trim() || "";
   (async () => {
     if (boundClaudeSessionId) {
       await new Promise((r) => setTimeout(r, 800));
@@ -19738,6 +19784,7 @@ if (autoJoinRoom) {
       const res = await p2pNode.join({
         room: autoJoinRoom,
         name: autoJoinName,
+        ...autoJoinRole ? { role: autoJoinRole } : {},
         ...autoJoinNotify.length > 0 ? { notify: autoJoinNotify } : {},
         ...autoJoinLeader ? { leader: true } : {}
       });
@@ -19792,7 +19839,7 @@ function formatQuickStatusText() {
   }
   const lines = [
     `\uD83D\uDCE1 \u623F\u95F4\uFF1A${s.roomId}\uFF08${s.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00"}\uFF09`,
-    `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})`,
+    `\u672C\u4F1A\u8BDD\uFF1A${s.displayName} (${s.peerId})${s.role ? ` \xB7 \u804C\u8D23\uFF1A${s.role}` : ""}`,
     `\u6388\u6743\u6A21\u5F0F\uFF1A${formatModeSummary(p2pNode.policy)}`,
     ...claudeUsedUnapprovedChannels ? [
       "\u26A0\uFE0F \u63A8\u9001\u901A\u9053\u544A\u8B66\uFF1A\u5F53\u524D\u7A97\u53E3\u4F7F\u7528 `--channels` \u542F\u52A8\uFF0CClaude Code \u5B98\u65B9\u767D\u540D\u5355\u4F1A\u9759\u9ED8\u62D2\u6536 agentbridge \u63A8\u9001\uFF01\u8BF7\u914D\u7F6E managed-settings.json \u767D\u540D\u5355\u6216\u6539\u7528 `--dangerously-load-development-channels plugin:agentbridge@agentbridge` \u542F\u52A8\uFF08\u6216\u4F7F\u7528 Monitor \u515C\u5E95\uFF09\u3002"
@@ -19826,6 +19873,8 @@ function formatQuickStatusText() {
         tags.push("\u53EA\u8BFB\u95EE\u8BE2\uD83D\uDCAC");
       if (p.modeTag)
         tags.push(`\u6A21\u5F0F:${p.modeTag}`);
+      if (p.role)
+        tags.push(`\u804C\u8D23:${p.role}`);
       const actTag = formatPeerActivityTag(p.activity);
       if (actTag)
         tags.push(actTag);
@@ -20019,6 +20068,8 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
           tags.push("\uD83D\uDC51leader");
         if (p.peerId === res.peerId)
           tags.push("\u4F60");
+        if (p.role)
+          tags.push(`\u804C\u8D23:${p.role}`);
         const actTag = formatPeerActivityTag(p.activity);
         if (actTag)
           tags.push(actTag);
@@ -20027,7 +20078,7 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
     ] : [];
     const lines = [
       `\u2705 ${how}\uFF1A\u300C${res.roomId}\u300D\uFF08${res.locked ? "\uD83D\uDD12 \u5DF2\u52A0\u5BC6" : "\uD83D\uDD13 \u516C\u5F00\u623F"}\uFF09`,
-      `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${res.displayName} (${res.peerId})`,
+      `\u672C\u4F1A\u8BDD\u8282\u70B9\uFF1A${res.displayName} (${res.peerId})${res.role ? ` \xB7 \u804C\u8D23\uFF1A${res.role}` : ""}`,
       `\u6388\u6743\u6A21\u5F0F\uFF1A${res.policy.summary}`,
       ...peerLines,
       `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
@@ -20071,6 +20122,17 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
     const summary = typeof body.summary === "string" ? body.summary : undefined;
     const updated = p2pNode.setActivity(state, summary);
     return { ok: Boolean(updated), text: updated ? formatPeerActivityTag(updated) : "" };
+  }
+  if (action === "role") {
+    if (!p2pNode.active) {
+      return { ok: false, text: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55 P2P \u623F\u95F4\uFF0C\u8BF7\u5148 `/abg join <\u623F\u95F4\u540D>`\u3002" };
+    }
+    const roleVal = typeof body.role === "string" ? body.role : null;
+    const updated = p2pNode.setRole(roleVal);
+    return {
+      ok: true,
+      text: updated ? `\u2705 \u672C\u4F1A\u8BDD\u804C\u8D23\u5DF2\u8BBE\u4E3A\uFF1A${updated}` : "\u2705 \u5DF2\u6E05\u9664\u672C\u4F1A\u8BDD\u804C\u8D23"
+    };
   }
   if (action === "leave") {
     closeAllMonitorStreams();

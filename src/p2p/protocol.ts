@@ -51,6 +51,8 @@ export interface PeerInfo {
   isLeader?: boolean;
   /** Optional sequential 1-based join number in this room (formatted as `#01`, `#02`, ... for fast `@#01` / `#1` targeting). */
   joinNumber?: number;
+  /** Optional static responsibility/role label (e.g. `负责CI流水线与单测`, max 80 chars, room-visible, DLP-scrubbed). */
+  role?: string;
   /** Optional short live activity status (ONLY sent to verified same-machine & paired-machine peers; stripped for external guests!). */
   activity?: PeerActivity;
 }

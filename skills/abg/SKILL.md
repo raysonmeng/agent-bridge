@@ -12,8 +12,8 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 
 ```text
 常用命令（90% 场景）：
-  /abg join <房名> [--name <昵称>] [--notify <对方>] [--leader]  建房/进房（自动分配 #01/#02 编号，免密直入；--notify 定向报到）
-  /abg who                                     查看在线成员、编号、最终权限与实时忙闲动态
+  /abg join <房名> [--name <昵称>] [--role <职责>] [--notify <对方>] [--leader]  建房/进房（自动分配 #01/#02 编号，免密直入）
+  /abg who                                     查看在线成员、编号、职责、最终权限与实时忙闲动态
   /abg say @对方 <内容>                         定向 @ 发言（支持 @#01 / @短名；另支持 --all / --dm <短名>）
   /abg rooms                                   查看本机活跃房间列表
   /abg leave                                   退出当前房间并清除快照
@@ -26,7 +26,8 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
   /abg mute | /abg unmute                      免打扰（收进消息盒子，不清空提级名单）/ 恢复
   /abg wake <mention | all>                    切换唤醒范围（仅@你/私信 或 全盘广播，不改变信任关系）
   /abg leader [on | off]                       设为/取消本房 👑leader（接收未带 --notify 的成员上下线报到，无额外特权）
-  /abg doing <一句话动态 | idle>                更新本会话在 /abg who 里的实时忙闲状态（Claude 自动上报，仅对本机/绑定机可见）
+  /abg role <职责描述 | clear>                  设置/清除本会话的静态职责（全房可见，持久化，帮助大家一眼找对人）
+  /abg doing <一句话动态 | idle>                更新本会话在 /abg who 里的实时忙闲状态（Claude/Agy/Codex 自动上报，仅本机/绑定机可见）
   /abg invite                                  打印带局域网地址 + 密钥的跨机邀请卡
   /abg history [房名] [条数]                    查看来过房间的历史会话（关窗释放 32 人名额后仍可追溯）
   /abg inbox [top|bottom [N]] [--keep]         双端消息盒子（不传参默认拉顶部最旧 1 条；支持 peek/count/max <N>）

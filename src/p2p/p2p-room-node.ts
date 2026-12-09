@@ -141,6 +141,8 @@ export interface JoinRoomOptions {
   peer?: string | string[];
   /** Optional custom display name / peer label for this session. */
   name?: string;
+  /** Optional static role/responsibility description for this session (e.g. `负责CI流水线与单测`). */
+  role?: string;
   /** Optional list of peerIds or short names to send a directed online check-in notice to (`--notify`). */
   notify?: string[];
   /** Mark this session as a room `leader` (receives check-in notices when joiners omit `--notify`). */
@@ -158,6 +160,7 @@ export interface JoinRoomResult {
   roomId: string;
   peerId: string;
   displayName: string;
+  role?: string;
   locked: boolean;
   /** In-memory room key for generating invite cards; never logged or persisted. */
   key: string | null;
@@ -212,6 +215,7 @@ export interface RoomStatusSnapshot {
   roomId: string | null;
   peerId: string | null;
   displayName: string | null;
+  role?: string;
   locked: boolean;
   endpoints: string[];
   peers: Array<
@@ -586,6 +590,37 @@ export class P2PRoomNode extends EventEmitter {
     return resolved;
   }
 
+  private sanitizeRoleText(raw?: string | null): string | undefined {
+    const cleaned = typeof raw === "string" ? sanitizeInline(raw, 80) : "";
+    if (!cleaned) return undefined;
+    const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter(
+      (s): s is string => typeof s === "string" && s.length >= 16,
+    );
+    if (sensitive.some((s) => cleaned.includes(s)) || /PRIVATE KEY/i.test(cleaned)) {
+      throw new Error("⛔ 安全拦截：职责描述包含敏感密钥，已拒绝设置");
+    }
+    return cleaned;
+  }
+
+  /** Set or clear this session's optional static role/responsibility label (persisted & gossiped room-wide). */
+  setRole(role?: string | null): string | undefined {
+    if (!this.active || !this.selfPeer) return undefined;
+    const nextRole = this.sanitizeRoleText(role);
+    const prevRole = this.selfPeer.role;
+    if ((prevRole ?? "") === (nextRole ?? "")) return nextRole;
+    this.selfPeer = {
+      ...this.selfPeer,
+      ...(nextRole ? { role: nextRole } : { role: undefined }),
+      seq: Math.max(this.selfPeer.seq + 1, Date.now()),
+    };
+    this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+    this.persistSnapshotNow();
+    if (this.links.size > 0) {
+      this.scheduleGossip();
+    }
+    return nextRole;
+  }
+
   /**
    * Update this session's short live activity (`busy` / `idle` + optional 1-line summary) and gossip to trusted peers.
    * When transitioning to `idle` without a new summary, PRESERVES the last known summary so joiners / `who`
@@ -919,6 +954,7 @@ export class P2PRoomNode extends EventEmitter {
       ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
       ...(this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {}),
       ...(typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {}),
+      ...(this.selfPeer.role ? { role: this.selfPeer.role } : {}),
       ...(this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {}),
       ...(this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {}),
       policy: {
@@ -1154,6 +1190,7 @@ export class P2PRoomNode extends EventEmitter {
       identityPubKey: this.identity.publicKey,
       windowOpen: this.windowOpen,
       ...(typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {}),
+      ...(snap.role ? { role: snap.role } : {}),
       ...(restoredActivity ? { activity: restoredActivity } : {}),
     };
     this.knownPeers.clear();
@@ -1264,6 +1301,7 @@ export class P2PRoomNode extends EventEmitter {
       roomId: snap.roomId,
       peerId: snap.peerId,
       displayName: snap.displayName,
+      ...(this.selfPeer?.role ? { role: this.selfPeer.role } : {}),
       locked: snap.locked,
       key: snap.key,
       created: false,
@@ -1399,6 +1437,7 @@ export class P2PRoomNode extends EventEmitter {
     const initialDisplayName = initialJoinNumber
       ? sanitizeInline(`${formatJoinNumber(initialJoinNumber)} ${rawDisplayName.replace(/^#\d+\s+/, "")}`, 40)
       : rawDisplayName;
+    const initialRole = this.sanitizeRoleText(options.role);
     this.selfPeer = {
       peerId,
       displayName: initialDisplayName,
@@ -1410,6 +1449,7 @@ export class P2PRoomNode extends EventEmitter {
       windowOpen: this.windowOpen,
       ...(this.policy.isLeader() ? { isLeader: true } : {}),
       ...(initialJoinNumber ? { joinNumber: initialJoinNumber } : {}),
+      ...(initialRole ? { role: initialRole } : {}),
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -1497,6 +1537,7 @@ export class P2PRoomNode extends EventEmitter {
       roomId,
       peerId,
       displayName,
+      ...(this.selfPeer.role ? { role: this.selfPeer.role } : {}),
       locked,
       key,
       created: !joiningExisting,
@@ -3911,6 +3952,7 @@ export class P2PRoomNode extends EventEmitter {
       roomId: this.roomId,
       peerId: this.selfPeer?.peerId ?? null,
       displayName: this.selfPeer?.displayName ?? null,
+      ...(this.selfPeer?.role ? { role: this.selfPeer.role } : {}),
       locked: this.locked,
       endpoints: this.selfPeer ? [...this.selfPeer.endpoints] : [],
       peers,
@@ -4045,6 +4087,10 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1 && r.joinNumber <= 9999
       ? r.joinNumber
       : undefined;
+  const role =
+    typeof r.role === "string" && r.role.trim().length > 0
+      ? sanitizeInline(r.role, 80)
+      : undefined;
   let activity: PeerActivity | undefined;
   if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
     const act = r.activity as Record<string, unknown>;
@@ -4075,6 +4121,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     ...(windowOpen !== undefined ? { windowOpen } : {}),
     ...(isLeader ? { isLeader } : {}),
     ...(joinNumber !== undefined ? { joinNumber } : {}),
+    ...(role ? { role } : {}),
     ...(activity ? { activity } : {}),
   };
 }
