@@ -802,13 +802,31 @@ function formatInboxItemLine(item, selfPeerId) {
     tags.push("\u79C1\u4FE1");
   } else if (item.mentions.includes("*")) {
     tags.push("@\u6240\u6709\u4EBA");
-  } else if (selfPeerId && item.mentions.includes(selfPeerId)) {
-    tags.push("@\u4F60");
   } else if (item.mentions.length > 0) {
-    tags.push(`@${item.mentions.join(",")}`);
+    const others = selfPeerId ? item.mentions.filter((m) => m !== selfPeerId) : item.mentions;
+    if (others.length > 0) {
+      tags.push(`@${others.join(",")}`);
+    }
   }
   const tagStr = tags.length > 0 ? ` [${tags.join(" ")}]` : "";
   return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${tagStr}: ${item.text}`;
+}
+function formatBacklogItemLine(item, selfPeerId) {
+  const time = formatInboxTimestamp(item.ts);
+  const kindLabel = item.trusted ? "\u534F\u4F5C" : item.externalAsk ? "\u5916\u90E8\u95EE\u8BE2" : "\u53EA\u8BFB";
+  const tags = [kindLabel];
+  if (item.dmTo) {
+    tags.push("\u79C1\u4FE1");
+  } else if (item.mentions.includes("*")) {
+    tags.push("@\u6240\u6709\u4EBA");
+  } else if (item.mentions.length > 0) {
+    const others = selfPeerId ? item.mentions.filter((m) => m !== selfPeerId) : item.mentions;
+    if (others.length > 0) {
+      tags.push(`@${others.join(",")}`);
+    }
+  }
+  const tagStr = tags.map((t) => `[${t}]`).join(" ");
+  return `[${time}] ${tagStr} ${item.originName} (${item.originPeerId}): ${item.text}`;
 }
 
 class SessionPolicy {
@@ -1240,7 +1258,7 @@ class SessionPolicy {
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromLabel = `${sanitizeInline(payload.originName, 40)} (${fromPeerId})`;
     const body = scrubRoomText(payload.text);
-    const tag = isSystem ? "" : isDmToMe ? " [\u79C1\u4FE1]" : isDirectMention ? " [@\u4F60]" : isAtAll ? " [@\u6240\u6709\u4EBA]" : "";
+    const tag = isSystem ? "" : isDmToMe ? " [\u79C1\u4FE1]" : isAtAll ? " [@\u6240\u6709\u4EBA]" : "";
     const marker = isSystem ? P2P_SYSTEM_MARKER : trusted ? P2P_TRUSTED_MARKER : P2P_OBSERVE_MARKER;
     const isExternalAsk = !isSystem && !trusted && (this.mode === "local-trust" || this.mode === "trust");
     const renderedText = `${marker} [${sanitizeInline(payload.roomId, 64)}] ${fromLabel}${tag}\uFF1A\u300C${body}\u300D`;
@@ -1255,6 +1273,7 @@ class SessionPolicy {
       ...payload.dmTo ? { dmTo: payload.dmTo } : {},
       ts: payload.ts,
       trusted,
+      ...isExternalAsk ? { externalAsk: true } : {},
       wokeSession: shouldWake
     };
     const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
@@ -3647,10 +3666,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("2a62029", "source"),
+    commit: defineString("2491358", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("90c78a090834", "source")
+    codeHash: defineString("04bb9c931725", "source")
   });
 });
 
@@ -8214,7 +8233,7 @@ class P2PGatewayServer {
         const selfId = sess.node.currentPeerId;
         const summary = [
           `\uD83D\uDCEC[\u79BB\u7EBF\u79EF\u538B \xB7 \u5171 ${missed.length} \u6761${dropNote}]`,
-          ...missed.map((item) => formatInboxItemLine({ ...item, trusted: false }, selfId))
+          ...missed.map((item) => formatBacklogItemLine(item, selfId))
         ].join(`
 `);
         sess.agyQueue.push({ text: summary, trusted: false, backlog: true });

@@ -91,6 +91,8 @@ export interface InboxItem {
   dmTo?: string;
   ts: number;
   trusted: boolean;
+  /** True when untrusted external peer asked a question under default relationship mode (`local-trust`/`trust`). */
+  externalAsk?: boolean;
   wokeSession: boolean;
 }
 
@@ -157,13 +159,36 @@ export function formatInboxItemLine(item: InboxItem, selfPeerId?: string | null)
     tags.push("私信");
   } else if (item.mentions.includes("*")) {
     tags.push("@所有人");
-  } else if (selfPeerId && item.mentions.includes(selfPeerId)) {
-    tags.push("@你");
   } else if (item.mentions.length > 0) {
-    tags.push(`@${item.mentions.join(",")}`);
+    const others = selfPeerId ? item.mentions.filter((m) => m !== selfPeerId) : item.mentions;
+    if (others.length > 0) {
+      tags.push(`@${others.join(",")}`);
+    }
   }
   const tagStr = tags.length > 0 ? ` [${tags.join(" ")}]` : "";
   return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${tagStr}: ${item.text}`;
+}
+
+/**
+ * Format an offline backlog summary line: keeps read-only safety (NEVER emits `✅[房间协作指令]`),
+ * while preserving the original source kind (`[协作]` / `[外部问询]` / `[只读]`) and `[私信]`/`[@所有人]` tags.
+ */
+export function formatBacklogItemLine(item: InboxItem, selfPeerId?: string | null): string {
+  const time = formatInboxTimestamp(item.ts);
+  const kindLabel = item.trusted ? "协作" : item.externalAsk ? "外部问询" : "只读";
+  const tags: string[] = [kindLabel];
+  if (item.dmTo) {
+    tags.push("私信");
+  } else if (item.mentions.includes("*")) {
+    tags.push("@所有人");
+  } else if (item.mentions.length > 0) {
+    const others = selfPeerId ? item.mentions.filter((m) => m !== selfPeerId) : item.mentions;
+    if (others.length > 0) {
+      tags.push(`@${others.join(",")}`);
+    }
+  }
+  const tagStr = tags.map((t) => `[${t}]`).join(" ");
+  return `[${time}] ${tagStr} ${item.originName} (${item.originPeerId}): ${item.text}`;
 }
 
 export const DEFAULT_PEER_TRUST_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours default for per-room external peer elevation
@@ -739,7 +764,7 @@ export class SessionPolicy {
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromLabel = `${sanitizeInline(payload.originName, 40)} (${fromPeerId})`;
     const body = scrubRoomText(payload.text);
-    const tag = isSystem ? "" : isDmToMe ? " [私信]" : isDirectMention ? " [@你]" : isAtAll ? " [@所有人]" : "";
+    const tag = isSystem ? "" : isDmToMe ? " [私信]" : isAtAll ? " [@所有人]" : "";
     const marker = isSystem ? P2P_SYSTEM_MARKER : trusted ? P2P_TRUSTED_MARKER : P2P_OBSERVE_MARKER;
     const isExternalAsk = !isSystem && !trusted && (this.mode === "local-trust" || this.mode === "trust");
     const renderedText = `${marker} [${sanitizeInline(payload.roomId, 64)}] ${fromLabel}${tag}：「${body}」`;
@@ -755,6 +780,7 @@ export class SessionPolicy {
       ...(payload.dmTo ? { dmTo: payload.dmTo } : {}),
       ts: payload.ts,
       trusted,
+      ...(isExternalAsk ? { externalAsk: true } : {}),
       wokeSession: shouldWake,
     };
 

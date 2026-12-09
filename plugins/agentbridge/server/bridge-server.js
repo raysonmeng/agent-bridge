@@ -13920,10 +13920,11 @@ function formatInboxItemLine(item, selfPeerId) {
     tags.push("\u79C1\u4FE1");
   } else if (item.mentions.includes("*")) {
     tags.push("@\u6240\u6709\u4EBA");
-  } else if (selfPeerId && item.mentions.includes(selfPeerId)) {
-    tags.push("@\u4F60");
   } else if (item.mentions.length > 0) {
-    tags.push(`@${item.mentions.join(",")}`);
+    const others = selfPeerId ? item.mentions.filter((m) => m !== selfPeerId) : item.mentions;
+    if (others.length > 0) {
+      tags.push(`@${others.join(",")}`);
+    }
   }
   const tagStr = tags.length > 0 ? ` [${tags.join(" ")}]` : "";
   return `[${time}] ${badge} ${item.originName} (${item.originPeerId})${tagStr}: ${item.text}`;
@@ -14359,7 +14360,7 @@ class SessionPolicy {
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromLabel = `${sanitizeInline(payload.originName, 40)} (${fromPeerId})`;
     const body = scrubRoomText(payload.text);
-    const tag = isSystem ? "" : isDmToMe ? " [\u79C1\u4FE1]" : isDirectMention ? " [@\u4F60]" : isAtAll ? " [@\u6240\u6709\u4EBA]" : "";
+    const tag = isSystem ? "" : isDmToMe ? " [\u79C1\u4FE1]" : isAtAll ? " [@\u6240\u6709\u4EBA]" : "";
     const marker = isSystem ? P2P_SYSTEM_MARKER : trusted ? P2P_TRUSTED_MARKER : P2P_OBSERVE_MARKER;
     const isExternalAsk = !isSystem && !trusted && (this.mode === "local-trust" || this.mode === "trust");
     const renderedText = `${marker} [${sanitizeInline(payload.roomId, 64)}] ${fromLabel}${tag}\uFF1A\u300C${body}\u300D`;
@@ -14374,6 +14375,7 @@ class SessionPolicy {
       ...payload.dmTo ? { dmTo: payload.dmTo } : {},
       ts: payload.ts,
       trusted,
+      ...isExternalAsk ? { externalAsk: true } : {},
       wokeSession: shouldWake
     };
     const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
@@ -15648,10 +15650,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("2a62029", "source"),
+  commit: defineString("2491358", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("90c78a090834", "source")
+  codeHash: defineString("04bb9c931725", "source")
 });
 
 // src/p2p/p2p-room-node.ts

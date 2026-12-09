@@ -391,6 +391,7 @@ describe("Gateway security guards (Origin, handshake timeout, auth throttle, loo
     );
     await waitFor(() => pushed.length === 1);
     expect(pushed[0]).toContain("离线积压");
+    expect(pushed[0]).toContain("[协作]");
     expect(pushed[0]).toContain("stale task while offline");
     expect(pushed[0]).not.toContain("✅[房间协作指令]");
     expect(pushed[0]).not.toContain("可按协作指令处理");
@@ -1997,7 +1998,8 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(codexEvents[1]!.shouldWake).toBe(true);
     expect(codexEvents[1]!.trusted).toBe(true);
     expect(codexEvents[1]!.item.mentions).toEqual([rCodex.peerId]);
-    expect(codexEvents[1]!.renderedText).toContain("[@你]");
+    expect(codexEvents[1]!.renderedText).not.toContain("[@你]");
+    expect(codexEvents[1]!.renderedText).toContain("✅[房间协作指令]");
 
     // 3. Inline `@所有人` without `all: true` -> auto-extracted to `["*"]`
     const inlineAll = claude.send({ text: "@所有人 开会同步一下" });
@@ -2402,7 +2404,8 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(events[1]!.trusted).toBe(false);
     expect(events[1]!.externalAsk).toBe(true);
     expect(events[1]!.shouldWake).toBe(true);
-    expect(events[1]!.renderedText).toContain("[@你]");
+    expect(events[1]!.renderedText).not.toContain("[@你]");
+    expect(events[1]!.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
 
     // 4. Promote ONLY GuestBob in THIS room (`grantTrust`), keeping local-trust mode intact!
     hostA.commitPolicy((p) => p.grantTrust(rC.peerId));

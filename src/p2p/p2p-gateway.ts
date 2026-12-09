@@ -19,7 +19,7 @@ import {
 } from "./port-router";
 import { listAllRoomSnapshots, defaultSnapshotDir } from "./room-snapshot";
 import { readRoomHistory } from "./room-history";
-import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant, type InboxItem } from "./session-policy";
+import { formatBacklogItemLine, formatModeSummary, initialPolicyRequiresGrant, type InboxItem } from "./session-policy";
 import { p2pRuntimeRoot } from "./mode-grant";
 import type { P2PControlAction } from "./p2p-daemon";
 import type { P2PAgentType } from "./protocol";
@@ -631,7 +631,7 @@ export class P2PGatewayServer {
       void this.probeAgySessionActivity(sess);
 
       // Flush any backlog received while Antigravity was offline strictly as a read-only summary
-      // (no trusted instruction badges or execution hints) and disclose any dropped count.
+      // (no trusted instruction badges or execution hints; preserves original `[协作]`/`[外部问询]`/`[只读]` source kind).
       if (sess.pendingBacklog.length > 0 && sess.node.active) {
         const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
         const dropped = sess.droppedBacklogCount;
@@ -640,9 +640,7 @@ export class P2PGatewayServer {
         const selfId = sess.node.currentPeerId;
         const summary = [
           `📬[离线积压 · 共 ${missed.length} 条${dropNote}]`,
-          ...missed.map((item) =>
-            formatInboxItemLine({ ...item, trusted: false }, selfId),
-          ),
+          ...missed.map((item) => formatBacklogItemLine(item, selfId)),
         ].join("\n");
         sess.agyQueue.push({ text: summary, trusted: false, backlog: true });
         this.scheduleAgyFlush(sess);
