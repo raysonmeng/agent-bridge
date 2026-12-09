@@ -70,10 +70,12 @@ export interface ChatPayload {
   dmTo?: string;
   hop: number;
   ts: number;
-  /** Optional Ed25519 signature by originPeerId over immutable message fields (protects 1-hop relays & trust). */
+  /** Optional Ed25519 signature by originPeerId over immutable message fields (v2 for full rolling-upgrade compat). */
   originSig?: string;
-  /** Signature transcript version: 3 (covers kind + originName + originAgentType); 2 = legacy without kind; absent = legacy v1. */
+  /** Signature transcript version for `originSig`: 2 (rolling-upgrade default) or 3 (single-sig v3 nodes); absent = legacy v1. */
   originSigV?: 2 | 3;
+  /** Optional Ed25519 v3 signature additionally binding `payload.kind` (protects 1-hop relay `chat` <-> `system` tampering while staying 100% readable by older v2 nodes!). */
+  originSigV3?: string;
 }
 
 export interface PeerIdentityKeypair {
@@ -404,6 +406,16 @@ export function signChatPayload(privateKeyBase64: string, payload: ChatPayload):
   return cryptoSign(null, transcript, keyObj).toString("base64");
 }
 
+/** Sign with v3 transcript (covering `kind`) for the dual-signature `originSigV3` field. */
+export function signChatPayloadV3(privateKeyBase64: string, payload: ChatPayload): string {
+  const keyObj = createPrivateKey({
+    key: Buffer.from(privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8",
+  });
+  return cryptoSign(null, chatSignatureTranscriptV3(payload), keyObj).toString("base64");
+}
+
 export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload): "v3" | "v2" | "v1" | false {
   if (typeof publicKeyBase64 !== "string" || !publicKeyBase64) return false;
   if (typeof payload.originSig !== "string" || !payload.originSig) return false;
@@ -412,6 +424,15 @@ export function verifyChatPayload(publicKeyBase64: string, payload: ChatPayload)
     const sig = Buffer.from(payload.originSig, "base64");
     if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64) return false;
     const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+
+    // Dual-signature path (rolling-upgrade safe): if `originSigV3` is present, it MUST verify against v3!
+    if (typeof payload.originSigV3 === "string" && payload.originSigV3.length > 0) {
+      const sig3 = Buffer.from(payload.originSigV3, "base64");
+      if (sig3.length !== 64) return false;
+      return cryptoVerify(null, chatSignatureTranscriptV3(payload), keyObj, sig3) ? "v3" : false;
+    }
+
+    // Single-signature v3 path (nodes that put v3 directly in `originSig`)
     if (cryptoVerify(null, chatSignatureTranscriptV3(payload), keyObj, sig)) {
       return "v3";
     }

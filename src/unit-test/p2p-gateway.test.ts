@@ -2572,7 +2572,7 @@ describe("Restart persistence with exact authorization restoration", () => {
   });
 
   test("red-team security audit fixes: kind signing, external system-notice anti-abuse, DLP keys, scrubRoomText, queue isolation, CLI guards & Ed25519 key validation", async () => {
-    const { generateIdentityKeypair, signChatPayload, verifyChatPayload, generatePeerId } = await import("../p2p/protocol");
+    const { generateIdentityKeypair, signChatPayload, signChatPayloadV3, verifyChatPayload, generatePeerId } = await import("../p2p/protocol");
     const { scrubRoomText } = await import("../p2p/session-policy");
     const { ensureMachineIdentity, parseMachinePairingCard } = await import("../p2p/machine-trust");
     const { detectAgentSessionHost } = await import("../cli/machine");
@@ -2597,6 +2597,23 @@ describe("Restart persistence with exact authorization restoration", () => {
     chatPayload.originSig = signChatPayload(kp.privateKey, chatPayload);
     expect(verifyChatPayload(kp.publicKey, chatPayload)).toBe("v3");
     expect(verifyChatPayload(kp.publicKey, { ...chatPayload, kind: "system" })).toBe(false);
+
+    // 1b. Dual-signature (v2 `originSig` + v3 `originSigV3`):
+    //     - Older v2-only nodes verify `originSig` cleanly (zero dropped chats on rolling upgrades!)
+    //     - Upgraded nodes verify `originSigV3` and STILL reject `kind` tampering!
+    const dualPayload: any = {
+      ...chatPayload,
+      messageId: "rt-kind-dual-1",
+      originSigV: 2,
+      originSig: undefined,
+      originSigV3: undefined,
+    };
+    dualPayload.originSig = signChatPayload(kp.privateKey, dualPayload);
+    dualPayload.originSigV3 = signChatPayloadV3(kp.privateKey, dualPayload);
+    expect(verifyChatPayload(kp.publicKey, dualPayload)).toBe("v3");
+    expect(verifyChatPayload(kp.publicKey, { ...dualPayload, kind: "system" })).toBe(false);
+    // Stripping `originSigV3` simulates an older v2-only verifier checking `originSig` -> MUST pass as "v2"!
+    expect(verifyChatPayload(kp.publicKey, { ...dualPayload, originSigV3: undefined })).toBe("v2");
 
     // 2. peerId suffix has >= 6 hex chars (24-bit entropy)
     const generatedId = generatePeerId("claude", "sec");

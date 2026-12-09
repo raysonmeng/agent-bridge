@@ -29,6 +29,7 @@ import {
   parsePeerUrls,
   sanitizeInline,
   signChatPayload,
+  signChatPayloadV3,
   signIdentityProof,
   verifyChatPayload,
   verifyHandshakeProof,
@@ -755,8 +756,9 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
-      payload.originSigV = 3;
+      payload.originSigV = 2;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
+      payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
     }
     this.rememberMessageId(payload.messageId);
     if (opts.targetLink) {
@@ -3273,8 +3275,9 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
-      payload.originSigV = 3;
+      payload.originSigV = 2;
       payload.originSig = signChatPayload(this.identity.privateKey, payload);
+      payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
     }
 
     this.rememberMessageId(payload.messageId);

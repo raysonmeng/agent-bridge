@@ -610,6 +610,14 @@ function signChatPayload(privateKeyBase64, payload) {
   const transcript = payload.originSigV === 2 ? chatSignatureTranscriptV2(payload) : chatSignatureTranscriptV3(payload);
   return cryptoSign(null, transcript, keyObj).toString("base64");
 }
+function signChatPayloadV3(privateKeyBase64, payload) {
+  const keyObj = createPrivateKey({
+    key: Buffer.from(privateKeyBase64, "base64"),
+    format: "der",
+    type: "pkcs8"
+  });
+  return cryptoSign(null, chatSignatureTranscriptV3(payload), keyObj).toString("base64");
+}
 function verifyChatPayload(publicKeyBase64, payload) {
   if (typeof publicKeyBase64 !== "string" || !publicKeyBase64)
     return false;
@@ -621,6 +629,12 @@ function verifyChatPayload(publicKeyBase64, payload) {
     if (pubDer.length < 32 || pubDer.length > 128 || sig.length !== 64)
       return false;
     const keyObj = createPublicKey({ key: pubDer, format: "der", type: "spki" });
+    if (typeof payload.originSigV3 === "string" && payload.originSigV3.length > 0) {
+      const sig3 = Buffer.from(payload.originSigV3, "base64");
+      if (sig3.length !== 64)
+        return false;
+      return cryptoVerify(null, chatSignatureTranscriptV3(payload), keyObj, sig3) ? "v3" : false;
+    }
     if (cryptoVerify(null, chatSignatureTranscriptV3(payload), keyObj, sig)) {
       return "v3";
     }
@@ -3721,10 +3735,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("7e8ad8f", "source"),
+    commit: defineString("bc63aec", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("882fd2d798ac", "source")
+    codeHash: defineString("d9c392075c25", "source")
   });
 });
 
@@ -5262,8 +5276,9 @@ var init_p2p_room_node = __esm(() => {
         ts: Date.now()
       };
       if (this.identity) {
-        payload.originSigV = 3;
+        payload.originSigV = 2;
         payload.originSig = signChatPayload(this.identity.privateKey, payload);
+        payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
       }
       this.rememberMessageId(payload.messageId);
       if (opts.targetLink) {
@@ -7317,8 +7332,9 @@ var init_p2p_room_node = __esm(() => {
         ts: Date.now()
       };
       if (this.identity) {
-        payload.originSigV = 3;
+        payload.originSigV = 2;
         payload.originSig = signChatPayload(this.identity.privateKey, payload);
+        payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
       }
       this.rememberMessageId(payload.messageId);
       const delivered = this.dispatchPayload(payload);
