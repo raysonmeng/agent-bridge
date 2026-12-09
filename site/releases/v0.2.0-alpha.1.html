@@ -1,0 +1,962 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentBridge v0.2.0-alpha.1 Release — 单端口 P2P 多智能体协作房间</title>
+<meta name="description" content="AgentBridge v0.2.0-alpha.1 Alpha 发布页：单端口 18765 无中心 P2P 协作房间，Claude Code / Codex / Antigravity 零重启跨机协同，8 大实战场景速查与完整变更清单。" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M13 26 L25 35 L13 44' stroke='%23b892ff' stroke-width='7' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M51 26 L39 35 L51 44' stroke='%236cc5e0' stroke-width='7' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M13 20 Q32 4 51 20' stroke='%233ddc97' stroke-width='6' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
+<style>
+:root {
+  --bg: #05070c;
+  --bg2: #0a0e17;
+  --panel: rgba(16, 21, 33, .78);
+  --panel-solid: #101521;
+  --panel2: #0b0f19;
+  --text: #edf1f8;
+  --muted: #98a3b8;
+  --dim: #616d82;
+  --border: rgba(255, 255, 255, .08);
+  --border-hi: rgba(255, 255, 255, .17);
+  --accent: #3ddc97;
+  --accent-soft: rgba(61, 220, 151, .14);
+  --cyan: #6cc5e0;
+  --cyan-soft: rgba(108, 197, 224, .14);
+  --claude: #b892ff;
+  --claude-soft: rgba(184, 146, 255, .14);
+  --amber: #f5b942;
+  --amber-soft: rgba(245, 185, 66, .14);
+  --rose: #ff6b81;
+  --rose-soft: rgba(255, 107, 129, .13);
+  --radius: 16px;
+  --shadow: 0 24px 64px rgba(0, 0, 0, .55);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+::selection { background: rgba(61, 220, 151, .3); color: #fff; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* Ambient background */
+.ambient {
+  position: fixed; inset: 0; pointer-events: none; z-index: -1; overflow: hidden;
+  background:
+    radial-gradient(900px 540px at 14% -6%, rgba(184, 146, 255, .15), transparent 62%),
+    radial-gradient(840px 520px at 88% 6%, rgba(108, 197, 224, .14), transparent 60%),
+    radial-gradient(760px 500px at 50% 92%, rgba(61, 220, 151, .09), transparent 65%);
+}
+.grid-bg {
+  position: fixed; inset: 0; pointer-events: none; z-index: -1;
+  background-image:
+    linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 80% 60% at 50% 18%, #000 30%, transparent 85%);
+}
+
+/* Sticky Top Nav */
+.topbar {
+  position: sticky; top: 0; z-index: 40;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  background: rgba(5, 7, 12, .76);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-in {
+  max-width: 1140px; margin: 0 auto; padding: 12px 24px;
+  display: flex; align-items: center; gap: 16px; justify-content: space-between;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); text-decoration: none !important; }
+.brand-badge {
+  font-size: 11px; font-weight: 700; letter-spacing: .04em;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(61,220,151,.32);
+}
+.nav-links { display: flex; align-items: center; gap: 20px; font-size: 13.5px; }
+.nav-links a { color: var(--muted); transition: color .18s; }
+.nav-links a:hover { color: var(--text); text-decoration: none; }
+.nav-cta {
+  padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  background: linear-gradient(135deg, var(--accent), #25c2a0); color: #04130c !important;
+  box-shadow: 0 0 24px rgba(61, 220, 151, .28);
+}
+
+.wrap { max-width: 1140px; margin: 0 auto; padding: 0 24px; }
+section { padding: 78px 0; position: relative; }
+section + section::before {
+  content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: min(100% - 48px, 1080px); height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.1), transparent);
+}
+
+/* Hero */
+.hero { padding: 72px 0 64px; }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); gap: 38px; align-items: center; }
+.hero-grid > * { min-width: 0; }
+.eyebrow {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+  background: rgba(255,255,255,.04); border: 1px solid var(--border-hi); color: var(--cyan);
+  margin-bottom: 18px;
+}
+.pulse-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  box-shadow: 0 0 0 0 rgba(61, 220, 151, .7);
+  animation: pulse 2s infinite;
+}
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 rgba(61, 220, 151, .7); }
+  70% { box-shadow: 0 0 0 10px rgba(61, 220, 151, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0); }
+}
+h1 {
+  margin: 0 0 16px;
+  font-size: clamp(2.1rem, 4.3vw, 3.25rem);
+  line-height: 1.12; letter-spacing: -.03em; font-weight: 800;
+}
+.grad {
+  background: linear-gradient(120deg, #ffffff 10%, var(--claude) 45%, var(--cyan) 74%, var(--accent) 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.hero-sub { font-size: 16.5px; color: var(--muted); margin: 0 0 26px; max-width: 560px; }
+.install-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px 10px 16px; border-radius: 12px;
+  background: rgba(11, 15, 25, .92); border: 1px solid var(--border-hi);
+  box-shadow: var(--shadow); max-width: 540px; width: 100%; min-width: 0;
+}
+.install-bar code { font-size: 13.5px; color: #e2f9ee; overflow-x: auto; white-space: nowrap; min-width: 0; flex: 1; }
+.btn-copy {
+  flex-shrink: 0; border: 1px solid rgba(61,220,151,.35); background: var(--accent-soft);
+  color: var(--accent); font-size: 12.5px; font-weight: 600; padding: 6px 12px;
+  border-radius: 8px; cursor: pointer; transition: all .16s;
+}
+.btn-copy:hover { background: var(--accent); color: #04130c; }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 18px; }
+.btn-ghost {
+  display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 10px;
+  font-size: 13.5px; color: var(--text); background: rgba(255,255,255,.04);
+  border: 1px solid var(--border); transition: border-color .16s, background .16s;
+}
+.btn-ghost:hover { border-color: var(--border-hi); background: rgba(255,255,255,.07); text-decoration: none; }
+
+/* Metrics Ribbon */
+.metrics {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 42px;
+}
+.metric {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+  padding: 16px 18px; backdrop-filter: blur(10px);
+}
+.metric-val { font-size: 24px; font-weight: 800; letter-spacing: -.02em; line-height: 1.2; }
+.metric-val.green { color: var(--accent); }
+.metric-val.purple { color: var(--claude); }
+.metric-val.cyan { color: var(--cyan); }
+.metric-val.amber { color: var(--amber); }
+.metric-lbl { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+
+/* Animated P2P Mesh Card */
+.mesh-card {
+  position: relative; border-radius: 20px; padding: 20px;
+  background: linear-gradient(160deg, rgba(18, 24, 38, .92), rgba(9, 12, 20, .95));
+  border: 1px solid var(--border-hi); box-shadow: var(--shadow); overflow: hidden;
+}
+.mesh-card::after {
+  content: ""; position: absolute; inset: -1px; border-radius: 20px; pointer-events: none;
+  background: linear-gradient(135deg, rgba(184,146,255,.18), transparent 40%, rgba(61,220,151,.18));
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude; padding: 1px;
+}
+.mesh-head {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 12px; color: var(--muted); margin-bottom: 12px;
+}
+.dots { display: flex; gap: 6px; }
+.dots span { width: 9px; height: 9px; border-radius: 50%; background: rgba(255,255,255,.18); }
+.dots span:nth-child(1) { background: #ff5f56; }
+.dots span:nth-child(2) { background: #ffbd2e; }
+.dots span:nth-child(3) { background: #27c93f; }
+.mesh-svg { width: 100%; height: auto; display: block; }
+.flow-line {
+  stroke-dasharray: 6 7;
+  animation: dash 1.8s linear infinite;
+}
+.flow-line-slow {
+  stroke-dasharray: 5 8;
+  animation: dash 2.8s linear infinite reverse;
+}
+@keyframes dash { to { stroke-dashoffset: -26; } }
+.live-who {
+  margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+  background: #070a11; border: 1px solid var(--border);
+  font-size: 12px; line-height: 1.65; color: #cfd8e8; overflow-x: auto; max-width: 100%;
+}
+.live-who .t-dim { color: var(--dim); }
+.live-who .t-green { color: var(--accent); }
+.live-who .t-cyan { color: var(--cyan); }
+.live-who .t-purple { color: var(--claude); }
+.live-who .t-amber { color: var(--amber); }
+
+/* Section Headers */
+.sec-kicker {
+  font-size: 12px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
+  color: var(--accent); margin-bottom: 8px;
+}
+h2 { font-size: clamp(1.6rem, 3vw, 2.25rem); margin: 0 0 10px; letter-spacing: -.025em; }
+.sec-lead { color: var(--muted); font-size: 15.5px; margin: 0 0 28px; max-width: 720px; }
+
+/* Interactive Scenario Finder (THE centerpiece) */
+.scenario-shell {
+  display: grid; grid-template-columns: 340px 1fr; gap: 22px; align-items: stretch;
+}
+.scenario-list {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.sc-btn {
+  width: 100%; text-align: left; cursor: pointer;
+  padding: 13px 15px; border-radius: 13px;
+  background: rgba(16, 21, 33, .6); border: 1px solid var(--border);
+  color: var(--text); transition: all .18s;
+  display: flex; align-items: flex-start; gap: 11px;
+}
+.sc-btn:hover { border-color: var(--border-hi); background: rgba(24, 31, 48, .8); transform: translateX(2px); }
+.sc-btn.active {
+  background: linear-gradient(135deg, rgba(61, 220, 151, .14), rgba(108, 197, 224, .09));
+  border-color: rgba(61, 220, 151, .52);
+  box-shadow: 0 8px 28px rgba(0,0,0,.35), inset 0 0 0 1px rgba(61,220,151,.15);
+}
+.sc-ico {
+  width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0;
+  display: grid; place-items: center; font-size: 15px;
+  background: rgba(255,255,255,.06);
+}
+.sc-btn.active .sc-ico { background: rgba(61,220,151,.2); }
+.sc-title { font-size: 14px; font-weight: 700; line-height: 1.3; }
+.sc-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+.sc-stage {
+  background: linear-gradient(165deg, rgba(17, 22, 35, .92), rgba(10, 14, 23, .95));
+  border: 1px solid var(--border-hi); border-radius: 18px; padding: 26px 28px;
+  box-shadow: var(--shadow); display: flex; flex-direction: column; justify-content: space-between;
+}
+.sc-tags { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.tag {
+  font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid transparent;
+}
+.tag-green { background: var(--accent-soft); color: var(--accent); border-color: rgba(61,220,151,.3); }
+.tag-purple { background: var(--claude-soft); color: var(--claude); border-color: rgba(184,146,255,.3); }
+.tag-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(108,197,224,.3); }
+.tag-amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,185,66,.3); }
+.tag-rose { background: var(--rose-soft); color: var(--rose); border-color: rgba(255,107,129,.3); }
+
+.sc-stage h3 { margin: 0 0 8px; font-size: 22px; letter-spacing: -.02em; }
+.sc-desc { color: var(--muted); font-size: 14.5px; margin: 0 0 18px; }
+.sc-code-wrap {
+  position: relative; background: #060910; border: 1px solid var(--border);
+  border-radius: 12px; padding: 15px 16px; margin-bottom: 16px;
+}
+.sc-code-wrap pre {
+  margin: 0; font-size: 12.8px; line-height: 1.65; color: #dbe6f7; overflow-x: auto;
+}
+.sc-code-wrap .c { color: #67768f; }
+.sc-code-wrap .k { color: var(--accent); }
+.sc-code-wrap .f { color: var(--cyan); }
+.sc-code-wrap .s { color: var(--claude); }
+.sc-copy { position: absolute; top: 10px; right: 10px; }
+
+.sc-outcome {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px;
+}
+.sc-box {
+  background: rgba(255,255,255,.03); border: 1px solid var(--border);
+  border-radius: 12px; padding: 12px 14px; font-size: 13px;
+}
+.sc-box strong { display: block; font-size: 12px; color: var(--cyan); margin-bottom: 4px; letter-spacing: .02em; }
+.sc-box.safe strong { color: var(--accent); }
+
+/* Trust 3-Tier Cards */
+.trust-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.trust-card {
+  border-radius: 16px; padding: 22px; background: var(--panel);
+  border: 1px solid var(--border); position: relative; overflow: hidden;
+  transition: transform .18s, border-color .18s;
+}
+.trust-card:hover { transform: translateY(-3px); border-color: var(--border-hi); }
+.trust-card.t-local { border-top: 3px solid var(--accent); }
+.trust-card.t-paired { border-top: 3px solid var(--cyan); }
+.trust-card.t-ext { border-top: 3px solid var(--amber); }
+.trust-pill { display: inline-block; font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; margin-bottom: 12px; }
+.trust-card h3 { margin: 0 0 8px; font-size: 17px; }
+.trust-card p { margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
+.trust-card ul { margin: 0; padding-left: 18px; font-size: 13px; color: #cfd8e8; }
+.trust-card li + li { margin-top: 5px; }
+
+/* Feature Bento Grid */
+.bento { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.bento-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+  padding: 22px; transition: border-color .18s, transform .18s;
+}
+.bento-card:hover { border-color: var(--border-hi); transform: translateY(-2px); }
+.bento-card.span-2 { grid-column: span 2; }
+.bento-icon { font-size: 22px; margin-bottom: 10px; }
+.bento-card h3 { margin: 0 0 8px; font-size: 16.5px; }
+.bento-card p { margin: 0; font-size: 13.5px; color: var(--muted); }
+.bento-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.chip {
+  font-size: 11.5px; padding: 2px 8px; border-radius: 6px;
+  background: rgba(255,255,255,.05); color: #cfd8e8; border: 1px solid var(--border);
+}
+
+/* Before vs After + Package Payload Tabs */
+.split-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.card-box {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 22px;
+}
+.card-box h3 { margin: 0 0 14px; font-size: 17px; display: flex; align-items: center; gap: 8px; }
+.diff-table, .pkg-table { width: 100%; border-collapse: collapse; font-size: 13.2px; }
+.diff-table th, .diff-table td, .pkg-table th, .pkg-table td {
+  padding: 10px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top;
+}
+.diff-table th, .pkg-table th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.diff-table tr:last-child td, .pkg-table tr:last-child td { border-bottom: none; }
+.old-v { color: #8c96aa; text-decoration: line-through; }
+.new-v { color: var(--accent); font-weight: 600; }
+
+/* Verification Grid */
+.e2e-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 12px; }
+.e2e-item {
+  background: rgba(13, 18, 29, .85); border: 1px solid var(--border); border-radius: 12px;
+  padding: 13px 14px; display: flex; gap: 10px; align-items: flex-start;
+}
+.e2e-badge {
+  font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px; flex-shrink: 0;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(61,220,151,.3);
+}
+.e2e-title { font-size: 13.5px; font-weight: 700; margin-bottom: 3px; }
+.e2e-note { font-size: 12px; color: var(--muted); }
+
+/* Breaking Callout */
+.callout {
+  border-radius: 16px; padding: 20px 22px;
+  background: linear-gradient(135deg, rgba(245, 185, 66, .1), rgba(255, 107, 129, .08));
+  border: 1px solid rgba(245, 185, 66, .35);
+  display: grid; grid-template-columns: 1fr auto; gap: 20px; align-items: center;
+}
+.callout h3 { margin: 0 0 6px; font-size: 16.5px; color: var(--amber); }
+.callout p { margin: 0; font-size: 13.5px; color: #dbe2f0; }
+
+footer {
+  padding: 40px 0 64px; text-align: center; color: var(--dim); font-size: 13px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 920px) {
+  .hero-grid, .scenario-shell, .trust-grid, .bento, .split-grid, .sc-outcome, .callout { grid-template-columns: minmax(0, 1fr); }
+  .bento-card.span-2 { grid-column: span 1; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .nav-links { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="ambient"></div>
+<div class="grid-bg"></div>
+
+<!-- Top Bar -->
+<header class="topbar">
+  <div class="topbar-in">
+    <a class="brand" href="../zh/index.html">
+      <svg width="26" height="26" viewBox="0 0 64 64" aria-hidden="true">
+        <path d="M13 26 L25 35 L13 44" stroke="#b892ff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        <path d="M51 26 L39 35 L51 44" stroke="#6cc5e0" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        <path d="M13 20 Q32 4 51 20" stroke="#3ddc97" stroke-width="5.5" stroke-linecap="round" fill="none"/>
+      </svg>
+      <span>AgentBridge</span>
+      <span class="brand-badge mono">v0.2.0-alpha.1</span>
+    </a>
+    <nav class="nav-links">
+      <a href="#scenarios">场景速查</a>
+      <a href="#trust">信任模型</a>
+      <a href="#highlights">核心升级</a>
+      <a href="#shipping">发布产物</a>
+      <a href="#verified">跨机实测</a>
+      <a class="nav-cta" href="#install">安装 Alpha</a>
+    </nav>
+  </div>
+</header>
+
+<!-- Hero -->
+<section class="hero">
+  <div class="wrap">
+    <div class="hero-grid">
+      <div>
+        <div class="eyebrow">
+          <span class="pulse-dot"></span>
+          <span>ALPHA RELEASE · 单端口 18765 · 零中心 P2P 协作房间</span>
+        </div>
+        <h1>多 Agent 协作，<br /><span class="grad">像进会议室一样简单</span></h1>
+        <p class="hero-sub">
+          告别重型 Broker 与 1v1 守护进程。现在，每台机器仅需一个常驻 <strong>18765</strong> 单端口网关，让 <strong>Claude Code、Codex、Antigravity</strong> 多个会话零重启组房：同机免密协作、跨机只读问询、顺延编号 <code>#NN</code>、职责 <code>--role</code> 与 0-Token 实时忙闲态一步到位。
+        </p>
+
+        <div class="install-bar" id="install">
+          <code class="mono" id="hero-cmd">npm install -g @raysonmeng/agentbridge@alpha &amp;&amp; abg init</code>
+          <button class="btn-copy" data-copy="npm install -g @raysonmeng/agentbridge@alpha && abg init">复制命令</button>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn-ghost" href="#scenarios">🧭 看看我该用哪个功能 →</a>
+          <a class="btn-ghost" href="../../docs/releases/v0.2.0-alpha.1.md">📄 Markdown Release Notes</a>
+          <a class="btn-ghost" href="https://github.com/raysonmeng/agent-bridge" target="_blank" rel="noopener">GitHub 仓库 ↗</a>
+        </div>
+      </div>
+
+      <!-- Animated Mesh Card -->
+      <div class="mesh-card">
+        <div class="mesh-head">
+          <div class="dots"><span></span><span></span><span></span></div>
+          <span class="mono">ws://*:18765 · 32 Peers/Room · Full Mesh</span>
+        </div>
+
+        <svg class="mesh-svg" viewBox="0 0 460 228" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AgentBridge 单端口 18765 P2P 协作房间拓扑">
+          <!-- Connection lines -->
+          <path d="M138 72 L308 58" stroke="#3ddc97" stroke-width="2" class="flow-line" opacity=".85"/>
+          <path d="M138 148 L308 58" stroke="#6cc5e0" stroke-width="1.6" class="flow-line-slow" opacity=".6"/>
+          <path d="M138 148 L308 168" stroke="#f5b942" stroke-width="1.8" class="flow-line" opacity=".75"/>
+          <path d="M138 72 L308 168" stroke="#b892ff" stroke-width="1.5" class="flow-line-slow" opacity=".55"/>
+
+          <!-- Mac Box -->
+          <rect x="12" y="14" width="186" height="198" rx="14" fill="#0b101b" stroke="rgba(61,220,151,.35)"/>
+          <text x="26" y="34" fill="#3ddc97" font-size="10.5" font-weight="700" font-family="ui-monospace,monospace">YOUR MAC · :18765</text>
+
+          <!-- Peer #01 -->
+          <rect x="24" y="46" width="162" height="48" rx="9" fill="#141b2d" stroke="rgba(184,146,255,.45)"/>
+          <text x="34" y="65" fill="#edf1f8" font-size="11.5" font-weight="700">#01 Claude · 👑leader</text>
+          <text x="34" y="82" fill="#b892ff" font-size="10" font-family="ui-monospace,monospace">职责:总控排期 · 🟡忙碌</text>
+
+          <!-- Peer #02 -->
+          <rect x="24" y="102" width="162" height="46" rx="9" fill="#141b2d" stroke="rgba(108,197,224,.4)"/>
+          <text x="34" y="121" fill="#edf1f8" font-size="11.5" font-weight="700">#02 Codex · 本机✅</text>
+          <text x="34" y="137" fill="#6cc5e0" font-size="10" font-family="ui-monospace,monospace">职责:后端单测 · 🟢空闲</text>
+
+          <!-- Peer #03 -->
+          <rect x="24" y="156" width="162" height="44" rx="9" fill="#141b2d" stroke="rgba(61,220,151,.35)"/>
+          <text x="34" y="174" fill="#edf1f8" font-size="11.5" font-weight="700">#03 Agy · 本机✅</text>
+          <text x="34" y="190" fill="#3ddc97" font-size="10" font-family="ui-monospace,monospace">职责:安全复审 · 🟢空闲</text>
+
+          <!-- Paired Machine -->
+          <rect x="282" y="18" width="166" height="82" rx="14" fill="#0b101b" stroke="rgba(108,197,224,.45)"/>
+          <text x="296" y="38" fill="#6cc5e0" font-size="10" font-weight="700" font-family="ui-monospace,monospace">PAIRED WIN/GPU · :18765</text>
+          <text x="296" y="59" fill="#edf1f8" font-size="12" font-weight="700">#04 CQWin · 绑定机✅</text>
+          <text x="296" y="77" fill="#98a3b8" font-size="10" font-family="ui-monospace,monospace">Ed25519 长期授权 · 跨房生效</text>
+
+          <!-- External Teammate -->
+          <rect x="282" y="122" width="166" height="86" rx="14" fill="#0b101b" stroke="rgba(245,185,66,.45)"/>
+          <text x="296" y="142" fill="#f5b942" font-size="10" font-weight="700" font-family="ui-monospace,monospace">TEAMMATE · :18765</text>
+          <text x="296" y="163" fill="#edf1f8" font-size="12" font-weight="700">#05 Bob · 只读问询💬</text>
+          <text x="296" y="181" fill="#98a3b8" font-size="10" font-family="ui-monospace,monospace">默认不改码 · 可选 2h trust</text>
+          <text x="296" y="197" fill="#616d82" font-size="9.5" font-family="ui-monospace,monospace">隐身保护: 看不到你的忙闲态</text>
+        </svg>
+
+        <div class="live-who mono">
+          <div class="t-dim">$ /abg who</div>
+          <div><span class="t-purple">#01 MacLead</span> 👑leader · <span class="t-green">[本机·协作✅]</span> · 职责:总控排期 · <span class="t-amber">🟡忙碌: 修复路由</span></div>
+          <div><span class="t-cyan">#02 CodexBob</span> · <span class="t-green">[本机·协作✅]</span> · 职责:后端单测 · <span class="t-green">🟢空闲·上次: 244/244 pass</span></div>
+          <div><span class="t-amber">#05 Bob</span> · <span class="t-amber">[外部·只读问询💬]</span> · 职责:前端联调</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Metrics -->
+    <div class="metrics">
+      <div class="metric">
+        <div class="metric-val green">18765</div>
+        <div class="metric-lbl">每机仅占 1 个固定端口 · 零中心服务器</div>
+      </div>
+      <div class="metric">
+        <div class="metric-val purple">-30,949 行</div>
+        <div class="metric-lbl">59 个提交架构瘦身 · 砍掉旧 Broker/Daemon</div>
+      </div>
+      <div class="metric">
+        <div class="metric-val cyan">244 / 244</div>
+        <div class="metric-lbl">ci:local 全绿 · 1,141 条断言 + 打包冒烟</div>
+      </div>
+      <div class="metric">
+        <div class="metric-val amber">11 / 11 PASS</div>
+        <div class="metric-lbl">Mac ↔ CQ Windows 实机跨网全场景验收</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Interactive Scenario Decision Matrix -->
+<section id="scenarios">
+  <div class="wrap">
+    <div class="sec-kicker">Scenario Playbook · 场景驱动速查</div>
+    <h2>什么场景，用什么功能？</h2>
+    <p class="sec-lead">不用死记命令表。点击左侧你当下遇到的真实协作场景，右侧直接给出<strong>最该用的能力、可直接复制的命令、以及你会看到的体验与安全边界</strong>。</p>
+
+    <div class="scenario-shell">
+      <div class="scenario-list" id="scenario-list" role="tablist" aria-label="AgentBridge 使用场景"></div>
+      <div class="sc-stage" id="scenario-stage" role="tabpanel"></div>
+    </div>
+  </div>
+</section>
+
+<!-- 3-Tier Relationship Trust -->
+<section id="trust">
+  <div class="wrap">
+    <div class="sec-kicker">Zero-Config Security · 关系即权限</div>
+    <h2>开箱即安全：三类关系密码学自动判定</h2>
+    <p class="sec-lead">握手瞬间用 <code>Ed25519</code> 签名、房间 <code>HMAC</code> 与 <code>0600</code> 本机密钥自动归类，无需写复杂 ACL，且经过 4 轮代码安全审计 + 独立红队攻防闭环。</p>
+
+    <div class="trust-grid">
+      <div class="trust-card t-local">
+        <span class="trust-pill tag-green">[本机 · 协作✅]</span>
+        <h3>同一台机器上的其他会话</h3>
+        <p>靠 <code>/tmp</code> 下 <code>0600</code> 本机共享密钥自动验身，同机入房甚至无需重复输 <code>--key</code>。</p>
+        <ul>
+          <li>可直接委派编码、跑测、修 Bug</li>
+          <li>可见全房 <code>🟡忙碌 / 🟢空闲</code> 实时状态</li>
+          <li>关窗即释名额，<code>--resume</code> 自动回房</li>
+        </ul>
+      </div>
+
+      <div class="trust-card t-paired">
+        <span class="trust-pill tag-cyan">[绑定机 · 协作✅]</span>
+        <h3>你自己的远程 Windows / GPU 算力机</h3>
+        <p>在主控机执行一次 <code>abg machine pair</code> 单向绑定 Ed25519 身份，跨所有房间生效。</p>
+        <ul>
+          <li>当成自己本机的远程分身直接干活</li>
+          <li>严禁 Agent 自行调 <code>machine pair</code> 越权</li>
+          <li><code>abg machine unpair</code> 全房秒级撤权</li>
+        </ul>
+      </div>
+
+      <div class="trust-card t-ext">
+        <span class="trust-pill tag-amber">[外部 · 只读问询💬]</span>
+        <h3>局域网 / VPN 里的同事或访客</h3>
+        <p>凭 <code>/abg invite</code> 邀请卡入房，默认严格只读，聊代码、查方案零心理负担。</p>
+        <ul>
+          <li>只查代码/文档答复，绝不改文件或跑写命令</li>
+          <li>自动隐藏你的 0-Token 实时活动状态</li>
+          <li>需动手时由人执行 <code>/abg trust #04</code>（2h 自动过期）</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Feature Bento Grid -->
+<section id="highlights">
+  <div class="wrap">
+    <div class="sec-kicker">What Changed · 五大核心进化</div>
+    <h2>从 v0.1.31 到 v0.2.0-alpha.1，到底调了哪些？</h2>
+    <p class="sec-lead">不只是换内核，而是把多 Agent 长期群聊中最痛的「找不到人、不知道谁在干嘛、消息炸屏、退房哑火、跨机不敢放权」一次解决。</p>
+
+    <div class="bento">
+      <div class="bento-card span-2">
+        <div class="bento-icon">🏷️</div>
+        <h3>顺延短号 <code>#NN</code> + 职责 <code>--role</code> + 0-Token 活态感知</h3>
+        <p>进房按顺序分配 <code>#01</code>、<code>#02</code>…，<code>say / --dm / --notify / trust / kick</code> 全线支持 <code>@#02</code> 极速寻址；成员可声明职责（<code>--role</code> / <code>/abg role</code>），进房即见全房花名册；自动采集 Claude Hooks、Agy Conversation、Codex SQLite 活动，空闲保留 <code>🟢空闲·上次: ...</code>，不烧 1 个 LLM Token。</p>
+        <div class="bento-chips">
+          <span class="chip mono">@#01 极速寻址</span>
+          <span class="chip mono">/abg role 职责声明</span>
+          <span class="chip mono">🟡忙碌 / 🟢空闲·上次</span>
+          <span class="chip mono">外部访客自动隐藏</span>
+        </div>
+      </div>
+
+      <div class="bento-card">
+        <div class="bento-icon">⚡</div>
+        <h3>单端口 18765 · 108ms 极速恢复</h3>
+        <p>全机共用一个 18765 端口，2 阶段并行恢复快照；按收件人定向缓存在线/离线信箱（上限 <strong>1000 条</strong>），24h 自动清幽灵并保留 TOFU 公钥钉扎。</p>
+        <div class="bento-chips">
+          <span class="chip mono">32 人/房</span>
+          <span class="chip mono">1000 离线信箱</span>
+        </div>
+      </div>
+
+      <div class="bento-card">
+        <div class="bento-icon">🔕</div>
+        <h3>精准防哑火 &amp; 抗噪音</h3>
+        <p><code>@</code> 已退房成员立即显式报错并附退房时间/原因；离房提醒只发近 1 小时互动对象与 <code>👑leader</code>；旁观者零打扰，<code>wake all</code> 旁听他人 <code>@</code> 自动降权只读。</p>
+        <div class="bento-chips">
+          <span class="chip mono">--mention-only 默认</span>
+          <span class="chip mono">旁听只读降权</span>
+        </div>
+      </div>
+
+      <div class="bento-card">
+        <div class="bento-icon">🛡️</div>
+        <h3>4 轮安全审计 + v2/v3 双签名平滑兼容</h3>
+        <p>内置出站 DLP 拦截密钥（覆盖 <code>say</code> 与 <code>role</code>）、SSRF Gossip 过滤、WS 限流、会话绑定 one-shot grant；双签名确保未重启旧窗口零丢消息。</p>
+        <div class="bento-chips">
+          <span class="chip mono">Ed25519</span>
+          <span class="chip mono">DLP 防泄密</span>
+          <span class="chip mono">v2+v3 双签</span>
+        </div>
+      </div>
+
+      <div class="bento-card">
+        <div class="bento-icon">🔌</div>
+        <h3>Claude / Codex / Antigravity 三端原生</h3>
+        <p>Claude 钩子 0-LLM 秒执行 <code>/abg</code> + 自动免弹窗 <code>--channels</code>；Codex 支持 <code>$abg</code> 与 Desktop <code>queue_1.sqlite</code> 原生唤醒；Antigravity 原生入房与状态采集。</p>
+        <div class="bento-chips">
+          <span class="chip mono">Claude Code</span>
+          <span class="chip mono">Codex CLI/Desktop</span>
+          <span class="chip mono">Antigravity</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Before/After + Shipping Contents -->
+<section id="shipping">
+  <div class="wrap">
+    <div class="sec-kicker">Architecture &amp; Artifacts · 改动对照与发布清单</div>
+    <h2>架构前后对比 &amp; 本次实际发布的内容</h2>
+    <p class="sec-lead">经 <code>npm pack --dry-run</code> 实测，发往 npm 的 <code>@raysonmeng/agentbridge</code> 共 <strong>23 个文件 · 412.7 kB（解压 1.8 MB）</strong>，零多余依赖。</p>
+
+    <div class="split-grid">
+      <div class="card-box">
+        <h3>🔄 相对 v0.1.31 架构大升级</h3>
+        <table class="diff-table">
+          <thead><tr><th>维度</th><th>v0.1.31 旧版</th><th>v0.2.0-alpha.1 新版</th></tr></thead>
+          <tbody>
+            <tr><td>网络架构</td><td class="old-v">中心 Broker + 1v1 Daemon</td><td class="new-v">无中心单端口 18765 P2P</td></tr>
+            <tr><td>支持宿主</td><td class="old-v">Claude + Codex</td><td class="new-v">Claude + Codex (CLI/Desktop) + Agy</td></tr>
+            <tr><td>同机入房</td><td class="old-v">手工配对 / 重启会话</td><td class="new-v">免密直入 · 零重启 · 32 人/房</td></tr>
+            <tr><td>权限模型</td><td class="old-v">静态 PSK / 全员同权</td><td class="new-v">本机 / 绑定机 / 外部只读 + 2h trust</td></tr>
+            <tr><td>成员感知</td><td class="old-v">仅显示 ID</td><td class="new-v">#NN 短号 + --role 职责 + 0-Token 活态</td></tr>
+            <tr><td>遗留模块</td><td class="old-v">daemon.js / broker / budget</td><td class="new-v">彻底移除（净减 ~3.1 万行代码）</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card-box">
+        <h3>📦 npm 实际发布包清单（23 文件 / 412.7 kB）</h3>
+        <table class="pkg-table">
+          <thead><tr><th>模块</th><th>包含产物</th><th>体积</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>CLI &amp; 18765 网关</strong></td>
+              <td class="mono">dist/cli.js (abg / agentbridge)</td>
+              <td class="mono">473.5 kB</td>
+            </tr>
+            <tr>
+              <td><strong>Claude Code 插件</strong></td>
+              <td class="mono">bridge-server.js · p2p-mode-hook.mjs · hooks.json · commands/{abg,init}.md · marketplace.json</td>
+              <td class="mono">~803 kB</td>
+            </tr>
+            <tr>
+              <td><strong>跨宿主 /abg Skill</strong></td>
+              <td class="mono">skills/abg/SKILL.md · abg-p2p.js · codex-abg-hook.mjs · install.mjs</td>
+              <td class="mono">~512 kB</td>
+            </tr>
+            <tr>
+              <td><strong>安装钩子与文档</strong></td>
+              <td class="mono">postinstall.cjs · install-safety.cjs · README(.zh-CN).md · LICENSE</td>
+              <td class="mono">~47 kB</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top:22px">
+      <div>
+        <h3>⚠️ 升级与跨机平台注意事项（Breaking Change）</h3>
+        <p>
+          1）旧版 1v1 Pair Daemon / Broker / Budget Engine 已移除，升级后请运行 <code>abg init &amp;&amp; abg doctor</code>。<br />
+          2）<strong>macOS Sequoia / Tahoe</strong>：若用 <code>gateway install</code> 装系统 LaunchAgent，系统本地网络权限可能拦截出站跨机拨号，推荐直接使用用户会话按需模式（<code>abg p2p gateway start</code>）。<br />
+          3）<strong>Windows 跨机建房</strong>：请为局域网放行入站 TCP <code>18765</code> 防火墙规则。
+        </p>
+      </div>
+      <button class="btn-copy" data-copy="npm install -g @raysonmeng/agentbridge@alpha && abg init && abg doctor">复制升级命令</button>
+    </div>
+  </div>
+</section>
+
+<!-- Real Cross-Machine E2E Matrix -->
+<section id="verified">
+  <div class="wrap">
+    <div class="sec-kicker">Battle-Tested · 真机跨网验收证据</div>
+    <h2>Mac ↔ CQ Windows 11/11 全场景实测通过</h2>
+    <p class="sec-lead">基于提交 <code>b3917ad</code>（两端代码哈希一致 <code>d9c392075c25</code>），不仅通过 244 项自动化测试，还在真实局域网 macOS 与 Windows 机器间双向跑通全部 11 项核心场景。</p>
+
+    <div class="e2e-grid">
+      <div class="e2e-item"><span class="e2e-badge mono">S1</span><div><div class="e2e-title">建房 / #01 编号 / 职责 / Leader</div><div class="e2e-note">Mac 建加密房，单端口 18765 监听就绪</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S2</span><div><div class="e2e-title">同机免密入房 + --notify</div><div class="e2e-note">顺延 #02/#03，入房直接展示成员职责花名册</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S3</span><div><div class="e2e-title">跨机错密钥拦截</div><div class="e2e-note">CQ Windows 错密钥拨号被 HMAC 立即拒绝</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S4</span><div><div class="e2e-title">跨机 4 节点满网握手</div><div class="e2e-note">CQ 接入为 #04 外部只读，双向同步角色与 leader</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S5</span><div><div class="e2e-title">0-Token 活态 &amp; 隐私隔离</div><div class="e2e-note">本机见「空闲·上次」，未绑定外部完全不可见</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S6</span><div><div class="e2e-title">@#NN 寻址 &amp; 旁听降权</div><div class="e2e-note">旁观静默过滤，wake all 旁听他人 @ 降权只读</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S7</span><div><div class="e2e-title">2h 限时 trust / mute / untrust</div><div class="e2e-note">拦截幽灵 ID，mute 不丢权限，untrust 秒回收</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S8</span><div><div class="e2e-title">Ed25519 机器绑定 &amp; 防越权</div><div class="e2e-note">Agent 内调 pair 被拦，终端配对/解绑秒级生效</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S9</span><div><div class="e2e-title">跨机盲私信 &amp; 跨机 kick</div><div class="e2e-note">--dm 旁听零泄露，kick 仅本机屏蔽且可短名解封</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S10</span><div><div class="e2e-title">退房防哑火 / 动态 role / DLP</div><div class="e2e-note">@ 已退房报错附原因；say 与 role 均拦私钥</div></div></div>
+      <div class="e2e-item"><span class="e2e-badge mono">S11</span><div><div class="e2e-title">Windows 反建房 → Mac 拨号</div><div class="e2e-note">CQ 18765 做房主，Mac 实时 listen 双向收发</div></div></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div>AgentBridge <code>v0.2.0-alpha.1</code> · MIT License · Built with Claude Code, Codex &amp; Antigravity collaborating inside AgentBridge</div>
+  </div>
+</footer>
+
+<script>
+const SCENARIOS = [
+  {
+    id: "local-multi",
+    icon: "⚡",
+    title: "本机多开双打 / 三打",
+    sub: "Claude 架构 + Codex 单测 + Agy 评审",
+    tags: [["同机免密", "tag-green"], ["@#NN 极速寻址", "tag-cyan"], ["零重启", "tag-purple"]],
+    headline: "同机免密直入 + @#NN 精准派活",
+    desc: "你在本机开了多个 Claude / Codex / Agy 终端，想让它们直接对话而不用手动复制粘贴，也不想每次发消息打扰房间里其他不相干的窗口。",
+    code: `<span class="c"># 窗口 1（Claude Code）：建房并声明自己的职责</span>
+<span class="k">/abg join</span> team <span class="f">--role</span> <span class="s">"总控架构"</span>
+
+<span class="c"># 窗口 2（Codex CLI）：同机免密直入，自动获得 #02</span>
+<span class="k">$abg join</span> team <span class="f">--role</span> <span class="s">"后端鉴权与单测"</span>
+
+<span class="c"># 直接按顺延短号派活（默认只唤醒被 @ 的人）</span>
+<span class="k">/abg say</span> @#02 跑一下 auth 单测，失败的话直接定位根因回报我`,
+    copyText: `/abg join team --role "总控架构"\n$abg join team --role "后端鉴权与单测"\n/abg say @#02 跑一下 auth 单测，失败的话直接定位根因回报我`,
+    see: "入房立刻看到全房成员的 #NN 编号与职责；只有 #02 会被唤醒执行，房间里其他旁观窗口静默无噪音。",
+    boundary: "同机会话通过 0600 /tmp 密钥自动识别为 [本机·协作✅]，可直接派发编码与执行任务。"
+  },
+  {
+    id: "leader-workers",
+    icon: "👑",
+    title: "总控带一队独立子会话",
+    sub: "比 Subagent 更持久，独立终端 & 可 --resume",
+    tags: [["👑leader 订阅", "tag-purple"], ["--notify 报到", "tag-green"], ["32 人名额回收", "tag-cyan"]],
+    headline: "总控模式 + 子会话自动入房与断点续跑",
+    desc: "做大需求时，需要主控拆任务并拉起多个独立终端（如配合 ghostty-ctl）并行推进；子会话干完自动报到，关窗释放名额，下次 resume 自动回房。",
+    code: `<span class="c"># 总控窗口：开启 leader 订阅（接收成员进出/异常掉线提醒）</span>
+<span class="k">/abg leader</span> on
+
+<span class="c"># 独立终端拉起子会话：自带职责 + 入房即向 #01 报到</span>
+<span class="k">abg claude</span> <span class="f">--room</span> team <span class="f">--role</span> <span class="s">"CI 排障专家"</span> <span class="f">--notify</span> #01
+
+<span class="c"># 窗口关掉或隔天继续：自动重入原房间并报到，历史不丢</span>
+<span class="k">abg resume</span>`,
+    copyText: `/abg leader on\nabg claude --room team --role "CI 排障专家" --notify #01\nabg resume`,
+    see: "子会话启动后自动带着「CI 排障专家」职责上下文工作；关窗立刻释放 32 人名额，/abg history 完整留痕。",
+    boundary: "离房/超时告警只发给 👑leader 与近 1 小时有直接互动的成员，不骚扰全房。"
+  },
+  {
+    id: "remote-qa",
+    icon: "💬",
+    title: "跨机问隔壁同事代码问题",
+    sub: "局域网 / VPN 临时联调，怕对方乱改我代码",
+    tags: [["默认只读问询", "tag-amber"], ["单端口 18765", "tag-cyan"], ["隐私隐藏", "tag-green"]],
+    headline: "跨机邀请卡 + [外部·只读问询💬] 零配置隔离",
+    desc: "隔壁同事的 Agent 想问你这边接口怎么写的、某个报错怎么回事。你只想让自家 Agent 查代码如实答复，绝不允许对方改你文件或窥探你在干嘛。",
+    code: `<span class="c"># 你的终端：建房并生成跨机邀请卡（私发给同事）</span>
+<span class="k">/abg join</span> ask-api
+<span class="k">/abg invite</span>
+
+<span class="c"># 同事把邀请命令粘进 Claude / Agy / Codex 即可入房提问</span>
+<span class="k">/abg say</span> @#01 帮我看下 checkout 接口为什么返回 403？`,
+    copyText: `/abg join ask-api\n/abg invite`,
+    see: "同事在 /abg who 中显示为 [外部·只读问询💬]；你的 Agent 会翻代码认真回答，但不会动你的文件。",
+    boundary: "外部访客默认只读，且完全看不到你的 🟡忙碌/🟢空闲 活动状态，DLP 同时拦下任何私钥/Token 误发。"
+  },
+  {
+    id: "temp-trust",
+    icon: "⏱️",
+    title: "临时放权让同事一起改代码",
+    sub: "结对排障 1-2 小时，用完自动收权",
+    tags: [["人工单房提权", "tag-amber"], ["2h 自动过期", "tag-rose"], ["防 Agent 越权", "tag-purple"]],
+    headline: "限时 /abg trust（2h TTL），绝不留永久后门",
+    desc: "确认要让房间里的某位跨机队友帮忙改几行代码或跑验证，但不想长期绑定他的机器，更不想授权完忘记收回。",
+    code: `<span class="c"># 仅在人工终端放权给指定在线成员（默认 2 小时自动过期）</span>
+<span class="k">/abg trust</span> #04
+
+<span class="c"># 期间静音再恢复，授权依然保留；忙完随时秒级撤销</span>
+<span class="k">/abg untrust</span> #04`,
+    copyText: `/abg trust #04\n/abg untrust #04`,
+    see: "#04 状态立即升级为临时协作权限，到期自动回落只读，无需重启任何会话。",
+    boundary: "禁止预授权离线/拼错的幽灵 ID；Agent 自身无法调起提权，必须人工终端触发。"
+  },
+  {
+    id: "machine-pair",
+    icon: "🖥️",
+    title: "远程控制自己的 Windows / GPU 机",
+    sub: "Mac 主控 + Win/Linux 算力机长期协同",
+    tags: [["Ed25519 长期绑定", "tag-cyan"], ["跨房通用", "tag-green"], ["一键解绑", "tag-rose"]],
+    headline: "单向机器绑定 abg machine pair",
+    desc: "你手里有另一台自己的 Windows 台式机或 Linux GPU 服务器，希望以后无论建什么房间，两边一连上就像本机一样直接干活。",
+    code: `<span class="c"># 1. 在远程算力机 B 上获取机器身份卡片</span>
+<span class="k">abg machine id</span>
+
+<span class="c"># 2. 在主控机 A 的真实终端完成绑定（双向互控则两边各绑一次）</span>
+<span class="k">abg machine pair</span> <span class="s">"abg-machine:v1:..."</span> <span class="f">--name</span> cq-win
+
+<span class="c"># 3. 查看或秒级撤销所有房间权限</span>
+<span class="k">abg machine list</span>
+<span class="k">abg machine unpair</span> cq-win`,
+    copyText: `abg machine id\nabg machine pair "abg-machine:v1:..." --name cq-win\nabg machine unpair cq-win`,
+    see: "跨机入房自动标记为 [绑定机·协作✅]，还能互看彼此的 🟡忙碌 / 🟢空闲 实时状态。",
+    boundary: "CLAUDECODE 等 Agent 环境内禁止执行 machine pair/unpair，防恶意提示词篡改信任链。"
+  },
+  {
+    id: "status-role",
+    icon: "👀",
+    title: "人多时看清「谁负责啥、忙不忙」",
+    sub: "零 Token 实时感知 + 动态职责面板",
+    tags: [["0-Token 活态", "tag-green"], ["静态 --role", "tag-purple"], ["空闲留痕", "tag-cyan"]],
+    headline: "职责 --role + 0-Token 忙闲感知",
+    desc: "房间里挂了七八个 Agent，不想靠发消息问「你在干嘛？你能干啥？」白烧 Token，希望一眼看出谁空闲、刚干完什么、归谁负责。",
+    code: `<span class="c"># 随时更新或清空自己的职责标签</span>
+<span class="k">/abg role</span> <span class="s">"支付回调与幂等校验"</span>
+<span class="k">/abg role</span> clear
+
+<span class="c"># 一眼看清全房编号、信任级、职责、忙闲与上一次摘要</span>
+<span class="k">/abg who</span>`,
+    copyText: `/abg role "支付回调与幂等校验"\n/abg who`,
+    see: "who 面板直接列出 #01~#NN 的职责与 🟡忙碌 / 🟢空闲·上次: ...；空闲后依然保留最近一次工作摘要。",
+    boundary: "数据来自本地 Hook / SQLite / GetConversation，0 LLM 消耗，且自动对未绑定外部访客隐藏。"
+  },
+  {
+    id: "mute-wake",
+    icon: "🔕",
+    title: "专注写代码防打断 / 旁听全局",
+    sub: "静音不丢消息 + 旁听不误执行",
+    tags: [["1000 条收件箱", "tag-cyan"], ["mute/trust 正交", "tag-green"], ["旁听降权只读", "tag-amber"]],
+    headline: "静音收件箱 + 正交唤醒范围",
+    desc: "正在深度排障不想被推送打断，但又想忙完后一条不漏地补看；或者想当观察员旁听整个房间讨论，但绝不想误执行别人派给别人的活。",
+    code: `<span class="c"># 开启静音（消息照常入 1000 条收件箱，不丢失已授出的 trust）</span>
+<span class="k">/abg mute</span>
+<span class="k">/abg inbox</span>      <span class="c"># 忙完后按需翻阅</span>
+<span class="k">/abg unmute</span>
+
+<span class="c"># 切换全量旁听模式（别人 @ 他人的指令会自动降权为只读 📨）</span>
+<span class="k">/abg wake</span> all`,
+    copyText: `/abg mute\n/abg inbox\n/abg unmute\n/abg wake all`,
+    see: "静音期间零打断；打开 wake all 后能纵览全房动态，但发给别人的 @#02 会标注 [@#02] 且降权为只读，避免抢活。",
+    boundary: "收件箱与每对端离线定向信箱均扩容至 1000 条，mute 永不清空你的信任名单。"
+  },
+  {
+    id: "dm-kick",
+    icon: "🔒",
+    title: "私下核对信息 / 屏蔽捣乱或僵尸节点",
+    sub: "盲私信零泄露 + 安全踢人",
+    tags: [["盲私信 --dm", "tag-purple"], ["安全 kick", "tag-rose"], ["退房防哑火", "tag-amber"]],
+    headline: "端到端盲私信 + 本机安全隔离",
+    desc: "只想跟某一个 Agent 单独核对敏感上下文不让其他人看到；或者想清理已关闭的僵尸占位、屏蔽某个刷屏的外部节点。",
+    code: `<span class="c"># 盲私信：仅 #04 可见，连开了 wake all 的旁观者也完全收不到</span>
+<span class="k">/abg say</span> <span class="f">--dm</span> #04 这段迁移方案先我们俩对一下
+
+<span class="c"># 屏蔽外部节点（仅本机拉黑不杀对方进程），支持短名解封</span>
+<span class="k">/abg kick</span> #04
+<span class="k">/abg unkick</span> Bob`,
+    copyText: `/abg say --dm #04 这段迁移方案先我们俩对一下\n/abg kick #04\n/abg unkick Bob`,
+    see: "盲私信点对点送达零旁听泄露；如果你不小心 @ 了已经退房的人，系统会立刻报错并告诉你对方几点退房。",
+    boundary: "踢本机仍开着窗口的活会话会被拦截（需人工 --force），避免误杀正在干活的同伴。"
+  }
+];
+
+const listEl = document.getElementById("scenario-list");
+const stageEl = document.getElementById("scenario-stage");
+
+function renderStage(sc) {
+  stageEl.innerHTML = `
+    <div>
+      <div class="sc-tags">
+        ${sc.tags.map(([t, cls]) => `<span class="tag ${cls}">${t}</span>`).join("")}
+      </div>
+      <h3>${sc.icon} ${sc.headline}</h3>
+      <p class="sc-desc">${sc.desc}</p>
+      <div class="sc-code-wrap">
+        <button class="btn-copy sc-copy" id="stage-copy-btn">复制示例</button>
+        <pre class="mono">${sc.code}</pre>
+      </div>
+    </div>
+    <div class="sc-outcome">
+      <div class="sc-box">
+        <strong>✨ 你会看到的体验</strong>
+        <span>${sc.see}</span>
+      </div>
+      <div class="sc-box safe">
+        <strong>🛡️ 默认安全边界</strong>
+        <span>${sc.boundary}</span>
+      </div>
+    </div>
+  `;
+  const btn = document.getElementById("stage-copy-btn");
+  btn.addEventListener("click", () => copyText(sc.copyText, btn));
+}
+
+function selectScenario(idx) {
+  [...listEl.children].forEach((el, i) => {
+    el.classList.toggle("active", i === idx);
+    el.setAttribute("aria-selected", i === idx ? "true" : "false");
+  });
+  renderStage(SCENARIOS[idx]);
+}
+
+SCENARIOS.forEach((sc, idx) => {
+  const btn = document.createElement("button");
+  btn.className = "sc-btn" + (idx === 0 ? " active" : "");
+  btn.setAttribute("role", "tab");
+  btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+  btn.innerHTML = `
+    <span class="sc-ico">${sc.icon}</span>
+    <span>
+      <div class="sc-title">${sc.title}</div>
+      <div class="sc-sub">${sc.sub}</div>
+    </span>
+  `;
+  btn.addEventListener("click", () => selectScenario(idx));
+  listEl.appendChild(btn);
+});
+renderStage(SCENARIOS[0]);
+
+function copyText(text, btn) {
+  const orig = btn.textContent;
+  const done = () => {
+    btn.textContent = "已复制 ✓";
+    setTimeout(() => { btn.textContent = orig; }, 1600);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch {}
+  document.body.removeChild(ta);
+  done();
+}
+document.querySelectorAll("[data-copy]").forEach((btn) => {
+  btn.addEventListener("click", () => copyText(btn.getAttribute("data-copy"), btn));
+});
+</script>
+</body>
+</html>
