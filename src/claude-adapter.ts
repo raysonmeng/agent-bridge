@@ -353,10 +353,25 @@ export class ClaudeAdapter extends EventEmitter {
           ? "已通过本机唯一房间名自动发现并加入"
           : "已加入房间";
       const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
+      const peerLines =
+        res.peers && res.peers.length > 0
+          ? [
+              `在线成员（${res.peers.length}）：`,
+              ...res.peers.map((p) => {
+                const tags: string[] = [p.agentType];
+                if (p.isLeader) tags.push("👑leader");
+                if (p.peerId === res.peerId) tags.push("你");
+                const actTag = formatPeerActivityTag(p.activity);
+                if (actTag) tags.push(actTag);
+                return `  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
+              }),
+            ]
+          : [];
       const lines = [
         `✅ ${how}：「${res.roomId}」（${res.locked ? "🔒 已加密" : "🔓 公开房"}）`,
         `本会话节点：${res.displayName} (${res.peerId})`,
         `授权模式：${res.policy.summary}`,
+        ...peerLines,
         `节点地址：${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
         ...(res.locked && res.key ? [`加入密钥：${res.key}`] : []),
         "",

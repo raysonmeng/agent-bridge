@@ -227,7 +227,7 @@ if (
 ) {
   const displayLines = trimmedPrompt
     .split(/\r?\n/)
-    .filter((line) => !line.startsWith("（当前为只看不干模式"));
+    .filter((line) => !line.startsWith("（当前为只看不干模式") && !line.startsWith("（仅转述用户"));
   stopWithOutput(displayLines.join("\n"));
 }
 

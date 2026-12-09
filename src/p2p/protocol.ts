@@ -558,7 +558,7 @@ export function formatPeerActivityTag(activity?: PeerActivity, now = Date.now())
   if (activity.state === "busy") {
     return activity.summary ? `🟡忙碌${durStr}: ${activity.summary}` : `🟡忙碌${durStr}`;
   }
-  return activity.summary ? `🟢空闲${durStr}: ${activity.summary}` : `🟢空闲${durStr}`;
+  return activity.summary ? `🟢空闲${durStr}·上次: ${activity.summary}` : `🟢空闲${durStr}`;
 }
 
 export function formatInviteCommand(opts: {

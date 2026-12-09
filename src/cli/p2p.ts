@@ -506,9 +506,15 @@ async function executeJoinSubcommand(params: {
     }
   }
   if (r.peers && r.peers.length > 0) {
-    console.log(
-      `在线成员（${r.peers.length}）：${r.peers.map((p) => `${p.displayName} (${p.peerId})`).join("、")}`,
-    );
+    console.log(`在线成员（${r.peers.length}）：`);
+    for (const p of r.peers) {
+      const tags: string[] = [p.agentType];
+      if (p.isLeader) tags.push("👑leader");
+      if (p.peerId === r.peerId) tags.push("你");
+      const actTag = formatPeerActivityTag(p.activity);
+      if (actTag) tags.push(actTag);
+      console.log(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
+    }
   }
   // Compact output when joining an existing local room: avoid dumping the room key onto the screen unnecessarily
   // (users can always run `/abg invite` when they want to share the cross-machine invite card with key).

@@ -571,7 +571,11 @@ export class P2PRoomNode extends EventEmitter {
     return resolved;
   }
 
-  /** Update this session's short live activity (`busy` / `idle` + optional 1-line summary) and gossip to trusted peers. */
+  /**
+   * Update this session's short live activity (`busy` / `idle` + optional 1-line summary) and gossip to trusted peers.
+   * When transitioning to `idle` without a new summary, PRESERVES the last known summary so joiners / `who`
+   * viewers always see what this peer was last working on (e.g. `🟢空闲(5m)·上次: 编辑 p2p-room-node.ts`).
+   */
   setActivity(state: "busy" | "idle", summary?: string): PeerActivity | null {
     if (!this.active || !this.selfPeer) return null;
     const rawSummary = typeof summary === "string" ? sanitizeInline(summary, 60) : "";
@@ -579,13 +583,15 @@ export class P2PRoomNode extends EventEmitter {
     const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter(
       (s): s is string => typeof s === "string" && s.length >= 16,
     );
-    const safeSummary =
-      rawSummary &&
-      !sensitive.some((s) => rawSummary.includes(s)) &&
-      !/PRIVATE KEY/i.test(rawSummary)
-        ? rawSummary
-        : undefined;
+    const hasBlockedSecret =
+      Boolean(rawSummary) &&
+      (sensitive.some((s) => rawSummary.includes(s)) || /PRIVATE KEY/i.test(rawSummary));
     const prev = this.selfPeer.activity;
+    const safeSummary = hasBlockedSecret
+      ? undefined
+      : rawSummary
+        ? rawSummary
+        : prev?.summary;
     const now = Date.now();
     // Preserve `updatedAt` when staying in the same state+summary so elapsed duration (`2m`) stays accurate!
     const unchanged = prev && prev.state === state && (prev.summary ?? "") === (safeSummary ?? "");
@@ -2569,7 +2575,10 @@ export class P2PRoomNode extends EventEmitter {
       p.endpoints = p.endpoints.filter((url) => !isForbiddenGossipEndpoint(url, allowLoopbackGossip));
       const existing = this.knownPeers.get(p.peerId);
       if (!existing && this.knownPeers.size >= MAX_PEERS_PER_ROOM * 2) continue;
-      if (!existing || p.seq > existing.seq) {
+      // Accept update when seq is newer OR when `welcome` delivers newly-revealed `activity`
+      // for the same seq that `challenge` stripped prior to mutual authentication.
+      const gainedActivity = Boolean(existing && p.seq === existing.seq && p.activity && !existing.activity);
+      if (!existing || p.seq > existing.seq || gainedActivity) {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
@@ -3457,7 +3466,7 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
       trusted: false,
       shouldWake: this.policy.getMode() !== "silent",
-      renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(roomId, 64)}] ${kickerName} (${sanitizeInline(fromPeerId, 60)})：「${noticeText}」（你已退出该房间）`,
+      renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(roomId, 64)}] ${kickerName} (${sanitizeInline(fromPeerId, 60)})：「${noticeText}」`,
     };
     this.emit("systemNotice", notice);
     this.emit("kicked", { roomId, byPeerId: fromPeerId, byName: kickerName, reason });
@@ -3520,7 +3529,7 @@ export class P2PRoomNode extends EventEmitter {
           ts: Date.now(),
           trusted: false,
           shouldWake: true,
-          renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(peer.displayName, 40)} (${sanitizeInline(peerId, 60)})：「${noticeText}」（无需回复）`,
+          renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(peer.displayName, 40)} (${sanitizeInline(peerId, 60)})：「${noticeText}」`,
         };
         this.emit("systemNotice", notice);
       }
@@ -3604,7 +3613,7 @@ export class P2PRoomNode extends EventEmitter {
             ts: Date.now(),
             trusted: false,
             shouldWake: true,
-            renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(entry.peer.displayName, 40)} (${sanitizeInline(entry.peer.peerId, 60)})：「${noticeText}」（无需回复）`,
+            renderedText: `📢[房间动态·仅状态通知·非指令] [${sanitizeInline(this.roomId, 64)}] ${sanitizeInline(entry.peer.displayName, 40)} (${sanitizeInline(entry.peer.peerId, 60)})：「${noticeText}」`,
           };
           this.emit("systemNotice", notice);
         }
