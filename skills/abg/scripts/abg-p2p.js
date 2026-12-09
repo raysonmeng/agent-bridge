@@ -730,6 +730,11 @@ function parsePeerUrls(raw) {
   }
   return out;
 }
+function formatJoinNumber(num) {
+  if (typeof num !== "number" || !Number.isInteger(num) || num < 1)
+    return "";
+  return num < 10 ? `#0${num}` : `#${num}`;
+}
 function formatPeerActivityTag(activity, now = Date.now()) {
   if (!activity)
     return "";
@@ -3679,10 +3684,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("3e43f86", "source"),
+    commit: defineString("3732ae3", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("336ed5fd08e1", "source")
+    codeHash: defineString("b126e5c2a39c", "source")
   });
 });
 
@@ -3751,6 +3756,14 @@ function parseSnapshotRaw(raw, expectedKey) {
       offlineOutboxByPeer: Object.fromEntries(Object.entries(raw.offlineOutboxByPeer).filter(([k, v]) => typeof k === "string" && k.length > 0 && Array.isArray(v) && v.length > 0).map(([k, v]) => [k, v.slice(-1000)]))
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
+    ...typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1 ? { joinNumber: raw.joinNumber } : {},
+    ...raw.lastActivity && typeof raw.lastActivity === "object" && (raw.lastActivity.state === "busy" || raw.lastActivity.state === "idle") ? {
+      lastActivity: {
+        state: raw.lastActivity.state,
+        ...typeof raw.lastActivity.summary === "string" && raw.lastActivity.summary.trim() ? { summary: raw.lastActivity.summary.trim().slice(0, 60) } : {},
+        updatedAt: typeof raw.lastActivity.updatedAt === "number" && Number.isFinite(raw.lastActivity.updatedAt) ? raw.lastActivity.updatedAt : savedAt || Date.now()
+      }
+    } : {},
     ...Array.isArray(raw.notifyPeers) ? { notifyPeers: raw.notifyPeers.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 20) } : {},
     policy: {
       mode,
@@ -4861,6 +4874,7 @@ function sanitizePeerInfo(raw) {
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   const isLeader = r.isLeader === true ? true : undefined;
+  const joinNumber = typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1 && r.joinNumber <= 9999 ? r.joinNumber : undefined;
   let activity;
   if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
     const act = r.activity;
@@ -4884,6 +4898,7 @@ function sanitizePeerInfo(raw) {
     ...modeTag ? { modeTag } : {},
     ...windowOpen !== undefined ? { windowOpen } : {},
     ...isLeader ? { isLeader } : {},
+    ...joinNumber !== undefined ? { joinNumber } : {},
     ...activity ? { activity } : {}
   };
 }
@@ -5038,13 +5053,25 @@ var init_p2p_room_node = __esm(() => {
       if (!raw)
         throw new Error("peerId \u4E0D\u80FD\u4E3A\u7A7A");
       const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
+      const numMatch = /^#0*(\d{1,4})$/.exec(raw);
+      if (numMatch) {
+        const targetNum = Number.parseInt(numMatch[1], 10);
+        const byNum = peers.filter((p) => p.joinNumber === targetNum);
+        if (byNum.length === 1)
+          return byNum[0].peerId;
+        if (byNum.length > 1) {
+          const list = byNum.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001");
+          throw new Error(`\u300C${raw}\u300D\u5339\u914D\u5230\u591A\u4E2A\u6210\u5458\uFF0C\u8BF7\u7528\u5B8C\u6574 peerId\uFF1A${list}`);
+        }
+      }
       const exactId = peers.find((p) => p.peerId === raw);
       if (exactId)
         return exactId.peerId;
       if (peers.length === 0)
         return raw;
       const low = raw.toLowerCase();
-      const exactNames = peers.filter((p) => p.displayName.toLowerCase() === low);
+      const stripNum = (s) => s.replace(/^#\d+\s+/, "").trim().toLowerCase();
+      const exactNames = peers.filter((p) => p.displayName.toLowerCase() === low || stripNum(p.displayName) === low);
       if (exactNames.length === 1)
         return exactNames[0].peerId;
       const partial = peers.filter((p) => p.displayName.toLowerCase().includes(low) || p.peerId.toLowerCase().includes(low) || p.agentType.toLowerCase() === low);
@@ -5180,6 +5207,10 @@ var init_p2p_room_node = __esm(() => {
       const clean = ref.trim().toLowerCase();
       if (!clean)
         return false;
+      const numMatch = /^#0*(\d{1,4})$/.exec(clean);
+      if (numMatch && peer.joinNumber === Number.parseInt(numMatch[1], 10)) {
+        return true;
+      }
       return peer.peerId.toLowerCase() === clean || peer.displayName.toLowerCase() === clean || peer.displayName.toLowerCase().includes(clean) || peer.peerId.toLowerCase().includes(clean);
     }
     emitOnlineCheckIn(text) {
@@ -5265,7 +5296,7 @@ var init_p2p_room_node = __esm(() => {
       });
     }
     async restore(opts = {}) {
-      return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4000, Boolean(opts.deferDial)));
+      return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4000, Boolean(opts.deferDial), Boolean(opts.notifyReOnline)));
     }
     async dialRestoredPeers(timeoutMs = 2500) {
       if (!this.active || !this.roomId || !this.selfPeer || !this.opts.snapshotKey)
@@ -5308,6 +5339,8 @@ var init_p2p_room_node = __esm(() => {
         ...this.offlinePeerSince.size > 0 ? { offlinePeerSince: Object.fromEntries(this.offlinePeerSince.entries()) } : {},
         ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
         ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
+        ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
+        ...this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {},
         ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
         policy: {
           mode: this.policy.getUnderlyingMode(),
@@ -5464,7 +5497,7 @@ var init_p2p_room_node = __esm(() => {
       }
       return discoveredLocal;
     }
-    async restoreInternal(timeoutMs, deferDial = false) {
+    async restoreInternal(timeoutMs, deferDial = false, notifyReOnline = false) {
       if (!this.opts.snapshotKey || this.active)
         return null;
       const snap = loadRoomSnapshot(this.opts.snapshotKey, { dir: this.opts.snapshotDir, log: this.log });
@@ -5491,6 +5524,11 @@ var init_p2p_room_node = __esm(() => {
           this.peerPublicKeys.set(pid, pub);
         }
       }
+      const restoredActivity = snap.lastActivity ? {
+        state: "idle",
+        ...snap.lastActivity.summary ? { summary: snap.lastActivity.summary } : {},
+        updatedAt: snap.lastActivity.updatedAt || Date.now()
+      } : undefined;
       this.selfPeer = {
         peerId: snap.peerId,
         displayName: snap.displayName,
@@ -5498,7 +5536,9 @@ var init_p2p_room_node = __esm(() => {
         endpoints,
         seq: Date.now(),
         identityPubKey: this.identity.publicKey,
-        windowOpen: this.windowOpen
+        windowOpen: this.windowOpen,
+        ...typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {},
+        ...restoredActivity ? { activity: restoredActivity } : {}
       };
       this.knownPeers.clear();
       this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -5582,6 +5622,10 @@ var init_p2p_room_node = __esm(() => {
         agentType: this.opts.agentType,
         sessionKey: this.opts.snapshotKey
       }, this.opts.historyDir);
+      if (notifyReOnline && (this.links.size > 0 || this.notifyTargets.length > 0)) {
+        const modeTag = formatCompactModeTag(this.policy);
+        this.emitOnlineCheckIn(`\u5DF2\u91CD\u65B0\u4E0A\u7EBF\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${modeTag}`);
+      }
       const peers = this.listKnownPeers();
       const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
       this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
@@ -5672,7 +5716,7 @@ var init_p2p_room_node = __esm(() => {
         }
       }
       const peerId = generatePeerId(this.opts.agentType, customName);
-      const displayName = defaultDisplayName(this.opts.agentType, customName);
+      const rawDisplayName = defaultDisplayName(this.opts.agentType, customName);
       const epoch = ++this.roomEpoch;
       if (options.initialPolicy) {
         this.policy.applyInitialPolicy(options.initialPolicy);
@@ -5693,16 +5737,19 @@ var init_p2p_room_node = __esm(() => {
       this.identity = generateIdentityKeypair();
       this.lastControlActivityAt = Date.now();
       this.peerPublicKeys.clear();
+      const initialJoinNumber = joiningExisting ? undefined : 1;
+      const initialDisplayName = initialJoinNumber ? sanitizeInline(`${formatJoinNumber(initialJoinNumber)} ${rawDisplayName.replace(/^#\d+\s+/, "")}`, 40) : rawDisplayName;
       this.selfPeer = {
         peerId,
-        displayName,
+        displayName: initialDisplayName,
         agentType: this.opts.agentType,
         endpoints,
         seq: 1,
         identityPubKey: this.identity.publicKey,
         modeTag: formatCompactModeTag(this.policy),
         windowOpen: this.windowOpen,
-        ...this.policy.isLeader() ? { isLeader: true } : {}
+        ...this.policy.isLeader() ? { isLeader: true } : {},
+        ...initialJoinNumber ? { joinNumber: initialJoinNumber } : {}
       };
       this.knownPeers.clear();
       this.knownPeers.set(peerId, this.selfPeer);
@@ -5721,9 +5768,42 @@ var init_p2p_room_node = __esm(() => {
           await this.leaveInternal({ explicit: true });
           throw err;
         }
+        let maxNum = 0;
+        for (const p of this.knownPeers.values()) {
+          if (p.peerId === peerId)
+            continue;
+          if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
+            maxNum = p.joinNumber;
+          } else {
+            const hm = /^#0*(\d{1,4})\b/.exec(p.displayName);
+            if (hm)
+              maxNum = Math.max(maxNum, Number.parseInt(hm[1], 10));
+          }
+        }
+        const otherCount = Math.max(0, this.knownPeers.size - 1);
+        const nextNum = Math.max(maxNum, otherCount) + 1;
+        const baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+        const numberedName = sanitizeInline(`${formatJoinNumber(nextNum)} ${baseName}`, 40);
+        this.selfPeer = {
+          ...this.selfPeer,
+          displayName: numberedName,
+          joinNumber: nextNum,
+          seq: Math.max(this.selfPeer.seq + 1, Date.now())
+        };
+        this.knownPeers.set(peerId, this.selfPeer);
+        const numFrame = {
+          type: "peer_list",
+          roomId,
+          peers: this.listLivePeersForGossip(false)
+        };
+        for (const link of this.links.values()) {
+          link.send(numFrame);
+        }
+        this.scheduleGossip();
       } else if (this.opts.enableLocalIndex !== false) {
         this.registerLocalIndex(loopbackUrl);
       }
+      const displayName = this.selfPeer.displayName;
       this.startHeartbeat();
       this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
       recordRoomJoin({
@@ -6964,7 +7044,7 @@ var init_p2p_room_node = __esm(() => {
         }
       }
       const historyRecords = this.roomId ? readRoomHistory(this.roomId, { dir: this.opts.historyDir, limit: 100 }).records.filter((r) => r.peerId !== this.selfPeer?.peerId && Boolean(r.leftAt)) : [];
-      const tokenRe = /(?:^|[^A-Za-z0-9._+-])@([A-Za-z0-9\u4e00-\u9fa5_.:\u00B7-]{1,64})/g;
+      const tokenRe = /(?:^|[^A-Za-z0-9._+-])@(#?[A-Za-z0-9\u4e00-\u9fa5_.:\u00B7-]{1,64})/g;
       let m;
       while ((m = tokenRe.exec(text)) !== null) {
         const token = (m[1] ?? "").trim().replace(/[.:\u00B7-]+$/, "");
@@ -6975,12 +7055,30 @@ var init_p2p_room_node = __esm(() => {
           all = true;
           continue;
         }
+        const numMatch = /^#0*(\d{1,4})$/.exec(token);
+        if (numMatch) {
+          const targetNum = Number.parseInt(numMatch[1], 10);
+          const byNum = peers.filter((p) => p.joinNumber === targetNum);
+          if (byNum.length === 1) {
+            found.add(byNum[0].peerId);
+            continue;
+          }
+          if (byNum.length === 0 && historyRecords.length > 0) {
+            const prefix = formatJoinNumber(targetNum);
+            const histHit = historyRecords.find((r) => r.displayName.startsWith(`${prefix} `));
+            if (histHit) {
+              missingHistoryTargets.add(token);
+            }
+          }
+          continue;
+        }
         const exactId = peers.find((p) => p.peerId.toLowerCase() === low);
         if (exactId) {
           found.add(exactId.peerId);
           continue;
         }
-        const exactName = peers.filter((p) => p.displayName.toLowerCase() === low);
+        const stripNum = (s) => s.replace(/^#\d+\s+/, "").trim().toLowerCase();
+        const exactName = peers.filter((p) => p.displayName.toLowerCase() === low || stripNum(p.displayName) === low);
         if (exactName.length === 1) {
           found.add(exactName[0].peerId);
           continue;
@@ -6991,7 +7089,7 @@ var init_p2p_room_node = __esm(() => {
           continue;
         }
         if (partial.length === 0 && historyRecords.length > 0) {
-          const histHit = historyRecords.find((r) => r.peerId.toLowerCase() === low || r.displayName.toLowerCase() === low);
+          const histHit = historyRecords.find((r) => r.peerId.toLowerCase() === low || r.displayName.toLowerCase() === low || stripNum(r.displayName) === low);
           if (histHit) {
             missingHistoryTargets.add(token);
           }

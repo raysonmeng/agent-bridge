@@ -12,9 +12,9 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 
 ```text
 常用命令（90% 场景）：
-  /abg join <房名> [--name <昵称>] [--notify <对方>] [--leader]  建房/进房（免密直入；--notify 定向报到；--leader 接收默认上下线报到）
-  /abg who                                     查看在线成员与最终权限（[本机]/[绑定机]/[外部]）
-  /abg say @对方 <内容>                         定向 @ 发言（正文 @短名 自动识别；另支持 --all / --dm <短名>）
+  /abg join <房名> [--name <昵称>] [--notify <对方>] [--leader]  建房/进房（自动分配 #01/#02 编号，免密直入；--notify 定向报到）
+  /abg who                                     查看在线成员、编号、最终权限与实时忙闲动态
+  /abg say @对方 <内容>                         定向 @ 发言（支持 @#01 / @短名；另支持 --all / --dm <短名>）
   /abg rooms                                   查看本机活跃房间列表
   /abg leave                                   退出当前房间并清除快照
 

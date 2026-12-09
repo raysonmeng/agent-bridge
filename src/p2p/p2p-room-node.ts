@@ -20,6 +20,7 @@ import {
   computeLocalMachineProof,
   defaultDisplayName,
   formatInviteCommand,
+  formatJoinNumber,
   generateIdentityKeypair,
   generateNonce,
   generatePeerId,
@@ -518,7 +519,7 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   /**
-   * Resolve a user-friendly peer query (exact peerId, exact displayName, or unique
+   * Resolve a user-friendly peer query (`#01` / `#1`, exact peerId, exact displayName, or unique
    * case-insensitive substring of displayName / peerId / agentType) to an exact peerId.
    * Throws a clear disambiguation error if multiple peers match.
    */
@@ -526,14 +527,28 @@ export class P2PRoomNode extends EventEmitter {
     const raw = String(query ?? "").trim();
     if (!raw) throw new Error("peerId 不能为空");
     const peers = this.listKnownPeers().filter((p) => p.peerId !== this.selfPeer?.peerId);
+    // 0. Exact room join number match (`#01`, `#1`, `#12`)
+    const numMatch = /^#0*(\d{1,4})$/.exec(raw);
+    if (numMatch) {
+      const targetNum = Number.parseInt(numMatch[1]!, 10);
+      const byNum = peers.filter((p) => p.joinNumber === targetNum);
+      if (byNum.length === 1) return byNum[0]!.peerId;
+      if (byNum.length > 1) {
+        const list = byNum.map((p) => `${p.displayName} (${p.peerId})`).join("、");
+        throw new Error(`「${raw}」匹配到多个成员，请用完整 peerId：${list}`);
+      }
+    }
     // 1. Exact peerId match
     const exactId = peers.find((p) => p.peerId === raw);
     if (exactId) return exactId.peerId;
     // If no known peers yet or raw looks like an explicit qualified peerId (`agent:...` / `agent@...`), pass through
     if (peers.length === 0) return raw;
     const low = raw.toLowerCase();
-    // 2. Exact case-insensitive displayName match
-    const exactNames = peers.filter((p) => p.displayName.toLowerCase() === low);
+    // 2. Exact case-insensitive displayName match (with or without leading `#NN ` prefix)
+    const stripNum = (s: string) => s.replace(/^#\d+\s+/, "").trim().toLowerCase();
+    const exactNames = peers.filter(
+      (p) => p.displayName.toLowerCase() === low || stripNum(p.displayName) === low,
+    );
     if (exactNames.length === 1) return exactNames[0]!.peerId;
     // 3. Unique substring match on displayName, peerId, or agentType
     const partial = peers.filter(
@@ -716,10 +731,14 @@ export class P2PRoomNode extends EventEmitter {
     }
   }
 
-  /** Try matching a `--notify` ref (peerId, displayName, or unique short token) against a single peer. */
+  /** Try matching a `--notify` ref (`#01`/`#1`, peerId, displayName, or unique short token) against a single peer. */
   private peerMatchesNotifyRef(peer: PeerInfo, ref: string): boolean {
     const clean = ref.trim().toLowerCase();
     if (!clean) return false;
+    const numMatch = /^#0*(\d{1,4})$/.exec(clean);
+    if (numMatch && peer.joinNumber === Number.parseInt(numMatch[1]!, 10)) {
+      return true;
+    }
     return (
       peer.peerId.toLowerCase() === clean ||
       peer.displayName.toLowerCase() === clean ||
@@ -849,8 +868,10 @@ export class P2PRoomNode extends EventEmitter {
    * Pass `deferDial: true` for two-phase parallel gateway startup (Phase 1 binds all routes
    * immediately in <10ms; Phase 2 calls `dialRestoredPeers()` concurrently).
    */
-  async restore(opts: { timeoutMs?: number; deferDial?: boolean } = {}): Promise<JoinRoomResult | null> {
-    return this.enqueueOp(() => this.restoreInternal(opts.timeoutMs ?? 4_000, Boolean(opts.deferDial)));
+  async restore(opts: { timeoutMs?: number; deferDial?: boolean; notifyReOnline?: boolean } = {}): Promise<JoinRoomResult | null> {
+    return this.enqueueOp(() =>
+      this.restoreInternal(opts.timeoutMs ?? 4_000, Boolean(opts.deferDial), Boolean(opts.notifyReOnline)),
+    );
   }
 
   /** Phase 2 of two-phase gateway restore: dial local & saved remote peers without blocking route registration. */
@@ -897,6 +918,8 @@ export class P2PRoomNode extends EventEmitter {
         : {}),
       ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
       ...(this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {}),
+      ...(typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {}),
+      ...(this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {}),
       ...(this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {}),
       policy: {
         mode: this.policy.getUnderlyingMode(),
@@ -1089,7 +1112,7 @@ export class P2PRoomNode extends EventEmitter {
     return discoveredLocal;
   }
 
-  private async restoreInternal(timeoutMs: number, deferDial = false): Promise<JoinRoomResult | null> {
+  private async restoreInternal(timeoutMs: number, deferDial = false, notifyReOnline = false): Promise<JoinRoomResult | null> {
     if (!this.opts.snapshotKey || this.active) return null;
     const snap = loadRoomSnapshot(this.opts.snapshotKey, { dir: this.opts.snapshotDir, log: this.log });
     if (!snap) return null;
@@ -1115,6 +1138,13 @@ export class P2PRoomNode extends EventEmitter {
         this.peerPublicKeys.set(pid, pub);
       }
     }
+    const restoredActivity: PeerActivity | undefined = snap.lastActivity
+      ? {
+          state: "idle",
+          ...(snap.lastActivity.summary ? { summary: snap.lastActivity.summary } : {}),
+          updatedAt: snap.lastActivity.updatedAt || Date.now(),
+        }
+      : undefined;
     this.selfPeer = {
       peerId: snap.peerId,
       displayName: snap.displayName,
@@ -1123,6 +1153,8 @@ export class P2PRoomNode extends EventEmitter {
       seq: Date.now(),
       identityPubKey: this.identity.publicKey,
       windowOpen: this.windowOpen,
+      ...(typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {}),
+      ...(restoredActivity ? { activity: restoredActivity } : {}),
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
@@ -1219,6 +1251,11 @@ export class P2PRoomNode extends EventEmitter {
       },
       this.opts.historyDir,
     );
+    // On interactive window `--resume` (NOT silent gateway restart), send a quiet check-in to `--notify` or `leader`
+    if (notifyReOnline && (this.links.size > 0 || this.notifyTargets.length > 0)) {
+      const modeTag = formatCompactModeTag(this.policy);
+      this.emitOnlineCheckIn(`已重新上线，当前模式：${modeTag}`);
+    }
     const peers = this.listKnownPeers();
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
@@ -1330,7 +1367,7 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     const peerId = generatePeerId(this.opts.agentType, customName);
-    const displayName = defaultDisplayName(this.opts.agentType, customName);
+    const rawDisplayName = defaultDisplayName(this.opts.agentType, customName);
     const epoch = ++this.roomEpoch;
 
     // Validate & apply initialPolicy atomically BEFORE binding/dialing so the very first message
@@ -1358,9 +1395,13 @@ export class P2PRoomNode extends EventEmitter {
     this.identity = generateIdentityKeypair();
     this.lastControlActivityAt = Date.now();
     this.peerPublicKeys.clear();
+    const initialJoinNumber = joiningExisting ? undefined : 1;
+    const initialDisplayName = initialJoinNumber
+      ? sanitizeInline(`${formatJoinNumber(initialJoinNumber)} ${rawDisplayName.replace(/^#\d+\s+/, "")}`, 40)
+      : rawDisplayName;
     this.selfPeer = {
       peerId,
-      displayName,
+      displayName: initialDisplayName,
       agentType: this.opts.agentType,
       endpoints,
       seq: 1,
@@ -1368,6 +1409,7 @@ export class P2PRoomNode extends EventEmitter {
       modeTag: formatCompactModeTag(this.policy),
       windowOpen: this.windowOpen,
       ...(this.policy.isLeader() ? { isLeader: true } : {}),
+      ...(initialJoinNumber ? { joinNumber: initialJoinNumber } : {}),
     };
     this.knownPeers.clear();
     this.knownPeers.set(peerId, this.selfPeer);
@@ -1388,9 +1430,44 @@ export class P2PRoomNode extends EventEmitter {
         await this.leaveInternal({ explicit: true });
         throw err;
       }
+      // Assign next sequential room join number (`#02`, `#03`, ...) based on all peers currently in the room,
+      // then gossip the `#NN Name` prefix immediately so everyone can target `@#02` / `#2`!
+      let maxNum = 0;
+      for (const p of this.knownPeers.values()) {
+        if (p.peerId === peerId) continue;
+        if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
+          maxNum = p.joinNumber;
+        } else {
+          const hm = /^#0*(\d{1,4})\b/.exec(p.displayName);
+          if (hm) maxNum = Math.max(maxNum, Number.parseInt(hm[1]!, 10));
+        }
+      }
+      const otherCount = Math.max(0, this.knownPeers.size - 1);
+      const nextNum = Math.max(maxNum, otherCount) + 1;
+      const baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+      const numberedName = sanitizeInline(`${formatJoinNumber(nextNum)} ${baseName}`, 40);
+      this.selfPeer = {
+        ...this.selfPeer,
+        displayName: numberedName,
+        joinNumber: nextNum,
+        seq: Math.max(this.selfPeer.seq + 1, Date.now()),
+      };
+      this.knownPeers.set(peerId, this.selfPeer);
+      // Immediately announce our assigned `#NN Name` to already-connected peers (no 100ms gossip delay)
+      const numFrame: P2PFrame = {
+        type: "peer_list",
+        roomId,
+        peers: this.listLivePeersForGossip(false),
+      };
+      for (const link of this.links.values()) {
+        link.send(numFrame);
+      }
+      this.scheduleGossip();
     } else if (this.opts.enableLocalIndex !== false) {
       this.registerLocalIndex(loopbackUrl);
     }
+
+    const displayName = this.selfPeer.displayName;
 
     this.startHeartbeat();
     // Ensure initial policy (including trust/full-trust) is durably persisted to disk before reporting join success
@@ -2928,8 +3005,8 @@ export class P2PRoomNode extends EventEmitter {
         )
       : [];
 
-    // Then scan general `@<token>` patterns (e.g. `@codex`, `@agy`, `@all`, `@所有人`, `@claude-tsdlc`)
-    const tokenRe = /(?:^|[^A-Za-z0-9._+-])@([A-Za-z0-9\u4e00-\u9fa5_.:·-]{1,64})/g;
+    // Then scan general `@<token>` patterns (e.g. `@#01`, `@#1`, `@codex`, `@agy`, `@all`, `@所有人`, `@claude-tsdlc`)
+    const tokenRe = /(?:^|[^A-Za-z0-9._+-])@(#?[A-Za-z0-9\u4e00-\u9fa5_.:·-]{1,64})/g;
     let m: RegExpExecArray | null;
     while ((m = tokenRe.exec(text)) !== null) {
       const token = (m[1] ?? "").trim().replace(/[.:·-]+$/, "");
@@ -2939,12 +3016,32 @@ export class P2PRoomNode extends EventEmitter {
         all = true;
         continue;
       }
+      const numMatch = /^#0*(\d{1,4})$/.exec(token);
+      if (numMatch) {
+        const targetNum = Number.parseInt(numMatch[1]!, 10);
+        const byNum = peers.filter((p) => p.joinNumber === targetNum);
+        if (byNum.length === 1) {
+          found.add(byNum[0]!.peerId);
+          continue;
+        }
+        if (byNum.length === 0 && historyRecords.length > 0) {
+          const prefix = formatJoinNumber(targetNum);
+          const histHit = historyRecords.find((r) => r.displayName.startsWith(`${prefix} `));
+          if (histHit) {
+            missingHistoryTargets.add(token);
+          }
+        }
+        continue;
+      }
       const exactId = peers.find((p) => p.peerId.toLowerCase() === low);
       if (exactId) {
         found.add(exactId.peerId);
         continue;
       }
-      const exactName = peers.filter((p) => p.displayName.toLowerCase() === low);
+      const stripNum = (s: string) => s.replace(/^#\d+\s+/, "").trim().toLowerCase();
+      const exactName = peers.filter(
+        (p) => p.displayName.toLowerCase() === low || stripNum(p.displayName) === low,
+      );
       if (exactName.length === 1) {
         found.add(exactName[0]!.peerId);
         continue;
@@ -2961,7 +3058,10 @@ export class P2PRoomNode extends EventEmitter {
       }
       if (partial.length === 0 && historyRecords.length > 0) {
         const histHit = historyRecords.find(
-          (r) => r.peerId.toLowerCase() === low || r.displayName.toLowerCase() === low,
+          (r) =>
+            r.peerId.toLowerCase() === low ||
+            r.displayName.toLowerCase() === low ||
+            stripNum(r.displayName) === low,
         );
         if (histHit) {
           missingHistoryTargets.add(token);
@@ -3941,6 +4041,10 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
       : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   const isLeader = r.isLeader === true ? true : undefined;
+  const joinNumber =
+    typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1 && r.joinNumber <= 9999
+      ? r.joinNumber
+      : undefined;
   let activity: PeerActivity | undefined;
   if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
     const act = r.activity as Record<string, unknown>;
@@ -3970,6 +4074,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     ...(modeTag ? { modeTag } : {}),
     ...(windowOpen !== undefined ? { windowOpen } : {}),
     ...(isLeader ? { isLeader } : {}),
+    ...(joinNumber !== undefined ? { joinNumber } : {}),
     ...(activity ? { activity } : {}),
   };
 }

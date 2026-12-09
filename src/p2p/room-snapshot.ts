@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { join } from "node:path";
 import { atomicWriteJson } from "../atomic-json";
 import { StateDirResolver } from "../state-dir";
-import type { ChatPayload, P2PAgentType, PeerIdentityKeypair, PeerInfo } from "./protocol";
+import type { ChatPayload, P2PAgentType, PeerActivity, PeerIdentityKeypair, PeerInfo } from "./protocol";
 import type { InboxItem, SessionAuthMode, WakeScope } from "./session-policy";
 
 export interface P2PRoomSnapshot {
@@ -33,6 +33,10 @@ export interface P2PRoomSnapshot {
   offlineOutboxByPeer?: Record<string, ChatPayload[]>;
   /** Remote peerIds locally blocked on this node (cannot reconnect or deliver messages until unblocked). */
   blockedPeers?: string[];
+  /** Optional sequential 1-based join number in this room (`#01`, `#02`, ...). */
+  joinNumber?: number;
+  /** Last known live activity (persisted so `--resume` / gateway restarts keep `🟢空闲·上次: ...` visible). */
+  lastActivity?: PeerActivity;
   /** Optional peer refs to notify on join/resume (`--notify <short|id,...>`). */
   notifyPeers?: string[];
   policy: {
@@ -168,6 +172,25 @@ function parseSnapshotRaw(
       : {}),
     ...(Array.isArray(raw.blockedPeers)
       ? { blockedPeers: raw.blockedPeers.filter((x): x is string => typeof x === "string" && x.length > 0) }
+      : {}),
+    ...(typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1
+      ? { joinNumber: raw.joinNumber }
+      : {}),
+    ...(raw.lastActivity &&
+    typeof raw.lastActivity === "object" &&
+    (raw.lastActivity.state === "busy" || raw.lastActivity.state === "idle")
+      ? {
+          lastActivity: {
+            state: raw.lastActivity.state,
+            ...(typeof raw.lastActivity.summary === "string" && raw.lastActivity.summary.trim()
+              ? { summary: raw.lastActivity.summary.trim().slice(0, 60) }
+              : {}),
+            updatedAt:
+              typeof raw.lastActivity.updatedAt === "number" && Number.isFinite(raw.lastActivity.updatedAt)
+                ? raw.lastActivity.updatedAt
+                : savedAt || Date.now(),
+          },
+        }
       : {}),
     ...(Array.isArray(raw.notifyPeers)
       ? { notifyPeers: raw.notifyPeers.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 20) }

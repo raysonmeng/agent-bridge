@@ -1350,7 +1350,8 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(helpProc.exitCode).toBe(0);
     const helpOut = JSON.parse(helpProc.stdout.toString("utf-8"));
     expect(helpOut.continue).toBe(false);
-    expect(helpOut.stopReason).toContain("/abg mode");
+    expect(helpOut.stopReason).toContain("/abg wake");
+    expect(helpOut.stopReason).toContain("/abg leader");
 
     // 2. Plain claude `/abg join ... --full-trust` without bridge control file writes join grant & lets Claude run
     const joinProc = Bun.spawnSync(["node", hookScript], {
@@ -2301,7 +2302,7 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(hist1).not.toBeNull();
     const rec1 = hist1!.records.find((r) => r.peerId === rWorker.peerId);
     expect(rec1).toBeDefined();
-    expect(rec1!.displayName).toBe("SubWorker");
+    expect(rec1!.displayName).toBe("#02 SubWorker");
     expect(rec1!.leftAt).toBeGreaterThan(0);
 
     // 2. Later `--resume` restores SubWorker cleanly back into `hist-room` with same peerId & increments joinCount!
@@ -3014,9 +3015,9 @@ describe("Restart persistence with exact authorization restoration", () => {
     await waitFor(() => c.getInbox(10).some((i) => i.text === "visible under all scope"));
     const overheard = gammaEvents.find((e) => e.item.text === "visible under all scope");
     expect(overheard?.trusted).toBe(false);
-    expect(overheard?.overheardTargets).toBe("@Beta");
+    expect(overheard?.overheardTargets).toBe("@#02 Beta");
     expect(overheard?.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
-    expect(overheard?.renderedText).toContain("[@Beta]");
+    expect(overheard?.renderedText).toContain("[@#02 Beta]");
 
     // 2. Beta enters `reconnecting` (suspend without leave) -> `@Beta` MUST still queue for reconnecting Beta!
     const pinnedBetaPub = (a as any).peerPublicKeys.get(rB.peerId);
@@ -3156,7 +3157,7 @@ describe("Restart persistence with exact authorization restoration", () => {
 
     // 1. Joiner1 joins WITHOUT `--notify` -> ONLY leader `Orc` wakes; non-leader Bob & Idle stay silent!
     await joiner1.join({ room: "lead-room", name: "Worker1", peer: rLead.endpoints[0], key: rLead.key ?? undefined });
-    await waitFor(() => leadWakes.some((e) => e.originName === "Worker1" && e.text.includes("加入了房间")));
+    await waitFor(() => leadWakes.some((e) => e.originName.includes("Worker1") && e.text.includes("加入了房间")));
     await new Promise((r) => setTimeout(r, 150));
     expect(bobWakes.length).toBe(0);
     expect(bystanderWakes.length).toBe(0);
@@ -3170,7 +3171,7 @@ describe("Restart persistence with exact authorization restoration", () => {
       key: rLead.key ?? undefined,
       notify: ["Bob"],
     });
-    await waitFor(() => bobWakes.some((e) => e.originName === "Worker2" && e.text.includes("加入了房间")));
+    await waitFor(() => bobWakes.some((e) => e.originName.includes("Worker2") && e.text.includes("加入了房间")));
     await new Promise((r) => setTimeout(r, 150));
     expect(leadWakes.length).toBe(0);
     expect(bystanderWakes.length).toBe(0);
@@ -3264,5 +3265,107 @@ describe("Restart persistence with exact authorization restoration", () => {
     const workerInJoin = lateRes.peers.find((p) => p.peerId === rW.peerId);
     expect(workerInJoin?.activity?.state).toBe("idle");
     expect(workerInJoin?.activity?.summary).toBe("修复端口路由");
+  });
+
+  test("sequential room join numbering (#01/#02/#03), @#N fast targeting, snapshot lastActivity persistence, and --resume re-online check-in", async () => {
+    const idxDir = mkTemp("abg-num-idx-");
+    const snapDir1 = mkTemp("abg-num-s1-");
+    const snapDir2 = mkTemp("abg-num-s2-");
+    const snapDir3 = mkTemp("abg-num-s3-");
+    const histDir = mkTemp("abg-num-hist-");
+    const sec = "num-local-sec";
+
+    const p1 = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "num:1",
+      snapshotDir: snapDir1,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const p2 = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "num:2",
+      snapshotDir: snapDir2,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const p3 = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "num:3",
+      snapshotDir: snapDir3,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(p1, p2, p3);
+
+    const p1Wakes: any[] = [];
+    p1.on("systemNotice", (ev) => {
+      if (ev.shouldWake) p1Wakes.push(ev);
+    });
+
+    const r1 = await p1.join({ room: "num-room", name: "Orc", leader: true });
+    expect(r1.displayName).toBe("#01 Orc");
+
+    const r2 = await p2.join({ room: "num-room", name: "Worker", peer: r1.endpoints[0], key: r1.key ?? undefined });
+    expect(r2.displayName).toBe("#02 Worker");
+
+    const r3 = await p3.join({ room: "num-room", name: "Worker", peer: r1.endpoints[0], key: r1.key ?? undefined });
+    expect(r3.displayName).toBe("#03 Worker");
+
+    await waitFor(
+      () =>
+        p1.getStatus().peers.length === 3 &&
+        p1.getStatus().peers.some((p) => p.peerId === r2.peerId && p.joinNumber === 2) &&
+        p1.getStatus().peers.some((p) => p.peerId === r3.peerId && p.joinNumber === 3) &&
+        p2.getStatus().peers.length === 3 &&
+        p3.getStatus().peers.length === 3,
+    );
+
+    // Disambiguate two identically-named peers (`Worker`) cleanly using `#02` / `#2` and `#03`!
+    expect(p1.resolvePeerRef("#02")).toBe(r2.peerId);
+    expect(p1.resolvePeerRef("#2")).toBe(r2.peerId);
+    expect(p1.resolvePeerRef("#03")).toBe(r3.peerId);
+
+    // Inline `@#03` in message text routes directly to p3 (even though p2 and p3 share base name `Worker`)!
+    const p3Msgs: any[] = [];
+    p3.on("message", (ev) => p3Msgs.push(ev));
+    const sendRes = p1.send({ text: "@#03 帮忙核对一下指标" });
+    expect(sendRes.ok).toBe(true);
+    await waitFor(() => p3Msgs.some((e) => e.item.text.includes("帮忙核对一下指标")));
+    expect(p3Msgs[0]!.shouldWake).toBe(true);
+    expect(p3Msgs[0]!.item.mentions).toEqual([r3.peerId]);
+
+    // Persist lastActivity across `leaveForResume()` -> `restore({ notifyReOnline: true })` restores
+    // `#02 Worker`, restores `idle` + last summary, AND notifies leader `p1` with `已重新上线`!
+    p2.setActivity("busy", "跑端到端脚本");
+    await p2.leaveForResume();
+    await waitFor(() => p1.getStatus().peers.length === 2);
+    p1Wakes.length = 0;
+
+    const p2Resumed = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotKey: "num:2",
+      snapshotDir: snapDir2,
+      historyDir: histDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(p2Resumed);
+    const resumed = await p2Resumed.restore({ timeoutMs: 2_000, notifyReOnline: true });
+    expect(resumed?.displayName).toBe("#02 Worker");
+    expect(p2Resumed.getStatus().peers.find((p) => p.peerId === r2.peerId)?.activity?.state).toBe("idle");
+    expect(p2Resumed.getStatus().peers.find((p) => p.peerId === r2.peerId)?.activity?.summary).toBe("跑端到端脚本");
+    await waitFor(() => p1Wakes.some((e) => e.originPeerId === r2.peerId && e.text.includes("已重新上线")));
   });
 });

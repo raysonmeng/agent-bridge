@@ -49,6 +49,8 @@ export interface PeerInfo {
   windowOpen?: boolean;
   /** Optional presence subscription flag: when true, receives room member join/leave check-ins when joiners omit `--notify`. Purely informational, grants ZERO extra trust! */
   isLeader?: boolean;
+  /** Optional sequential 1-based join number in this room (formatted as `#01`, `#02`, ... for fast `@#01` / `#1` targeting). */
+  joinNumber?: number;
   /** Optional short live activity status (ONLY sent to verified same-machine & paired-machine peers; stripped for external guests!). */
   activity?: PeerActivity;
 }
@@ -541,6 +543,11 @@ export function parsePeerUrls(raw: string | string[] | undefined): string[] {
     }
   }
   return out;
+}
+
+export function formatJoinNumber(num?: number): string {
+  if (typeof num !== "number" || !Number.isInteger(num) || num < 1) return "";
+  return num < 10 ? `#0${num}` : `#${num}`;
 }
 
 export function formatPeerActivityTag(activity?: PeerActivity, now = Date.now()): string {

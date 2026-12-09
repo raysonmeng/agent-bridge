@@ -166,7 +166,7 @@ async function bindAndRestoreClaudeSession(sessionId: string): Promise<{ bound: 
 
   try {
     const reclaimed = await reclaimGatewayMailbox(nextKey);
-    const restored = await p2pNode.restore({ timeoutMs: 2_500 });
+    const restored = await p2pNode.restore({ timeoutMs: 2_500, notifyReOnline: true });
     if (restored) {
       const stats = p2pNode.getInboxStats();
       log(
