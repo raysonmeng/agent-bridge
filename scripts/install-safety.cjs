@@ -15,7 +15,6 @@ const PACKAGE_ROOT = path.resolve(__dirname, "..");
 
 const REQUIRED_ARTIFACTS = Object.freeze([
   "dist/cli.js",
-  "dist/daemon.js",
   ".claude-plugin/marketplace.json",
   "plugins/agentbridge/.claude-plugin/plugin.json",
   "plugins/agentbridge/.mcp.json",
@@ -23,12 +22,10 @@ const REQUIRED_ARTIFACTS = Object.freeze([
   "plugins/agentbridge/commands/init.md",
   "plugins/agentbridge/commands/abg.md",
   "plugins/agentbridge/hooks/hooks.json",
-  "plugins/agentbridge/scripts/health-check.sh",
   "plugins/agentbridge/scripts/plugin-update-notice.mjs",
   "plugins/agentbridge/scripts/p2p-mode-hook.mjs",
   "plugins/agentbridge/scripts/run-with-bun.mjs",
   "plugins/agentbridge/server/bridge-server.js",
-  "plugins/agentbridge/server/daemon.js",
   "skills/abg/SKILL.md",
   "skills/abg/scripts/abg-p2p.js",
   "skills/abg/scripts/run-with-bun.mjs",

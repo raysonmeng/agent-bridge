@@ -127,8 +127,7 @@ jobs:
             git add package.json \
               plugins/agentbridge/.claude-plugin/plugin.json \
               .claude-plugin/marketplace.json \
-              plugins/agentbridge/server/bridge-server.js \
-              plugins/agentbridge/server/daemon.js
+              plugins/agentbridge/server/bridge-server.js
             git commit -m "chore(release): v${NEW}"
             if git push origin HEAD:master; then
               echo "Released v${NEW} (attempt ${attempt})"

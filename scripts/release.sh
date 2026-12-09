@@ -180,7 +180,7 @@ echo ""
 echo "=== Step 3: Commit + PR + merge ==="
 
 git add package.json plugins/agentbridge/.claude-plugin/plugin.json .claude-plugin/marketplace.json \
-  plugins/agentbridge/server/bridge-server.js plugins/agentbridge/server/daemon.js
+  plugins/agentbridge/server/bridge-server.js
 git commit -m "chore: bump version to $NEW_VERSION"
 git push -u origin "$BRANCH_NAME"
 

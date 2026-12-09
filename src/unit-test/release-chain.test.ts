@@ -47,14 +47,13 @@ describe("release chain rebuilds plugin bundles on version bump", () => {
     // the git-add line cannot silently drop a bundle from the bump commit.
     const gitAdd = script.slice(script.indexOf("git add"));
     expect(gitAdd).toContain("plugins/agentbridge/server/bridge-server.js");
-    expect(gitAdd).toContain("plugins/agentbridge/server/daemon.js");
   });
 
   test("release-on-merge workflow does the same", () => {
     const wf = readFileSync(join(ROOT, ".github/workflows/release-on-merge.yml"), "utf-8");
     expect(wf).toContain("AGENTBRIDGE_BUILD_COMMIT_OVERRIDE=");
     expect(wf).toContain("bundle-commit.cjs");
-    expect(wf).toContain("plugins/agentbridge/server/daemon.js");
+    expect(wf).toContain("plugins/agentbridge/server/bridge-server.js");
   });
 });
 

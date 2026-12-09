@@ -87,11 +87,8 @@ jobs:
   # exercise locally — this job runs its unit tests plus a LIVE check of the
   # real PowerShell commands (Get-NetTCPConnection / Win32_Process) against
   # an actual listener on the runner.
-  windows-port-cleanup:
+  windows-p2p:
     runs-on: windows-latest
-    # Advisory while the platform job proves itself stable (per the repo's own
-    # audit guidance on new platform jobs); flip to a hard gate after a streak
-    # of green runs.
     continue-on-error: true
 
     steps:
@@ -104,5 +101,5 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Port-cleanup unit + live platform tests
-        run: bun test src/unit-test/port-cleanup.test.ts src/unit-test/port-cleanup-live.test.ts
+      - name: P2P room unit tests on Windows
+        run: bun test src/unit-test/p2p-room.test.ts

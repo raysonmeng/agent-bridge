@@ -100,7 +100,7 @@ abg machine unpair gpu-box      # instant revocation across all rooms
 
 ```bash
 bun install
-bun run ci:local        # typecheck + 238 unit tests + verify:plugin-sync + smoke:built + smoke:pack
+bun run ci:local        # typecheck + 244 tests + verify:plugin-sync + smoke:built + smoke:pack
 bun run dev             # build and sync local Claude Code plugin cache
 ```
 

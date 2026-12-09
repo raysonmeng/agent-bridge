@@ -42,7 +42,18 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Publish
-        run: npm publish --access=public
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          DIST_TAG="latest"
+          if printf '%s' "${VERSION}" | grep -q '-'; then
+            # Prerelease versions (e.g. 0.2.0-alpha.1, 0.2.0-beta.1) publish to their
+            # prerelease channel tag (alpha/beta/rc) so `latest` stays on the stable release.
+            PRERELEASE_ID="$(printf '%s' "${VERSION}" | sed -E 's/^[^-]+-([A-Za-z0-9]+).*$/\1/')"
+            DIST_TAG="${PRERELEASE_ID:-next}"
+          fi
+          echo "Publishing @raysonmeng/agentbridge@${VERSION} with dist-tag '${DIST_TAG}'"
+          echo "DIST_TAG=${DIST_TAG}" >> "$GITHUB_ENV"
+          npm publish --access=public --tag "${DIST_TAG}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -90,9 +101,10 @@ jobs:
             if [ -n "${body}" ]; then
               # Node parses the registry JSON and exits 0 only when BOTH hold:
               #   (a) versions[] contains $VERSION
-              #   (b) dist-tags.latest === $VERSION
+              #   (b) dist-tags[$DIST_TAG] === $VERSION
               if printf '%s' "${body}" | node -e '
                 const want = process.argv[1];
+                const distTag = process.argv[2] || "latest";
                 let meta;
                 try {
                   meta = JSON.parse(require("node:fs").readFileSync(0, "utf-8"));
@@ -101,13 +113,13 @@ jobs:
                   process.exit(1);
                 }
                 const versions = meta.versions ? Object.keys(meta.versions) : [];
-                const latest = meta["dist-tags"] && meta["dist-tags"].latest;
+                const tagVersion = meta["dist-tags"] && meta["dist-tags"][distTag];
                 const hasVersion = versions.includes(want);
-                const latestMatches = latest === want;
-                console.log("registry latest=" + latest + " hasVersion=" + hasVersion + " latestMatches=" + latestMatches);
-                process.exit(hasVersion && latestMatches ? 0 : 1);
-              ' "${VERSION}"; then
-                echo "Registry confirms ${VERSION} (present + dist-tags.latest)."
+                const tagMatches = tagVersion === want;
+                console.log("registry dist-tags." + distTag + "=" + tagVersion + " hasVersion=" + hasVersion + " tagMatches=" + tagMatches);
+                process.exit(hasVersion && tagMatches ? 0 : 1);
+              ' "${VERSION}" "${DIST_TAG:-latest}"; then
+                echo "Registry confirms ${VERSION} (present + dist-tags.${DIST_TAG:-latest})."
                 exit 0
               fi
             fi
@@ -140,8 +152,8 @@ jobs:
           raw_version="$(agentbridge --version)"
           echo "Installed CLI reported: ${raw_version}"
 
-          # Extract the first dotted semver token from the --version output.
-          installed="$(printf '%s' "${raw_version}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+          # Extract the first full semver token (including optional prerelease like -alpha.1)
+          installed="$(printf '%s' "${raw_version}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n1 || true)"
           if [ -z "${installed}" ]; then
             echo "::error::Could not parse a version number from 'agentbridge --version' output: '${raw_version}'"
             exit 1

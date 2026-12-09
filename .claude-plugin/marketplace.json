@@ -11,8 +11,8 @@
   "plugins": [
     {
       "name": "agentbridge",
-      "description": "Bridge Claude Code and Codex through a shared daemon, push channel delivery, and reply/get_messages tools.",
-      "version": "0.1.31",
+      "description": "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity.",
+      "version": "0.2.0-alpha.1",
       "author": {
         "name": "AgentBridge Contributors",
         "email": "raysonmeng@qq.com"

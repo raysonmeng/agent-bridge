@@ -189,8 +189,8 @@ function parsePositiveIntEnv(name, fallback, log = () => {}, env = process.env) 
 var require_package = __commonJS(function(exports, module) {
   module.exports = {
     name: "@raysonmeng/agentbridge",
-    version: "0.1.31",
-    description: "Bridge between Claude Code and Codex \u2014 bidirectional agent communication via MCP Channel + JSON-RPC",
+    version: "0.2.0-alpha.1",
+    description: "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
     type: "module",
     packageManager: "bun@1.3.11",
     engines: {
@@ -3734,11 +3734,11 @@ function formatBuildInfo(build) {
 var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
-    version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("bc63aec", "source"),
+    version: defineString("0.2.0-alpha.1", "0.0.0-source"),
+    commit: defineString("f8b3099", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("d9c392075c25", "source")
+    codeHash: defineString("2e165d93af1c", "source")
   });
 });
 
