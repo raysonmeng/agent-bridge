@@ -1,5 +1,5 @@
 {
-  "description": "Human-only SessionStart & UserPromptSubmit hook for AgentBridge Session P2P rooms.",
+  "description": "SessionStart, UserPromptSubmit, and lightweight activity hooks for AgentBridge Session P2P rooms.",
   "hooks": {
     "SessionStart": [
       {
@@ -13,6 +13,28 @@
       }
     ],
     "UserPromptSubmit": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/p2p-mode-hook.mjs\""
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/p2p-mode-hook.mjs\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
       {
         "matcher": "*",
         "hooks": [

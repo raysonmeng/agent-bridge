@@ -3168,4 +3168,66 @@ describe("Restart persistence with exact authorization restoration", () => {
     await waitFor(() => bobWakes.some((e) => e.text.includes("Worker2")) && leadWakes.some((e) => e.text.includes("Worker2")));
     expect(bystanderWakes.length).toBe(0);
   });
+
+  test("live peer activity (`who` busy/idle + summary): visible to local/paired peers, hidden from external guests, DLP-scrubbed", async () => {
+    const { formatPeerActivityTag } = await import("../p2p/protocol");
+    const idxDir = mkTemp("abg-act-idx-");
+    const snapDir = mkTemp("abg-act-snap-");
+    const machDir = mkTemp("abg-act-mach-");
+    const localSec = "act-local-secret-12345678";
+
+    const worker = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      machineDir: machDir,
+      localMachineSecret: localSec,
+      log: () => {},
+    });
+    const localViewer = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      machineDir: machDir,
+      localMachineSecret: localSec,
+      log: () => {},
+    });
+    const externalGuest = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      machineDir: mkTemp("abg-act-ext-mach-"),
+      localMachineSecret: "different-ext-secret-9999",
+      log: () => {},
+    });
+    nodes.push(worker, localViewer, externalGuest);
+
+    const rW = await worker.join({ room: "act-room", name: "Worker" });
+    await localViewer.join({ room: "act-room", name: "LocalLead", peer: rW.endpoints[0], key: rW.key ?? undefined });
+    await externalGuest.join({ room: "act-room", name: "ExtGuest", peer: rW.endpoints[0], key: rW.key ?? undefined });
+    await waitFor(() => localViewer.getStatus().peers.length === 3 && externalGuest.getStatus().peers.length === 3);
+
+    // 1. Worker updates live activity -> local peer sees it immediately, external guest MUST NOT see it!
+    worker.setActivity("busy", "编辑 p2p-room-node.ts");
+    await waitFor(() => localViewer.getStatus().peers.find((p) => p.peerId === rW.peerId)?.activity?.summary === "编辑 p2p-room-node.ts");
+    const localSeen = localViewer.getStatus().peers.find((p) => p.peerId === rW.peerId)?.activity;
+    expect(localSeen?.state).toBe("busy");
+    expect(formatPeerActivityTag(localSeen, localSeen!.updatedAt + 125_000)).toBe("🟡忙碌(2m): 编辑 p2p-room-node.ts");
+
+    await new Promise((r) => setTimeout(r, 200));
+    const extSeen = externalGuest.getStatus().peers.find((p) => p.peerId === rW.peerId)?.activity;
+    expect(extSeen).toBeUndefined();
+
+    // 2. DLP guard strips sensitive secrets from activity summary
+    const dlpAct = worker.setActivity("busy", `leak ${localSec}`);
+    expect(dlpAct?.summary).toBeUndefined();
+
+    // 3. Transition to idle propagates cleanly to local viewer
+    worker.setActivity("idle");
+    await waitFor(() => localViewer.getStatus().peers.find((p) => p.peerId === rW.peerId)?.activity?.state === "idle");
+    expect(formatPeerActivityTag(localViewer.getStatus().peers.find((p) => p.peerId === rW.peerId)?.activity)).toContain("🟢空闲");
+  });
 });

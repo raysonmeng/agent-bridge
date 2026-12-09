@@ -26,6 +26,15 @@ export const CLOSE_CODE_ROOM_MISMATCH = 4404;
 
 export type P2PAgentType = "claude" | "codex" | "agy" | "cli";
 
+export interface PeerActivity {
+  /** Current execution state (`busy` = running tools/turn; `idle` = waiting for input). */
+  state: "busy" | "idle";
+  /** Optional short, DLP-scrubbed 1-line summary (e.g. `编辑 p2p-room-node.ts` / `跑测试`, max 60 chars). */
+  summary?: string;
+  /** Epoch ms when this activity state started/updated (for elapsed duration display like `2m`). */
+  updatedAt: number;
+}
+
 export interface PeerInfo {
   peerId: string;
   displayName: string;
@@ -40,6 +49,8 @@ export interface PeerInfo {
   windowOpen?: boolean;
   /** Optional presence subscription flag: when true, receives room member join/leave check-ins when joiners omit `--notify`. Purely informational, grants ZERO extra trust! */
   isLeader?: boolean;
+  /** Optional short live activity status (ONLY sent to verified same-machine & paired-machine peers; stripped for external guests!). */
+  activity?: PeerActivity;
 }
 
 export interface ChatPayload {
@@ -530,6 +541,24 @@ export function parsePeerUrls(raw: string | string[] | undefined): string[] {
     }
   }
   return out;
+}
+
+export function formatPeerActivityTag(activity?: PeerActivity, now = Date.now()): string {
+  if (!activity) return "";
+  const elapsedSec = Math.max(0, Math.floor((now - activity.updatedAt) / 1000));
+  const dur =
+    elapsedSec >= 3600
+      ? `${Math.floor(elapsedSec / 3600)}h`
+      : elapsedSec >= 60
+        ? `${Math.floor(elapsedSec / 60)}m`
+        : elapsedSec >= 5
+          ? `${elapsedSec}s`
+          : "";
+  const durStr = dur ? `(${dur})` : "";
+  if (activity.state === "busy") {
+    return activity.summary ? `🟡忙碌${durStr}: ${activity.summary}` : `🟡忙碌${durStr}`;
+  }
+  return activity.summary ? `🟢空闲${durStr}: ${activity.summary}` : `🟢空闲${durStr}`;
 }
 
 export function formatInviteCommand(opts: {

@@ -18,7 +18,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const HELP_CHEATSHEET = [
   "常用命令：",
@@ -333,6 +333,7 @@ function parseAbgPrompt(prompt) {
   if (sub === "unmute") return { sub: "mode", rest: "unmute" };
   if (sub === "wake") return { sub: "mode", rest: `wake ${rest}`.trim() };
   if (sub === "leader") return { sub: "leader", rest };
+  if (sub === "doing") return { sub: "doing", rest };
   if (
     ["help", "rooms", "list", "who", "status", "history", "invite", "inbox", "say", "mode", "join", "kick", "unkick", "leave"].includes(sub)
   ) {
@@ -511,15 +512,98 @@ if (hookEvent === "SessionStart") {
   process.exit(0);
 }
 
+function summarizePreToolUse(toolName, toolInput) {
+  const name = String(toolName ?? "").trim();
+  if (!name || name.startsWith("mcp__plugin_agentbridge") || name.startsWith("abg_room_")) {
+    return null;
+  }
+  const inp = toolInput && typeof toolInput === "object" ? toolInput : {};
+  const filePath = typeof inp.file_path === "string" ? inp.file_path : typeof inp.path === "string" ? inp.path : "";
+  const base = filePath ? basename(filePath) : "";
+  if (name === "Edit" || name === "MultiEdit" || name === "Write" || name === "NotebookEdit") {
+    return base ? `编辑 ${base}` : "编辑文件";
+  }
+  if (name === "Read") {
+    return base ? `查看 ${base}` : "读取文件";
+  }
+  if (name === "Bash") {
+    const cmd = typeof inp.command === "string" ? inp.command.trim().split(/\r?\n/)[0] ?? "" : "";
+    const firstBin = cmd.split(/\s+/)[0] ?? "";
+    if (/^(bun|npm|pnpm|yarn|pytest|cargo|go|jest|vitest)$/i.test(firstBin)) {
+      const second = cmd.split(/\s+/)[1] ?? "";
+      return `执行 ${firstBin}${second ? ` ${second}` : ""}`.slice(0, 40);
+    }
+    if (/^git$/i.test(firstBin)) {
+      const sub = cmd.split(/\s+/)[1] ?? "";
+      return `执行 git ${sub}`.trim();
+    }
+    return firstBin ? `运行 ${basename(firstBin)}`.slice(0, 40) : "执行终端命令";
+  }
+  if (name === "Grep" || name === "Glob") {
+    return "检索代码";
+  }
+  if (name === "Agent" || name === "Task") {
+    return "调度子代理";
+  }
+  if (name === "WebFetch" || name === "WebSearch") {
+    return "查阅网页资料";
+  }
+  return `调用 ${name.replace(/^mcp__[^_]+__/, "")}`.slice(0, 40);
+}
+
+// 0b. Lightweight zero-token activity hooks (`PreToolUse` -> busy, `Stop` -> idle):
+//     ONLY notifies this window's local bridge-server.js (fast 600ms timeout, never blocks Claude!).
+if (hookEvent === "PreToolUse" || hookEvent === "Stop") {
+  const rec = findClaudeBridgeControl();
+  if (rec) {
+    const state = hookEvent === "Stop" ? "idle" : "busy";
+    const summary = hookEvent === "PreToolUse" ? summarizePreToolUse(payload.tool_name, payload.tool_input) : undefined;
+    if (hookEvent === "Stop" || summary) {
+      try {
+        await fetch(`http://127.0.0.1:${rec.port}/control`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-ABG-Control-Secret": rec.secret,
+          },
+          body: JSON.stringify({
+            action: "activity",
+            state,
+            ...(summary ? { summary } : {}),
+            ...(hookSessionId ? { sessionId: hookSessionId } : {}),
+          }),
+          signal: AbortSignal.timeout(600),
+        });
+      } catch {
+        /* best-effort, never block tool execution */
+      }
+    }
+  }
+  process.exit(0);
+}
+
 // Even on normal non-`/abg` UserPromptSubmit turns, opportunistically bind `session_id` if not bound yet
 const bridgeRec = findClaudeBridgeControl();
 
 const prompt = payload.prompt ?? payload.user_prompt ?? "";
 const cmd = parseAbgPrompt(prompt);
 if (!cmd) {
-  if (bridgeRec && hookSessionId) {
+  if (bridgeRec) {
     try {
-      await callBridgeControl(bridgeRec, { action: "bind_session", sessionId: hookSessionId });
+      await fetch(`http://127.0.0.1:${bridgeRec.port}/control`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-ABG-Control-Secret": bridgeRec.secret,
+        },
+        body: JSON.stringify({
+          action: "activity",
+          state: "busy",
+          summary: "处理新指令",
+          ...(hookSessionId ? { sessionId: hookSessionId } : {}),
+        }),
+        signal: AbortSignal.timeout(600),
+      });
     } catch {
       /* ignore */
     }
@@ -605,6 +689,14 @@ if (bridgeRec) {
         withSid({ action: "mode", modeAction: "leader", enabled }),
       );
       if (r?.text) stopWithOutput(r.text);
+    } else if (cmd.sub === "doing") {
+      const rawText = (cmd.rest ?? "").trim();
+      const isIdle = !rawText || /^(?:idle|done|空闲|完成|clear|none)$/i.test(rawText);
+      const r = await callBridgeControl(
+        bridgeRec,
+        withSid({ action: "activity", state: isIdle ? "idle" : "busy", ...(isIdle ? {} : { summary: rawText }) }),
+      );
+      stopWithOutput(`✅ 实时动态已更新：${r?.text || (isIdle ? "🟢空闲" : rawText)}`);
     } else if (cmd.sub === "mode") {
       const parsedMode = parseModeArgs(cmd.rest);
       if (parsedMode) {

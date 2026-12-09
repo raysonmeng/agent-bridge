@@ -730,6 +730,17 @@ function parsePeerUrls(raw) {
   }
   return out;
 }
+function formatPeerActivityTag(activity, now = Date.now()) {
+  if (!activity)
+    return "";
+  const elapsedSec = Math.max(0, Math.floor((now - activity.updatedAt) / 1000));
+  const dur = elapsedSec >= 3600 ? `${Math.floor(elapsedSec / 3600)}h` : elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m` : elapsedSec >= 5 ? `${elapsedSec}s` : "";
+  const durStr = dur ? `(${dur})` : "";
+  if (activity.state === "busy") {
+    return activity.summary ? `\uD83D\uDFE1\u5FD9\u788C${durStr}: ${activity.summary}` : `\uD83D\uDFE1\u5FD9\u788C${durStr}`;
+  }
+  return activity.summary ? `\uD83D\uDFE2\u7A7A\u95F2${durStr}: ${activity.summary}` : `\uD83D\uDFE2\u7A7A\u95F2${durStr}`;
+}
 function formatInviteCommand(opts) {
   const prefix = opts.commandPrefix ?? "/abg";
   const lanOnly = opts.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
@@ -3637,10 +3648,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.1.31", "0.0.0-source"),
-    commit: defineString("b9aec8b", "source"),
+    commit: defineString("93631a0", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("7d59f6fcda3e", "source")
+    codeHash: defineString("e586ac17ea63", "source")
   });
 });
 
@@ -4819,6 +4830,19 @@ function sanitizePeerInfo(raw) {
   const modeTag = typeof r.modeTag === "string" && r.modeTag.trim().length > 0 ? sanitizeInline(r.modeTag, 40) : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   const isLeader = r.isLeader === true ? true : undefined;
+  let activity;
+  if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
+    const act = r.activity;
+    if (act.state === "busy" || act.state === "idle") {
+      const summary = typeof act.summary === "string" && act.summary.trim().length > 0 ? sanitizeInline(act.summary, 60) : undefined;
+      const updatedAt = typeof act.updatedAt === "number" && Number.isFinite(act.updatedAt) && act.updatedAt > 0 ? Math.floor(act.updatedAt) : Date.now();
+      activity = {
+        state: act.state,
+        ...summary ? { summary } : {},
+        updatedAt
+      };
+    }
+  }
   return {
     peerId,
     displayName,
@@ -4828,7 +4852,8 @@ function sanitizePeerInfo(raw) {
     ...identityPubKey ? { identityPubKey } : {},
     ...modeTag ? { modeTag } : {},
     ...windowOpen !== undefined ? { windowOpen } : {},
-    ...isLeader ? { isLeader } : {}
+    ...isLeader ? { isLeader } : {},
+    ...activity ? { activity } : {}
   };
 }
 var MAX_SEEN_IDS = 2048, SEEN_TTL_MS, MAX_OUTBOX = 1000, MAX_OFFLINE_OUTBOX_PER_PEER = 1000, RECENT_INTERACTION_ALERT_WINDOW_MS, MAX_AUTH_FAILS = 5, AUTH_LOCKOUT_MS2 = 60000, INBOUND_HANDSHAKE_TIMEOUT_MS = 1e4, MAX_WS_PAYLOAD_BYTES2, MAX_UNAUTH_FRAME_BYTES2, MAX_INBOUND_UNAUTH_CONNS = 32, MAX_CONCURRENT_MESH_DIALS = 8, DEFAULT_OFFLINE_PEER_TTL_MS, P2PRoomNode;
@@ -5011,6 +5036,45 @@ var init_p2p_room_node = __esm(() => {
         throw new Error(`\u62D2\u7EDD\u9884\u4FE1\u4EFB\u300C${query}\u300D\uFF1A\u4EC5\u5141\u8BB8\u5BF9\u5F53\u524D\u5728\u7EBF\u4E14\u5DF2\u5B8C\u6210\u76F4\u8FDE\u63E1\u624B\u7684\u6210\u5458\u63D0\u7EA7\uFF08\u9632\u6B62\u88AB\u4ED6\u4EBA\u62A2\u6CE8\u540C\u540D peerId \u5192\u5145\uFF09\u3002${this.describeMissingTarget(query)}`);
       }
       return resolved;
+    }
+    setActivity(state, summary) {
+      if (!this.active || !this.selfPeer)
+        return null;
+      const rawSummary = typeof summary === "string" ? sanitizeInline(summary, 60) : "";
+      const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter((s) => typeof s === "string" && s.length >= 16);
+      const safeSummary = rawSummary && !sensitive.some((s) => rawSummary.includes(s)) && !/PRIVATE KEY/i.test(rawSummary) ? rawSummary : undefined;
+      const prev = this.selfPeer.activity;
+      const now = Date.now();
+      const unchanged = prev && prev.state === state && (prev.summary ?? "") === (safeSummary ?? "");
+      const next = unchanged ? prev : {
+        state,
+        ...safeSummary ? { summary: safeSummary } : {},
+        updatedAt: prev && prev.state === state && state === "busy" && prev.updatedAt > 0 ? prev.updatedAt : now
+      };
+      if (unchanged)
+        return next;
+      this.selfPeer = {
+        ...this.selfPeer,
+        activity: next,
+        seq: Math.max(this.selfPeer.seq + 1, now)
+      };
+      this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+      if (this.links.size > 0) {
+        this.scheduleGossip();
+      }
+      return next;
+    }
+    isPeerActivityVisibleTo(targetPeerId) {
+      if (this.verifiedLocalPeers.has(targetPeerId))
+        return true;
+      const machinePub = this.verifiedPeerMachineKeys.get(targetPeerId);
+      return Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
+    }
+    stripActivityForPeer(peer) {
+      if (!peer.activity)
+        return peer;
+      const { activity: _omitted, ...rest } = peer;
+      return rest;
     }
     touchControlActivity(now = Date.now()) {
       this.lastControlActivityAt = now;
@@ -6053,7 +6117,7 @@ var init_p2p_room_node = __esm(() => {
           locked: this.locked,
           serverNonce,
           serverProof,
-          peer: this.selfPeer,
+          peer: this.stripActivityForPeer(this.selfPeer),
           ...this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {},
           ...serverLocalProof ? { serverLocalProof } : {},
           ...this.machineIdentity && serverMachineProof ? { machinePubKey: this.machineIdentity.publicKey, serverMachineProof } : {}
@@ -6169,7 +6233,7 @@ var init_p2p_room_node = __esm(() => {
         this.sendInboundSession(sess, {
           type: "welcome",
           roomId: this.roomId,
-          peers: this.listLivePeersForGossip()
+          peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId))
         });
         this.flushPeerOfflineOutbox(peer.peerId, link);
         this.flushPendingCheckInForPeer(peer, link);
@@ -6317,7 +6381,7 @@ var init_p2p_room_node = __esm(() => {
           roomId,
           locked,
           clientNonce,
-          peer: selfPeer,
+          peer: this.stripActivityForPeer(selfPeer),
           ...selfIdentity ? { identityPubKey: selfIdentity.publicKey } : {},
           ...this.machineIdentity ? { machinePubKey: this.machineIdentity.publicKey } : {}
         };
@@ -6639,14 +6703,15 @@ var init_p2p_room_node = __esm(() => {
         this.dialingPeers.delete(peer.peerId);
       });
     }
-    listLivePeersForGossip() {
+    listLivePeersForGossip(includeActivity = true) {
       const out = [];
+      const format = (p) => includeActivity ? p : this.stripActivityForPeer(p);
       if (this.selfPeer)
-        out.push(this.selfPeer);
+        out.push(format(this.selfPeer));
       for (const [peerId] of this.links) {
         const p = this.knownPeers.get(peerId);
         if (p && p.peerId !== this.selfPeer?.peerId && !this.offlinePeers.has(peerId)) {
-          out.push(p);
+          out.push(format(p));
         }
       }
       return out;
@@ -6658,13 +6723,18 @@ var init_p2p_room_node = __esm(() => {
         this.gossipTimer = null;
         if (!this.roomId)
           return;
-        const frame = {
+        const trustedFrame = {
           type: "peer_list",
           roomId: this.roomId,
-          peers: this.listLivePeersForGossip()
+          peers: this.listLivePeersForGossip(true)
         };
-        for (const link of this.links.values()) {
-          link.send(frame);
+        const externalFrame = {
+          type: "peer_list",
+          roomId: this.roomId,
+          peers: this.listLivePeersForGossip(false)
+        };
+        for (const [peerId, link] of this.links) {
+          link.send(this.isPeerActivityVisibleTo(peerId) ? trustedFrame : externalFrame);
         }
       }, 100);
     }
@@ -7578,8 +7648,10 @@ var init_p2p_room_node = __esm(() => {
         const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
         const isPaired = Boolean(pairedEntry);
         const trustRemainingMs = this.policy.getTrustRemainingMs(p.peerId);
+        const visibleActivity = isSelf || isLocal || isPaired ? p.activity : undefined;
         return {
           ...p,
+          ...visibleActivity ? { activity: visibleActivity } : { activity: undefined },
           connected: isSelf || this.links.has(p.peerId),
           reconnecting: this.reconnecting.has(p.peerId),
           offline: this.offlinePeers.has(p.peerId),
@@ -9005,6 +9077,13 @@ ${replyHint}`;
           const activePeerIds = node.active && node.currentRoomId === targetRoom ? node.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId) : [];
           return Response.json({ ok: true, data: { ...hist, activePeerIds } });
         }
+        case "activity": {
+          if (!node.active)
+            return Response.json({ ok: false, error: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" });
+          const state = body.state === "idle" ? "idle" : "busy";
+          const updated = node.setActivity(state, body.summary);
+          return Response.json({ ok: true, data: { activity: updated } });
+        }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });
       }
@@ -9427,6 +9506,9 @@ function formatStatusText(s) {
     }
     if (p.modeTag)
       tags.push(`\u6A21\u5F0F:${p.modeTag}`);
+    const actTag = formatPeerActivityTag(p.activity);
+    if (actTag)
+      tags.push(actTag);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`);
   }
   return lines.join(`
@@ -9521,6 +9603,7 @@ function printP2PUsage() {
   abg p2p listen [--since <messageId>]                 # \u6301\u7EED\u6D41\u5F0F\u76D1\u542C\u623F\u95F4\u5524\u9192\u6D88\u606F\uFF08\u6BCF\u6761\u8F93\u51FA\u4E00\u884C\uFF09
   abg p2p wake <mention | all>                         # \u5207\u6362\u5524\u9192\u8303\u56F4\uFF08\u4EC5@\u4F60/\u79C1\u4FE1 \u6216 \u5168\u76D8\u5E7F\u64AD\uFF09
   abg p2p leader [on | off]                            # \u8BBE\u4E3A/\u53D6\u6D88\u672C\u623F\u95F4 leader\uFF08\u63A5\u6536\u672A\u6307\u5B9A --notify \u7684\u6210\u5458\u4E0A\u4E0B\u7EBF\u62A5\u5230\uFF0C\u65E0\u989D\u5916\u7279\u6743\uFF09
+  abg p2p doing <\u4E00\u53E5\u8BDD\u72B6\u6001 | idle>                     # \u66F4\u65B0\u672C\u4F1A\u8BDD\u5728 /abg who \u4E2D\u7684\u5B9E\u65F6\u52A8\u6001\uFF08\u4EC5\u5BF9\u672C\u673A/\u7ED1\u5B9A\u673A\u53EF\u89C1\uFF09
   abg p2p kick <\u77ED\u540D|peerId> [\u539F\u56E0]                     # \u8E22\u51FA\u672C\u673A\u79BB\u7EBF/\u50F5\u5C38\u4F1A\u8BDD\uFF08\u6D3B\u7A97\u53E3\u62D2\u7EDD\uFF1B\u8FDC\u7A0B\u4EC5\u672C\u673A\u5C4F\u853D\uFF09
   abg p2p unkick <peerId>                              # \u89E3\u9664\u5BF9\u8FDC\u7A0B\u6210\u5458\u7684\u672C\u673A\u5C4F\u853D
   abg p2p gateway [status | start | stop | install | uninstall]
@@ -10152,6 +10235,29 @@ async function runP2P(rawArgs) {
     console.log(enabled ? "\u2705 \u5DF2\u5C06\u672C\u4F1A\u8BDD\u6807\u8BB0\u4E3A\u623F\u95F4 \uD83D\uDC51leader\uFF08\u6210\u5458\u672A\u6307\u5B9A --notify \u8FDB\u623F/\u9000\u623F\u65F6\u4F1A\u5411\u4F60\u62A5\u5230\uFF0C\u4E0D\u6539\u53D8\u4EFB\u4F55\u4FE1\u4EFB\u6743\u9650\uFF09" : "\u2705 \u5DF2\u53D6\u6D88\u672C\u4F1A\u8BDD\u7684\u623F\u95F4 \uD83D\uDC51leader \u6807\u8BB0");
     return;
   }
+  if (sub === "doing") {
+    const rawText = rest.slice(1).join(" ").trim();
+    const isIdle = !rawText || /^(?:idle|done|\u7A7A\u95F2|\u5B8C\u6210|clear|none)$/i.test(rawText);
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "activity",
+      state: isIdle ? "idle" : "busy",
+      ...isIdle ? {} : { summary: rawText }
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok)
+        process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`\u274C ${resp.error ?? "\u66F4\u65B0\u72B6\u6001\u5931\u8D25"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const act = resp.data?.activity;
+    console.log(`\u2705 \u5B9E\u65F6\u52A8\u6001\u5DF2\u66F4\u65B0\uFF1A${formatPeerActivityTag(act) || (isIdle ? "\uD83D\uDFE2\u7A7A\u95F2" : rawText)}`);
+    return;
+  }
   if (sub === "mode") {
     const target = rest[1]?.toLowerCase();
     if (!target || target === "status") {
@@ -10577,6 +10683,7 @@ var init_p2p = __esm(() => {
   init_mode_grant();
   init_room_snapshot();
   init_room_history();
+  init_protocol();
 });
 
 // src/p2p/p2p-daemon.ts
@@ -11245,6 +11352,9 @@ async function main(command, restArgs) {
     case "leader":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["leader", ...restArgs]);
       break;
+    case "doing":
+      await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["doing", ...restArgs]);
+      break;
     case "kick":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["kick", ...restArgs]);
       break;
@@ -11284,7 +11394,7 @@ Launchers (all backed by the single 18765 P2P kernel):
 P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
   join <room> [--name <name>] [--notify <peer,...>] [--leader] [--key <key>|--public] [--peer <url,...>]
   rooms | who | history [room] [N] | invite | say <text> | inbox
-  mute | unmute | wake <mention|all> | leader [on|off] | kick <short|id> [reason] | unkick <short|id>
+  mute | unmute | wake <mention|all> | leader [on|off] | doing <text|idle> | kick <short|id> [reason] | unkick <short|id>
   p2p current-room | gateway [status | start | stop | install | uninstall]
   leave
   p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>

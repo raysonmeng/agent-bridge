@@ -1648,6 +1648,12 @@ export class P2PGatewayServer {
             : [];
           return Response.json({ ok: true, data: { ...hist, activePeerIds } });
         }
+        case "activity": {
+          if (!node.active) return Response.json({ ok: false, error: "当前未加入任何房间" });
+          const state = body.state === "idle" ? "idle" : "busy";
+          const updated = node.setActivity(state, body.summary);
+          return Response.json({ ok: true, data: { activity: updated } });
+        }
         default:
           return Response.json({ ok: false, error: "unknown action" }, { status: 400 });
       }

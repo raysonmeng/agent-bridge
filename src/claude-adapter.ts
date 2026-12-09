@@ -33,6 +33,7 @@ import {
 } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
 import { formatRoomHistoryText, readRoomHistory, type RoomVisitRecord } from "./p2p/room-history";
+import { formatPeerActivityTag } from "./p2p/protocol";
 
 export interface P2PRoomToolHandler {
   join(options: JoinRoomOptions): Promise<JoinRoomResult>;
@@ -449,6 +450,8 @@ export class ClaudeAdapter extends EventEmitter {
         else if (p.watched) tags.push("定向接收👁️");
         else if (p.peerId !== s.peerId) tags.push("只读问询💬");
         if (p.modeTag) tags.push(`模式:${p.modeTag}`);
+        const actTag = formatPeerActivityTag(p.activity);
+        if (actTag) tags.push(actTag);
         return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
       }),
     ];

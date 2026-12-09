@@ -23,6 +23,7 @@ import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } fr
 import { listLiveLocalRooms } from "./p2p/local-index";
 import { resolveSessionDisplayName } from "./p2p/session-naming";
 import { parkGatewayMailbox, reclaimGatewayMailbox } from "./p2p/gateway-client";
+import { formatPeerActivityTag } from "./p2p/protocol";
 import { formatRoomHistoryText, readRoomHistory } from "./p2p/room-history";
 
 const stateDir = new StateDirResolver();
@@ -278,6 +279,8 @@ function formatQuickStatusText(): string {
       else if (p.watched) tags.push("定向接收👁️");
       else if (p.peerId !== s.peerId) tags.push("只读问询💬");
       if (p.modeTag) tags.push(`模式:${p.modeTag}`);
+      const actTag = formatPeerActivityTag(p.activity);
+      if (actTag) tags.push(actTag);
       return `- ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`;
     }),
   ];
@@ -494,6 +497,12 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
         ? new Set(p2pNode.getStatus().peers.filter((p) => p.connected && !p.offline).map((p) => p.peerId))
         : undefined;
     return { ok: true, text: formatRoomHistoryText(hist.roomId, hist.records, hist.total, activePeerIds) };
+  }
+  if (action === "activity") {
+    const state = body.state === "idle" ? "idle" : "busy";
+    const summary = typeof body.summary === "string" ? body.summary : undefined;
+    const updated = p2pNode.setActivity(state, summary);
+    return { ok: Boolean(updated), text: updated ? formatPeerActivityTag(updated) : "" };
   }
   if (action === "leave") {
     closeAllMonitorStreams();

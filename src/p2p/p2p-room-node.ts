@@ -35,6 +35,7 @@ import {
   type ChatPayload,
   type P2PAgentType,
   type P2PFrame,
+  type PeerActivity,
   type PeerIdentityKeypair,
   type PeerInfo,
 } from "./protocol";
@@ -568,6 +569,57 @@ export class P2PRoomNode extends EventEmitter {
       );
     }
     return resolved;
+  }
+
+  /** Update this session's short live activity (`busy` / `idle` + optional 1-line summary) and gossip to trusted peers. */
+  setActivity(state: "busy" | "idle", summary?: string): PeerActivity | null {
+    if (!this.active || !this.selfPeer) return null;
+    const rawSummary = typeof summary === "string" ? sanitizeInline(summary, 60) : "";
+    // DLP guard on activity summary: never broadcast private keys or local secrets
+    const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter(
+      (s): s is string => typeof s === "string" && s.length >= 16,
+    );
+    const safeSummary =
+      rawSummary &&
+      !sensitive.some((s) => rawSummary.includes(s)) &&
+      !/PRIVATE KEY/i.test(rawSummary)
+        ? rawSummary
+        : undefined;
+    const prev = this.selfPeer.activity;
+    const now = Date.now();
+    // Preserve `updatedAt` when staying in the same state+summary so elapsed duration (`2m`) stays accurate!
+    const unchanged = prev && prev.state === state && (prev.summary ?? "") === (safeSummary ?? "");
+    const next: PeerActivity = unchanged
+      ? prev
+      : {
+          state,
+          ...(safeSummary ? { summary: safeSummary } : {}),
+          updatedAt: prev && prev.state === state && state === "busy" && prev.updatedAt > 0 ? prev.updatedAt : now,
+        };
+    if (unchanged) return next;
+    this.selfPeer = {
+      ...this.selfPeer,
+      activity: next,
+      seq: Math.max(this.selfPeer.seq + 1, now),
+    };
+    this.knownPeers.set(this.selfPeer.peerId, this.selfPeer);
+    if (this.links.size > 0) {
+      this.scheduleGossip();
+    }
+    return next;
+  }
+
+  /** Whether `targetPeerId` is verified same-machine or a paired remote machine (allowed to view live activity). */
+  private isPeerActivityVisibleTo(targetPeerId: string): boolean {
+    if (this.verifiedLocalPeers.has(targetPeerId)) return true;
+    const machinePub = this.verifiedPeerMachineKeys.get(targetPeerId);
+    return Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
+  }
+
+  private stripActivityForPeer(peer: PeerInfo): PeerInfo {
+    if (!peer.activity) return peer;
+    const { activity: _omitted, ...rest } = peer;
+    return rest;
   }
 
   touchControlActivity(now = Date.now()): void {
@@ -1836,7 +1888,8 @@ export class P2PRoomNode extends EventEmitter {
         locked: this.locked,
         serverNonce,
         serverProof,
-        peer: this.selfPeer,
+        // Never leak live activity before mutual authentication completes
+        peer: this.stripActivityForPeer(this.selfPeer),
         ...(this.identity ? { identityPubKey: this.identity.publicKey, serverIdentitySig } : {}),
         ...(serverLocalProof ? { serverLocalProof } : {}),
         ...(this.machineIdentity && serverMachineProof
@@ -1973,7 +2026,7 @@ export class P2PRoomNode extends EventEmitter {
       this.sendInboundSession(sess, {
         type: "welcome",
         roomId: this.roomId,
-        peers: this.listLivePeersForGossip(),
+        peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId)),
       });
       // Flush per-peer offline outbox & pending check-in AFTER sending `welcome` so the returning
       // client has transitioned from `await_welcome` to `authed` before processing flushed chats!
@@ -2155,7 +2208,8 @@ export class P2PRoomNode extends EventEmitter {
         roomId,
         locked,
         clientNonce,
-        peer: selfPeer,
+        // Never leak live activity before mutual authentication completes
+        peer: this.stripActivityForPeer(selfPeer),
         ...(selfIdentity ? { identityPubKey: selfIdentity.publicKey } : {}),
         ...(this.machineIdentity ? { machinePubKey: this.machineIdentity.publicKey } : {}),
       };
@@ -2551,13 +2605,14 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   /** List only actively connected peers (plus self) for gossip/welcome so dead ghost peers never spread across the mesh. */
-  private listLivePeersForGossip(): PeerInfo[] {
+  private listLivePeersForGossip(includeActivity = true): PeerInfo[] {
     const out: PeerInfo[] = [];
-    if (this.selfPeer) out.push(this.selfPeer);
+    const format = (p: PeerInfo) => (includeActivity ? p : this.stripActivityForPeer(p));
+    if (this.selfPeer) out.push(format(this.selfPeer));
     for (const [peerId] of this.links) {
       const p = this.knownPeers.get(peerId);
       if (p && p.peerId !== this.selfPeer?.peerId && !this.offlinePeers.has(peerId)) {
-        out.push(p);
+        out.push(format(p));
       }
     }
     return out;
@@ -2568,13 +2623,20 @@ export class P2PRoomNode extends EventEmitter {
     this.gossipTimer = setTimeout(() => {
       this.gossipTimer = null;
       if (!this.roomId) return;
-      const frame: P2PFrame = {
+      // Privacy boundary: ONLY share live `activity` with verified same-machine & paired-machine peers;
+      // unpaired external guests receive stripped peer lists without activity details!
+      const trustedFrame: P2PFrame = {
         type: "peer_list",
         roomId: this.roomId,
-        peers: this.listLivePeersForGossip(),
+        peers: this.listLivePeersForGossip(true),
       };
-      for (const link of this.links.values()) {
-        link.send(frame);
+      const externalFrame: P2PFrame = {
+        type: "peer_list",
+        roomId: this.roomId,
+        peers: this.listLivePeersForGossip(false),
+      };
+      for (const [peerId, link] of this.links) {
+        link.send(this.isPeerActivityVisibleTo(peerId) ? trustedFrame : externalFrame);
       }
     }, 100);
   }
@@ -3719,8 +3781,11 @@ export class P2PRoomNode extends EventEmitter {
       const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
       const isPaired = Boolean(pairedEntry);
       const trustRemainingMs = this.policy.getTrustRemainingMs(p.peerId);
+      // Display activity ONLY for self, verified local, or paired-machine peers
+      const visibleActivity = isSelf || isLocal || isPaired ? p.activity : undefined;
       return {
         ...p,
+        ...(visibleActivity ? { activity: visibleActivity } : { activity: undefined }),
         connected: isSelf || this.links.has(p.peerId),
         reconnecting: this.reconnecting.has(p.peerId),
         offline: this.offlinePeers.has(p.peerId),
@@ -3866,6 +3931,25 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
       : undefined;
   const windowOpen = typeof r.windowOpen === "boolean" ? r.windowOpen : undefined;
   const isLeader = r.isLeader === true ? true : undefined;
+  let activity: PeerActivity | undefined;
+  if (r.activity && typeof r.activity === "object" && !Array.isArray(r.activity)) {
+    const act = r.activity as Record<string, unknown>;
+    if (act.state === "busy" || act.state === "idle") {
+      const summary =
+        typeof act.summary === "string" && act.summary.trim().length > 0
+          ? sanitizeInline(act.summary, 60)
+          : undefined;
+      const updatedAt =
+        typeof act.updatedAt === "number" && Number.isFinite(act.updatedAt) && act.updatedAt > 0
+          ? Math.floor(act.updatedAt)
+          : Date.now();
+      activity = {
+        state: act.state,
+        ...(summary ? { summary } : {}),
+        updatedAt,
+      };
+    }
+  }
   return {
     peerId,
     displayName,
@@ -3876,6 +3960,7 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
     ...(modeTag ? { modeTag } : {}),
     ...(windowOpen !== undefined ? { windowOpen } : {}),
     ...(isLeader ? { isLeader } : {}),
+    ...(activity ? { activity } : {}),
   };
 }
 

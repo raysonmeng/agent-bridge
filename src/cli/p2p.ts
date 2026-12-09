@@ -26,6 +26,7 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { clearRoomSnapshot, loadRoomSnapshot } from "../p2p/room-snapshot";
 import { formatRoomHistoryText, readRoomHistory, type RoomVisitRecord } from "../p2p/room-history";
+import { formatPeerActivityTag } from "../p2p/protocol";
 
 /**
  * Detect when `abg p2p` / `abg p2p-grant` is accidentally invoked from inside
@@ -274,6 +275,8 @@ function formatStatusText(s: RoomStatusSnapshot): string {
       tags.push("只读问询💬");
     }
     if (p.modeTag) tags.push(`模式:${p.modeTag}`);
+    const actTag = formatPeerActivityTag(p.activity);
+    if (actTag) tags.push(actTag);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
   }
   return lines.join("\n");
@@ -380,6 +383,7 @@ function printP2PUsage(): void {
   abg p2p listen [--since <messageId>]                 # 持续流式监听房间唤醒消息（每条输出一行）
   abg p2p wake <mention | all>                         # 切换唤醒范围（仅@你/私信 或 全盘广播）
   abg p2p leader [on | off]                            # 设为/取消本房间 leader（接收未指定 --notify 的成员上下线报到，无额外特权）
+  abg p2p doing <一句话状态 | idle>                     # 更新本会话在 /abg who 中的实时动态（仅对本机/绑定机可见）
   abg p2p kick <短名|peerId> [原因]                     # 踢出本机离线/僵尸会话（活窗口拒绝；远程仅本机屏蔽）
   abg p2p unkick <peerId>                              # 解除对远程成员的本机屏蔽
   abg p2p gateway [status | start | stop | install | uninstall]
@@ -1080,6 +1084,29 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
         ? "✅ 已将本会话标记为房间 👑leader（成员未指定 --notify 进房/退房时会向你报到，不改变任何信任权限）"
         : "✅ 已取消本会话的房间 👑leader 标记",
     );
+    return;
+  }
+
+  if (sub === "doing") {
+    const rawText = rest.slice(1).join(" ").trim();
+    const isIdle = !rawText || /^(?:idle|done|空闲|完成|clear|none)$/i.test(rawText);
+    const resp = await dispatchControl(pairFlag, sessionFlag, {
+      action: "activity",
+      state: isIdle ? "idle" : "busy",
+      ...(isIdle ? {} : { summary: rawText }),
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(resp));
+      if (!resp.ok) process.exitCode = 1;
+      return;
+    }
+    if (!resp.ok) {
+      console.error(`❌ ${resp.error ?? "更新状态失败"}`);
+      process.exitCode = 1;
+      return;
+    }
+    const act = (resp.data as { activity?: { state: "busy" | "idle"; summary?: string; updatedAt: number } })?.activity;
+    console.log(`✅ 实时动态已更新：${formatPeerActivityTag(act) || (isIdle ? "🟢空闲" : rawText)}`);
     return;
   }
 

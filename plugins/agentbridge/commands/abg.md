@@ -24,6 +24,7 @@ If the user runs bare `/abg` or `/abg help`, display this concise cheat-sheet im
   /abg mute | /abg unmute                免打扰（收进消息盒子，不丢提级名单）/ 恢复
   /abg wake <mention | all>              切换唤醒范围（仅@你/私信 或 全盘广播，不改变信任关系）
   /abg leader [on | off]                 设为/取消本房 👑leader（接收未带 --notify 的上下线报到，无额外特权）
+  /abg doing <一句话动态 | idle>          更新在 /abg who 里的实时动态（Claude 自动追踪，仅对本机/绑定机可见）
   /abg invite                            打印带局域网地址 + 密钥的跨机邀请卡
   /abg history [房名] [条数]              查看来过房间的历史成员（关窗释放名额后仍可查）
   /abg inbox [top|bottom [N]] [--keep]   双端消息盒子（默认拉顶部最旧 1 条；支持 peek/count/max）

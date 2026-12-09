@@ -109,6 +109,9 @@ async function main(command: string | undefined, restArgs: string[]) {
     case "leader":
       await (await import("./cli/p2p")).runP2P(["leader", ...restArgs]);
       break;
+    case "doing":
+      await (await import("./cli/p2p")).runP2P(["doing", ...restArgs]);
+      break;
     case "kick":
       await (await import("./cli/p2p")).runP2P(["kick", ...restArgs]);
       break;
@@ -149,7 +152,7 @@ Launchers (all backed by the single 18765 P2P kernel):
 P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
   join <room> [--name <name>] [--notify <peer,...>] [--leader] [--key <key>|--public] [--peer <url,...>]
   rooms | who | history [room] [N] | invite | say <text> | inbox
-  mute | unmute | wake <mention|all> | leader [on|off] | kick <short|id> [reason] | unkick <short|id>
+  mute | unmute | wake <mention|all> | leader [on|off] | doing <text|idle> | kick <short|id> [reason] | unkick <short|id>
   p2p current-room | gateway [status | start | stop | install | uninstall]
   leave
   p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>
