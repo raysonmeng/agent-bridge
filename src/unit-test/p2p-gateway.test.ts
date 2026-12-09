@@ -3005,10 +3005,18 @@ describe("Restart persistence with exact authorization restoration", () => {
     await waitFor(() => c.getInboxStats().filteredBystanderCount === 1);
     expect(c.getInbox(10).length).toBe(0);
 
-    // But when Gamma switches to `--all`, Gamma DOES store directed `@Beta` messages in inbox (consistent with wake!)
+    // But when Gamma switches to `--all`, Gamma DOES store directed `@Beta` messages in inbox,
+    // AND downgrades it to a read-only overheard notice (`trusted=false`, `[@Beta]`) so Gamma never hijacks Beta's task!
+    const gammaEvents: any[] = [];
+    c.on("message", (ev) => gammaEvents.push(ev));
     c.commitPolicy((p) => p.setWakeScope("all"));
     a.send({ text: "visible under all scope", mentions: [rB.peerId] });
     await waitFor(() => c.getInbox(10).some((i) => i.text === "visible under all scope"));
+    const overheard = gammaEvents.find((e) => e.item.text === "visible under all scope");
+    expect(overheard?.trusted).toBe(false);
+    expect(overheard?.overheardTargets).toBe("@Beta");
+    expect(overheard?.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
+    expect(overheard?.renderedText).toContain("[@Beta]");
 
     // 2. Beta enters `reconnecting` (suspend without leave) -> `@Beta` MUST still queue for reconnecting Beta!
     const pinnedBetaPub = (a as any).peerPublicKeys.get(rB.peerId);

@@ -2827,6 +2827,7 @@ export class P2PRoomNode extends EventEmitter {
       allowExecutionTrust,
       isVerifiedLocal,
       isPairedMachine,
+      resolvePeerName: (pid) => this.knownPeers.get(pid)?.displayName || pid,
     });
     if (evaluation.storedInInbox) {
       this.persistSnapshotNow();

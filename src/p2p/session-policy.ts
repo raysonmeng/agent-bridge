@@ -100,6 +100,8 @@ export interface PolicyEvaluation {
   trusted: boolean;
   /** True when untrusted external peer asks a question under default relationship mode (`local-trust`/`trust`). */
   externalAsk: boolean;
+  /** Non-empty target label (e.g. `@Bob`) when this message was explicitly directed to OTHER peer(s), NOT us (`--all` overhear). */
+  overheardTargets?: string;
   shouldWake: boolean;
   /** True when the message was stored in this session's inbox; false when skipped as another peer's directed @mention. */
   storedInInbox: boolean;
@@ -698,28 +700,37 @@ export class SessionPolicy {
     payload: ChatPayload,
     selfPeerId: string,
     now = Date.now(),
-    opts: { allowExecutionTrust?: boolean; isVerifiedLocal?: boolean; isPairedMachine?: boolean } = {},
+    opts: {
+      allowExecutionTrust?: boolean;
+      isVerifiedLocal?: boolean;
+      isPairedMachine?: boolean;
+      resolvePeerName?: (peerId: string) => string;
+    } = {},
   ): PolicyEvaluation {
     const isSystem = payload.kind === "system";
     const mentions = Array.isArray(payload.mentions)
       ? payload.mentions.filter((m): m is string => typeof m === "string" && m.length > 0).slice(0, 32)
       : [];
-    // System notices (join / mode-change broadcasts) are ALWAYS informational (`trusted: false`)
-    // so they can never execute as instructions, yet they surface to every non-silent member!
-    const trusted =
-      !isSystem &&
-      opts.allowExecutionTrust !== false &&
-      this.isPeerTrusted(payload.originPeerId, {
-        isVerifiedLocal: opts.isVerifiedLocal,
-        isPairedMachine: opts.isPairedMachine,
-      });
     const isDmToMe = payload.dmTo === selfPeerId;
     const isDirectMention = mentions.includes(selfPeerId);
     const isAtAll = mentions.includes("*");
     const isWatched = this.watchedPeers.has(payload.originPeerId);
 
     const isAddressedToMe = isDmToMe || isDirectMention || isAtAll;
+    const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
     const mentionOnly = this.wakeScope === "mention-only";
+
+    // Overheard directed `@other` messages (`mentions` explicitly names other peer(s), NOT us)
+    // MUST NEVER be presented as actionable execution instructions (`trusted: false`) so a `--all`
+    // listener never accidentally hijacks work assigned to another peer!
+    const senderTrusted =
+      !isSystem &&
+      opts.allowExecutionTrust !== false &&
+      this.isPeerTrusted(payload.originPeerId, {
+        isVerifiedLocal: opts.isVerifiedLocal,
+        isPairedMachine: opts.isPairedMachine,
+      });
+    const trusted = senderTrusted && !isDirectedToOthersOnly;
 
     // Wake / push-to-dialog decision (orthogonal to mode via `wakeScope`):
     //  - silent: never push to dialog (inbox only).
@@ -738,7 +749,7 @@ export class SessionPolicy {
       shouldWake = false;
     } else if (isSystem) {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
-    } else if (trusted) {
+    } else if (senderTrusted) {
       shouldWake = mentionOnly ? isAddressedToMe : true;
     } else if (this.mode === "local-trust") {
       if (!mentionOnly || isAddressedToMe) {
@@ -764,9 +775,26 @@ export class SessionPolicy {
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromLabel = `${sanitizeInline(payload.originName, 40)} (${fromPeerId})`;
     const body = scrubRoomText(payload.text);
-    const tag = isSystem ? "" : isDmToMe ? " [私信]" : isAtAll ? " [@所有人]" : "";
+    const overheardTargets = isDirectedToOthersOnly
+      ? mentions
+          .slice(0, 5)
+          .map((pid) => {
+            const label = opts.resolvePeerName ? sanitizeInline(opts.resolvePeerName(pid), 32) : "";
+            return `@${label || sanitizeInline(pid, 40)}`;
+          })
+          .join(", ")
+      : undefined;
+    const tag = isSystem
+      ? ""
+      : isDmToMe
+        ? " [私信]"
+        : isAtAll
+          ? " [@所有人]"
+          : overheardTargets
+            ? ` [${overheardTargets}]`
+            : "";
     const marker = isSystem ? P2P_SYSTEM_MARKER : trusted ? P2P_TRUSTED_MARKER : P2P_OBSERVE_MARKER;
-    const isExternalAsk = !isSystem && !trusted && (this.mode === "local-trust" || this.mode === "trust");
+    const isExternalAsk = !isSystem && !senderTrusted && !isDirectedToOthersOnly && (this.mode === "local-trust" || this.mode === "trust");
     const renderedText = `${marker} [${sanitizeInline(payload.roomId, 64)}] ${fromLabel}${tag}：「${body}」`;
 
     const item: InboxItem = {
@@ -786,10 +814,9 @@ export class SessionPolicy {
 
     // Inbox write guard: do NOT let unrelated peer-to-peer directed `@mention` chatter
     // (`A @B ...`, where `mentions` is non-empty and does NOT include `selfPeerId` or `*`)
-    // flood bystander C's 100-item inbox when C is in `mention-only` scope!
+    // flood bystander C's inbox when C is in `mention-only` scope!
     // Invariant: if a message wakes C (`shouldWake === true`), it is ALWAYS stored in inbox;
     // ambient room broadcasts (no mentions), `@all`, `@me`, DM, and `--all` scope are ALWAYS stored.
-    const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
     const storeInInbox = shouldWake || !isDirectedToOthersOnly || !mentionOnly;
     if (storeInInbox) {
       this.inbox.push(item);
@@ -801,7 +828,15 @@ export class SessionPolicy {
       this.filteredBystanderCount++;
     }
 
-    return { trusted, externalAsk: isExternalAsk, shouldWake, storedInInbox: storeInInbox, renderedText, item };
+    return {
+      trusted,
+      externalAsk: isExternalAsk,
+      ...(overheardTargets ? { overheardTargets } : {}),
+      shouldWake,
+      storedInInbox: storeInInbox,
+      renderedText,
+      item,
+    };
   }
 
   private allowUntrustedWake(senderId: string, now: number): boolean {

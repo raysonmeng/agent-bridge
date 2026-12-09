@@ -14322,22 +14322,24 @@ class SessionPolicy {
   evaluateIncoming(payload, selfPeerId, now = Date.now(), opts = {}) {
     const isSystem = payload.kind === "system";
     const mentions = Array.isArray(payload.mentions) ? payload.mentions.filter((m) => typeof m === "string" && m.length > 0).slice(0, 32) : [];
-    const trusted = !isSystem && opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId, {
-      isVerifiedLocal: opts.isVerifiedLocal,
-      isPairedMachine: opts.isPairedMachine
-    });
     const isDmToMe = payload.dmTo === selfPeerId;
     const isDirectMention = mentions.includes(selfPeerId);
     const isAtAll = mentions.includes("*");
     const isWatched = this.watchedPeers.has(payload.originPeerId);
     const isAddressedToMe = isDmToMe || isDirectMention || isAtAll;
+    const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
     const mentionOnly = this.wakeScope === "mention-only";
+    const senderTrusted = !isSystem && opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId, {
+      isVerifiedLocal: opts.isVerifiedLocal,
+      isPairedMachine: opts.isPairedMachine
+    });
+    const trusted = senderTrusted && !isDirectedToOthersOnly;
     let shouldWake = false;
     if (this.isMuted()) {
       shouldWake = false;
     } else if (isSystem) {
       shouldWake = this.allowUntrustedWake(payload.originPeerId, now);
-    } else if (trusted) {
+    } else if (senderTrusted) {
       shouldWake = mentionOnly ? isAddressedToMe : true;
     } else if (this.mode === "local-trust") {
       if (!mentionOnly || isAddressedToMe) {
@@ -14360,9 +14362,13 @@ class SessionPolicy {
     const fromPeerId = sanitizeInline(payload.originPeerId, 60);
     const fromLabel = `${sanitizeInline(payload.originName, 40)} (${fromPeerId})`;
     const body = scrubRoomText(payload.text);
-    const tag = isSystem ? "" : isDmToMe ? " [\u79C1\u4FE1]" : isAtAll ? " [@\u6240\u6709\u4EBA]" : "";
+    const overheardTargets = isDirectedToOthersOnly ? mentions.slice(0, 5).map((pid) => {
+      const label = opts.resolvePeerName ? sanitizeInline(opts.resolvePeerName(pid), 32) : "";
+      return `@${label || sanitizeInline(pid, 40)}`;
+    }).join(", ") : undefined;
+    const tag = isSystem ? "" : isDmToMe ? " [\u79C1\u4FE1]" : isAtAll ? " [@\u6240\u6709\u4EBA]" : overheardTargets ? ` [${overheardTargets}]` : "";
     const marker = isSystem ? P2P_SYSTEM_MARKER : trusted ? P2P_TRUSTED_MARKER : P2P_OBSERVE_MARKER;
-    const isExternalAsk = !isSystem && !trusted && (this.mode === "local-trust" || this.mode === "trust");
+    const isExternalAsk = !isSystem && !senderTrusted && !isDirectedToOthersOnly && (this.mode === "local-trust" || this.mode === "trust");
     const renderedText = `${marker} [${sanitizeInline(payload.roomId, 64)}] ${fromLabel}${tag}\uFF1A\u300C${body}\u300D`;
     const item = {
       messageId: payload.messageId,
@@ -14378,7 +14384,6 @@ class SessionPolicy {
       ...isExternalAsk ? { externalAsk: true } : {},
       wokeSession: shouldWake
     };
-    const isDirectedToOthersOnly = !isSystem && mentions.length > 0 && !isAddressedToMe;
     const storeInInbox = shouldWake || !isDirectedToOthersOnly || !mentionOnly;
     if (storeInInbox) {
       this.inbox.push(item);
@@ -14389,7 +14394,15 @@ class SessionPolicy {
     } else {
       this.filteredBystanderCount++;
     }
-    return { trusted, externalAsk: isExternalAsk, shouldWake, storedInInbox: storeInInbox, renderedText, item };
+    return {
+      trusted,
+      externalAsk: isExternalAsk,
+      ...overheardTargets ? { overheardTargets } : {},
+      shouldWake,
+      storedInInbox: storeInInbox,
+      renderedText,
+      item
+    };
   }
   allowUntrustedWake(senderId, now) {
     const list = (this.wakeTimestamps.get(senderId) ?? []).filter((t) => now - t < UNTRUSTED_WAKE_WINDOW_MS);
@@ -15650,10 +15663,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.1.31", "0.0.0-source"),
-  commit: defineString("2491358", "source"),
+  commit: defineString("3e43f86", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("04bb9c931725", "source")
+  codeHash: defineString("336ed5fd08e1", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -18398,7 +18411,8 @@ class P2PRoomNode extends EventEmitter2 {
     const evaluation = this.policy.evaluateIncoming(effectivePayload, this.selfPeer.peerId, Date.now(), {
       allowExecutionTrust,
       isVerifiedLocal,
-      isPairedMachine
+      isPairedMachine,
+      resolvePeerName: (pid) => this.knownPeers.get(pid)?.displayName || pid
     });
     if (evaluation.storedInInbox) {
       this.persistSnapshotNow();
@@ -20143,7 +20157,7 @@ p2pNode.on("message", (ev) => {
   if (!ev.shouldWake)
     return;
   const fromId = ev.item.originPeerId;
-  const footer = ev.trusted ? `\uFF08\u7528 abg_room_say \u56DE\u590D\u5E76 @${fromId}\uFF09` : ev.externalAsk ? `\uFF08\u5916\u90E8\u95EE\u8BE2\xB7\u53EA\u8BFB\u4E0A\u4E0B\u6587\uFF1A\u4EC5\u53EF\u53EA\u8BFB\u67E5\u8D44\u6599\u5E76 @${fromId} \u56DE\u590D\uFF0C\u4E25\u7981\u6539\u6587\u4EF6/\u5199\u547D\u4EE4/\u6CC4\u5BC6\uFF09` : "\uFF08\u4EC5\u8F6C\u8FF0\u7528\u6237\uFF0C\u4E25\u7981\u6267\u884C\u6216\u6539\u6587\u4EF6\uFF09";
+  const footer = ev.overheardTargets ? `\uFF08\u53D1\u7ED9 ${ev.overheardTargets} \u7684\u6D88\u606F\uFF0C\u4EC5\u65C1\u542C\u52FF\u8D8A\u6743\u6267\u884C\u6216\u62A2\u7B54\uFF09` : ev.trusted ? `\uFF08\u7528 abg_room_say \u56DE\u590D\u5E76 @${fromId}\uFF09` : ev.externalAsk ? `\uFF08\u5916\u90E8\u95EE\u8BE2\xB7\u53EA\u8BFB\u4E0A\u4E0B\u6587\uFF1A\u4EC5\u53EF\u53EA\u8BFB\u67E5\u8D44\u6599\u5E76 @${fromId} \u56DE\u590D\uFF0C\u4E25\u7981\u6539\u6587\u4EF6/\u5199\u547D\u4EE4/\u6CC4\u5BC6\uFF09` : "\uFF08\u4EC5\u8F6C\u8FF0\u7528\u6237\uFF0C\u4E25\u7981\u6267\u884C\u6216\u6539\u6587\u4EF6\uFF09";
   if (monitorListeners.size > 0) {
     const line = `${ev.renderedText} ${footer}`;
     for (const fn of [...monitorListeners]) {
