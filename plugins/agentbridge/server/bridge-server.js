@@ -13745,15 +13745,6 @@ function chatSignatureTranscriptV1(payload) {
   const dmTo = payload.dmTo ?? "";
   return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
 }
-function signChatPayload(privateKeyBase64, payload) {
-  const keyObj = createPrivateKey({
-    key: Buffer.from(privateKeyBase64, "base64"),
-    format: "der",
-    type: "pkcs8"
-  });
-  const transcript = payload.originSigV === 2 ? chatSignatureTranscriptV2(payload) : chatSignatureTranscriptV3(payload);
-  return cryptoSign(null, transcript, keyObj).toString("base64");
-}
 function signChatPayloadV3(privateKeyBase64, payload) {
   const keyObj = createPrivateKey({
     key: Buffer.from(privateKeyBase64, "base64"),
@@ -14220,7 +14211,9 @@ class SessionPolicy {
   }
   applyInitialPolicy(initial) {
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
+    this.muted = false;
     this.mode = "local-trust";
     const resolvedScope = initial.wakeScope ?? (initial.mode === "local-trust" || !initial.mode ? "mention-only" : "all");
     this.wakeScope = resolvedScope;
@@ -14350,7 +14343,8 @@ class SessionPolicy {
     const mentionOnly = this.wakeScope === "mention-only";
     const senderTrusted = !isSystem && opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId, {
       isVerifiedLocal: opts.isVerifiedLocal,
-      isPairedMachine: opts.isPairedMachine
+      isPairedMachine: opts.isPairedMachine,
+      now
     });
     const trusted = senderTrusted && !isDirectedToOthersOnly;
     let shouldWake = false;
@@ -14585,8 +14579,16 @@ function consumeHumanModeGrant(cwd, dir = p2pModeGrantDir(), opts = {}) {
     return null;
   }
 }
-var VALID_AUTH_MODES = new Set(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
-var ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
+var VALID_AUTH_MODES = new Set([
+  "silent",
+  "mention",
+  "watch",
+  "observe",
+  "local-trust",
+  "trust",
+  "full-trust"
+]);
+var ALLOWED_POLICY_KEYS = new Set(["mode", "wakeScope", "watchedPeers", "trustedPeers"]);
 function sanitizeAndValidateInitialPolicy(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     return null;
@@ -14600,6 +14602,12 @@ function sanitizeAndValidateInitialPolicy(raw) {
     if (typeof obj.mode !== "string" || !VALID_AUTH_MODES.has(obj.mode))
       return null;
     mode = obj.mode;
+  }
+  let wakeScope;
+  if (obj.wakeScope !== undefined) {
+    if (obj.wakeScope !== "all" && obj.wakeScope !== "mention-only")
+      return null;
+    wakeScope = obj.wakeScope;
   }
   const cleanList = (v) => {
     if (v === undefined)
@@ -14624,20 +14632,23 @@ function sanitizeAndValidateInitialPolicy(raw) {
     return null;
   const hasWatched = Boolean(watchedPeers && watchedPeers.length > 0);
   const hasTrusted = Boolean(trustedPeers && trustedPeers.length > 0);
+  if (mode === "silent" && wakeScope !== undefined)
+    return null;
   if (mode === "full-trust" && hasTrusted)
     return null;
-  if ((mode === "silent" || mode === "mention" || mode === "observe") && hasWatched)
+  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "local-trust") && hasWatched)
     return null;
-  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "watch") && hasTrusted)
+  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "watch" || mode === "local-trust") && hasTrusted)
     return null;
   if (mode === "trust" && !hasTrusted)
     return null;
   if (mode === "watch" && !hasWatched)
     return null;
-  if (!mode && !hasWatched && !hasTrusted)
+  if (!mode && !wakeScope && !hasWatched && !hasTrusted)
     return null;
   return {
     ...mode ? { mode } : {},
+    ...wakeScope ? { wakeScope } : {},
     ...hasWatched ? { watchedPeers } : {},
     ...hasTrusted ? { trustedPeers } : {}
   };
@@ -15705,10 +15716,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-  commit: defineString("e7f09f5", "source"),
+  commit: defineString("7710028", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("4aa0e9734167", "source")
+  codeHash: defineString("b1654311c833", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -16605,6 +16616,7 @@ class P2PRoomNode extends EventEmitter2 {
         const list = byNum.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001");
         throw new Error(`\u300C${raw}\u300D\u5339\u914D\u5230\u591A\u4E2A\u6210\u5458\uFF0C\u8BF7\u7528\u5B8C\u6574 peerId\uFF1A${list}`);
       }
+      throw new Error(this.describeMissingTarget(raw));
     }
     const exactId = peers.find((p) => p.peerId === raw);
     if (exactId)
@@ -16764,9 +16776,9 @@ class P2PRoomNode extends EventEmitter2 {
       ts: Date.now()
     };
     if (this.identity) {
-      payload.originSigV = 2;
-      payload.originSig = signChatPayload(this.identity.privateKey, payload);
-      payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
+      payload.originSigV = 3;
+      payload.originSig = signChatPayloadV3(this.identity.privateKey, payload);
+      payload.originSigV3 = payload.originSig;
     }
     this.rememberMessageId(payload.messageId);
     if (opts.targetLink) {
@@ -17059,12 +17071,15 @@ class P2PRoomNode extends EventEmitter2 {
       try {
         await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
       } catch (err) {
+        if (this.roomEpoch !== epoch || !this.active)
+          return discoveredLocal;
         this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
         for (const p of snap.knownPeers) {
-          if (p.peerId !== snap.peerId && !this.links.has(p.peerId)) {
-            this.knownPeers.set(p.peerId, p);
-            this.startReconnectGrace(p);
-          }
+          if (p.peerId === snap.peerId || this.links.has(p.peerId))
+            continue;
+          if (!this.knownPeers.has(p.peerId) || this.offlinePeers.has(p.peerId))
+            continue;
+          this.startReconnectGrace(p);
         }
       }
     }
@@ -17116,11 +17131,9 @@ class P2PRoomNode extends EventEmitter2 {
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
-    if (deferDial) {
-      for (const p of snap.knownPeers) {
-        if (p.peerId !== snap.peerId) {
-          this.knownPeers.set(p.peerId, p);
-        }
+    for (const p of snap.knownPeers) {
+      if (p.peerId !== snap.peerId) {
+        this.knownPeers.set(p.peerId, p);
       }
     }
     this.seenMessages.clear();
@@ -17296,7 +17309,7 @@ class P2PRoomNode extends EventEmitter2 {
     if (options.initialPolicy) {
       this.policy.applyInitialPolicy(options.initialPolicy);
     } else {
-      this.policy.setLocalTrust("mention-only");
+      this.policy.setLocalTrust("mention-only", { clearTrusted: true });
     }
     this.policy.setLeader(options.leader === true);
     this.notifyTargets = Array.isArray(options.notify) ? options.notify.map((s) => sanitizeInline(s, 120)).filter(Boolean).slice(0, 20) : [];
@@ -17531,7 +17544,7 @@ class P2PRoomNode extends EventEmitter2 {
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
-    this.policy.setLocalTrust("mention-only");
+    this.policy.setLocalTrust("mention-only", { clearTrusted: true });
     this.policy.setLeader(false);
     if (previousRoom) {
       if (opts.explicit)
@@ -17971,13 +17984,26 @@ class P2PRoomNode extends EventEmitter2 {
       const settledErrors = [];
       urls.forEach((url, idx) => {
         const launch = () => {
-          if (settled || this.roomEpoch !== expectedEpoch)
+          if (settled)
             return;
+          if (this.roomEpoch !== expectedEpoch) {
+            settled = true;
+            cleanupOthers(-1);
+            reject(new Error("\u623F\u95F4\u72B6\u6001\u5DF2\u53D8\u66F4\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88"));
+            return;
+          }
           const { promise, cancel } = this.dialSingleUrl(url, timeoutMs, expectedEpoch);
           aborters[idx] = cancel;
           promise.then(() => {
-            if (settled || this.roomEpoch !== expectedEpoch) {
+            if (settled) {
               cancel();
+              return;
+            }
+            if (this.roomEpoch !== expectedEpoch) {
+              cancel();
+              settled = true;
+              cleanupOthers(-1);
+              reject(new Error("\u623F\u95F4\u72B6\u6001\u5DF2\u53D8\u66F4\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88"));
               return;
             }
             settled = true;
@@ -18363,14 +18389,15 @@ class P2PRoomNode extends EventEmitter2 {
     }
   }
   mergePeers(peers, sourcePeerId) {
-    if (!this.selfPeer)
+    let selfPeer = this.selfPeer;
+    if (!selfPeer)
       return;
     const allowLoopbackGossip = this.opts.bindHost === "127.0.0.1" || Boolean(sourcePeerId && this.verifiedLocalPeers.has(sourcePeerId));
     let changed = false;
     const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
     for (const raw of boundedPeers) {
       const p = sanitizePeerInfo(raw);
-      if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId))
+      if (!p || p.peerId === selfPeer.peerId || this.blockedPeers.has(p.peerId))
         continue;
       p.endpoints = p.endpoints.filter((url) => !isForbiddenGossipEndpoint(url, allowLoopbackGossip));
       const existing = this.knownPeers.get(p.peerId);
@@ -18384,7 +18411,27 @@ class P2PRoomNode extends EventEmitter2 {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
-      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
+      if (typeof p.joinNumber === "number" && typeof selfPeer.joinNumber === "number" && p.joinNumber === selfPeer.joinNumber && p.peerId < selfPeer.peerId) {
+        let maxNum = p.joinNumber;
+        for (const kp of this.knownPeers.values()) {
+          if (typeof kp.joinNumber === "number" && kp.joinNumber > maxNum)
+            maxNum = kp.joinNumber;
+        }
+        const bumped = maxNum + 1;
+        const baseName = selfPeer.displayName.replace(/^#\d+\s+/, "").trim() || selfPeer.peerId;
+        const updatedSelf = {
+          ...selfPeer,
+          joinNumber: bumped,
+          displayName: sanitizeInline(`${formatJoinNumber(bumped)} ${baseName}`, 40),
+          seq: Math.max(Date.now(), selfPeer.seq + 1)
+        };
+        this.selfPeer = updatedSelf;
+        selfPeer = updatedSelf;
+        this.knownPeers.set(updatedSelf.peerId, updatedSelf);
+        this.persistSnapshotNow();
+        changed = true;
+      }
+      if (selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
         const backoffUntil = this.meshDialBackoffUntil.get(p.peerId) ?? 0;
         if (Date.now() >= backoffUntil) {
           this.enqueueMeshDial(p);
@@ -18440,8 +18487,8 @@ class P2PRoomNode extends EventEmitter2 {
       this.meshDialBackoffUntil.delete(peer.peerId);
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
-      const isDeadLocalGhost = this.roomEpoch === epoch && !this.links.has(peer.peerId) && !this.reconnecting.has(peer.peerId) && !this.offlinePeers.has(peer.peerId) && (msg.includes("\u76EE\u6807\u623F\u95F4\u6216\u8282\u70B9\u4E0D\u5728\u7EBF") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9")) && sortedEndpoints.some((u) => u.includes("127.0.0.1") || u.includes("localhost"));
-      if (isDeadLocalGhost) {
+      const isDeadGhost = this.roomEpoch === epoch && !this.links.has(peer.peerId) && !this.reconnecting.has(peer.peerId) && !this.offlinePeers.has(peer.peerId) && (msg.includes("\u76EE\u6807\u623F\u95F4\u6216\u8282\u70B9\u4E0D\u5728\u7EBF") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9"));
+      if (isDeadGhost) {
         this.knownPeers.delete(peer.peerId);
         this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 60000);
       } else {
@@ -18666,9 +18713,12 @@ class P2PRoomNode extends EventEmitter2 {
     let all = false;
     const found = new Set;
     const missingHistoryTargets = new Set;
+    const stripNumPrefix = (s) => s.replace(/^#\d+\s+/, "").trim();
     const sortedPeers = [...peers].sort((a, b) => b.displayName.length - a.displayName.length);
     for (const p of sortedPeers) {
-      for (const candidate of [p.peerId, p.displayName]) {
+      const bare = stripNumPrefix(p.displayName);
+      const bareUnique = bare && bare !== p.displayName && peers.filter((x) => stripNumPrefix(x.displayName).toLowerCase() === bare.toLowerCase()).length === 1;
+      for (const candidate of bareUnique ? [p.peerId, p.displayName, bare] : [p.peerId, p.displayName]) {
         const clean = candidate.trim();
         if (!clean)
           continue;
@@ -18878,9 +18928,9 @@ class P2PRoomNode extends EventEmitter2 {
       ts: Date.now()
     };
     if (this.identity) {
-      payload.originSigV = 2;
-      payload.originSig = signChatPayload(this.identity.privateKey, payload);
-      payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
+      payload.originSigV = 3;
+      payload.originSig = signChatPayloadV3(this.identity.privateKey, payload);
+      payload.originSigV3 = payload.originSig;
     }
     this.rememberMessageId(payload.messageId);
     const delivered = this.dispatchPayload(payload);
@@ -19287,14 +19337,15 @@ class P2PRoomNode extends EventEmitter2 {
       entry.timer = null;
       if (!this.active || this.links.has(entry.peer.peerId))
         return;
-      if (entry.peer.endpoints.length === 0) {
+      const latestPeer = this.knownPeers.get(entry.peer.peerId) ?? entry.peer;
+      if (latestPeer.endpoints.length === 0) {
         this.schedulePeerReconnect(entry);
         return;
       }
-      const candidates = new Set(entry.peer.endpoints);
+      const candidates = new Set(latestPeer.endpoints);
       const defaultGwPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) || DEFAULT_P2P_GATEWAY_PORT;
       if (this.roomId) {
-        for (const ep of entry.peer.endpoints) {
+        for (const ep of latestPeer.endpoints) {
           try {
             const u = new URL(ep);
             if (u.port && Number(u.port) !== defaultGwPort) {
@@ -19324,7 +19375,8 @@ class P2PRoomNode extends EventEmitter2 {
         locked,
         loopbackUrl: localUrl,
         ownerPid: process.pid,
-        agentType: this.opts.agentType
+        agentType: this.opts.agentType,
+        ...this.roomKey ? { roomKey: this.roomKey } : {}
       }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).then((res) => {
         if (res.ok && this.selfPeer && this.roomEpoch === epoch) {
           const changed = res.endpoints.join(",") !== this.selfPeer.endpoints.join(",");
@@ -19364,7 +19416,7 @@ class P2PRoomNode extends EventEmitter2 {
             continue;
           if (this.dialingPeers.has(pid) || this.pendingMeshDials.has(pid))
             continue;
-          if (this.selfPeer.peerId < pid && peer.endpoints.length > 0) {
+          if (peer.endpoints.length > 0) {
             const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
             if (now >= backoffUntil) {
               this.enqueueMeshDial(peer);
@@ -19875,8 +19927,9 @@ async function bindAndRestoreClaudeSession(sessionId) {
   }
   return { bound: true };
 }
+var initialRestorePromise = null;
 if (boundClaudeSessionId) {
-  bindAndRestoreClaudeSession(boundClaudeSessionId);
+  initialRestorePromise = bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 var autoJoinRoom = process.env.AGENTBRIDGE_AUTO_JOIN_ROOM?.trim() || "";
 if (autoJoinRoom) {
@@ -19885,8 +19938,8 @@ if (autoJoinRoom) {
   const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
   const autoJoinRole = process.env.AGENTBRIDGE_AUTO_JOIN_ROLE?.trim() || "";
   (async () => {
-    if (boundClaudeSessionId) {
-      await new Promise((r) => setTimeout(r, 800));
+    if (initialRestorePromise) {
+      await initialRestorePromise.catch(() => {});
     }
     if (p2pNode.active)
       return;

@@ -601,15 +601,6 @@ function chatSignatureTranscriptV1(payload) {
   const dmTo = payload.dmTo ?? "";
   return Buffer.from(`abg-p2p-chat-v${P2P_PROTO_VERSION}|${payload.roomId}|${payload.messageId}|${payload.originPeerId}|${payload.ts}|${dmTo}|${mentions}|${payload.text}`, "utf-8");
 }
-function signChatPayload(privateKeyBase64, payload) {
-  const keyObj = createPrivateKey({
-    key: Buffer.from(privateKeyBase64, "base64"),
-    format: "der",
-    type: "pkcs8"
-  });
-  const transcript = payload.originSigV === 2 ? chatSignatureTranscriptV2(payload) : chatSignatureTranscriptV3(payload);
-  return cryptoSign(null, transcript, keyObj).toString("base64");
-}
 function signChatPayloadV3(privateKeyBase64, payload) {
   const keyObj = createPrivateKey({
     key: Buffer.from(privateKeyBase64, "base64"),
@@ -1118,7 +1109,9 @@ class SessionPolicy {
   }
   applyInitialPolicy(initial) {
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
+    this.muted = false;
     this.mode = "local-trust";
     const resolvedScope = initial.wakeScope ?? (initial.mode === "local-trust" || !initial.mode ? "mention-only" : "all");
     this.wakeScope = resolvedScope;
@@ -1248,7 +1241,8 @@ class SessionPolicy {
     const mentionOnly = this.wakeScope === "mention-only";
     const senderTrusted = !isSystem && opts.allowExecutionTrust !== false && this.isPeerTrusted(payload.originPeerId, {
       isVerifiedLocal: opts.isVerifiedLocal,
-      isPairedMachine: opts.isPairedMachine
+      isPairedMachine: opts.isPairedMachine,
+      now
     });
     const trusted = senderTrusted && !isDirectedToOthersOnly;
     let shouldWake = false;
@@ -1598,8 +1592,16 @@ var MAX_POLICY_PEERS = 32, VALID_AUTH_MODES, ALLOWED_POLICY_KEYS;
 var init_mode_grant = __esm(() => {
   init_protocol();
   init_session_policy();
-  VALID_AUTH_MODES = new Set(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
-  ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
+  VALID_AUTH_MODES = new Set([
+    "silent",
+    "mention",
+    "watch",
+    "observe",
+    "local-trust",
+    "trust",
+    "full-trust"
+  ]);
+  ALLOWED_POLICY_KEYS = new Set(["mode", "wakeScope", "watchedPeers", "trustedPeers"]);
 });
 
 // src/p2p/port-router.ts
@@ -1886,11 +1888,11 @@ class P2PPortRouter {
     return true;
   }
   pruneDeadProxyRoutes() {
-    let removed = 0;
+    const removed = [];
     for (const target of [...this.routes.values()]) {
       if (target.kind === "loopback-proxy" && target.ownerPid > 0 && !isPidAlive(target.ownerPid)) {
         this.unregisterTarget(target.roomId, target.peerId);
-        removed++;
+        removed.push({ roomId: target.roomId, peerId: target.peerId });
       }
     }
     return removed;
@@ -2146,7 +2148,8 @@ class P2PPortRouter {
       } catch {}
     };
     upstream.onclose = (ev) => {
-      if (ev.code === CLOSE_CODE_AUTH_FAILED) {
+      if (ev.code === CLOSE_CODE_AUTH_FAILED && !ws.data.authenticated && !ws.data.authFailRecorded && ws.data.challengeSent) {
+        ws.data.authFailRecorded = true;
         this.recordAuthFailure(ws.data.remoteIp);
       }
       try {
@@ -3735,10 +3738,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-    commit: defineString("e7f09f5", "source"),
+    commit: defineString("7710028", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("4aa0e9734167", "source")
+    codeHash: defineString("b1654311c833", "source")
   });
 });
 
@@ -5119,6 +5122,7 @@ var init_p2p_room_node = __esm(() => {
           const list = byNum.map((p) => `${p.displayName} (${p.peerId})`).join("\u3001");
           throw new Error(`\u300C${raw}\u300D\u5339\u914D\u5230\u591A\u4E2A\u6210\u5458\uFF0C\u8BF7\u7528\u5B8C\u6574 peerId\uFF1A${list}`);
         }
+        throw new Error(this.describeMissingTarget(raw));
       }
       const exactId = peers.find((p) => p.peerId === raw);
       if (exactId)
@@ -5278,9 +5282,9 @@ var init_p2p_room_node = __esm(() => {
         ts: Date.now()
       };
       if (this.identity) {
-        payload.originSigV = 2;
-        payload.originSig = signChatPayload(this.identity.privateKey, payload);
-        payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
+        payload.originSigV = 3;
+        payload.originSig = signChatPayloadV3(this.identity.privateKey, payload);
+        payload.originSigV3 = payload.originSig;
       }
       this.rememberMessageId(payload.messageId);
       if (opts.targetLink) {
@@ -5573,12 +5577,15 @@ var init_p2p_room_node = __esm(() => {
         try {
           await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
         } catch (err) {
+          if (this.roomEpoch !== epoch || !this.active)
+            return discoveredLocal;
           this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
           for (const p of snap.knownPeers) {
-            if (p.peerId !== snap.peerId && !this.links.has(p.peerId)) {
-              this.knownPeers.set(p.peerId, p);
-              this.startReconnectGrace(p);
-            }
+            if (p.peerId === snap.peerId || this.links.has(p.peerId))
+              continue;
+            if (!this.knownPeers.has(p.peerId) || this.offlinePeers.has(p.peerId))
+              continue;
+            this.startReconnectGrace(p);
           }
         }
       }
@@ -5630,11 +5637,9 @@ var init_p2p_room_node = __esm(() => {
       };
       this.knownPeers.clear();
       this.knownPeers.set(snap.peerId, this.selfPeer);
-      if (deferDial) {
-        for (const p of snap.knownPeers) {
-          if (p.peerId !== snap.peerId) {
-            this.knownPeers.set(p.peerId, p);
-          }
+      for (const p of snap.knownPeers) {
+        if (p.peerId !== snap.peerId) {
+          this.knownPeers.set(p.peerId, p);
         }
       }
       this.seenMessages.clear();
@@ -5810,7 +5815,7 @@ var init_p2p_room_node = __esm(() => {
       if (options.initialPolicy) {
         this.policy.applyInitialPolicy(options.initialPolicy);
       } else {
-        this.policy.setLocalTrust("mention-only");
+        this.policy.setLocalTrust("mention-only", { clearTrusted: true });
       }
       this.policy.setLeader(options.leader === true);
       this.notifyTargets = Array.isArray(options.notify) ? options.notify.map((s) => sanitizeInline(s, 120)).filter(Boolean).slice(0, 20) : [];
@@ -6045,7 +6050,7 @@ var init_p2p_room_node = __esm(() => {
       this.seenMessages.clear();
       this.outbox.length = 0;
       this.policy.clearInbox();
-      this.policy.setLocalTrust("mention-only");
+      this.policy.setLocalTrust("mention-only", { clearTrusted: true });
       this.policy.setLeader(false);
       if (previousRoom) {
         if (opts.explicit)
@@ -6485,13 +6490,26 @@ var init_p2p_room_node = __esm(() => {
         const settledErrors = [];
         urls.forEach((url, idx) => {
           const launch = () => {
-            if (settled || this.roomEpoch !== expectedEpoch)
+            if (settled)
               return;
+            if (this.roomEpoch !== expectedEpoch) {
+              settled = true;
+              cleanupOthers(-1);
+              reject(new Error("\u623F\u95F4\u72B6\u6001\u5DF2\u53D8\u66F4\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88"));
+              return;
+            }
             const { promise, cancel } = this.dialSingleUrl(url, timeoutMs, expectedEpoch);
             aborters[idx] = cancel;
             promise.then(() => {
-              if (settled || this.roomEpoch !== expectedEpoch) {
+              if (settled) {
                 cancel();
+                return;
+              }
+              if (this.roomEpoch !== expectedEpoch) {
+                cancel();
+                settled = true;
+                cleanupOthers(-1);
+                reject(new Error("\u623F\u95F4\u72B6\u6001\u5DF2\u53D8\u66F4\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88"));
                 return;
               }
               settled = true;
@@ -6877,14 +6895,15 @@ var init_p2p_room_node = __esm(() => {
       }
     }
     mergePeers(peers, sourcePeerId) {
-      if (!this.selfPeer)
+      let selfPeer = this.selfPeer;
+      if (!selfPeer)
         return;
       const allowLoopbackGossip = this.opts.bindHost === "127.0.0.1" || Boolean(sourcePeerId && this.verifiedLocalPeers.has(sourcePeerId));
       let changed = false;
       const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
       for (const raw of boundedPeers) {
         const p = sanitizePeerInfo(raw);
-        if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId))
+        if (!p || p.peerId === selfPeer.peerId || this.blockedPeers.has(p.peerId))
           continue;
         p.endpoints = p.endpoints.filter((url) => !isForbiddenGossipEndpoint(url, allowLoopbackGossip));
         const existing = this.knownPeers.get(p.peerId);
@@ -6898,7 +6917,27 @@ var init_p2p_room_node = __esm(() => {
           this.knownPeers.set(p.peerId, p);
           changed = true;
         }
-        if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
+        if (typeof p.joinNumber === "number" && typeof selfPeer.joinNumber === "number" && p.joinNumber === selfPeer.joinNumber && p.peerId < selfPeer.peerId) {
+          let maxNum = p.joinNumber;
+          for (const kp of this.knownPeers.values()) {
+            if (typeof kp.joinNumber === "number" && kp.joinNumber > maxNum)
+              maxNum = kp.joinNumber;
+          }
+          const bumped = maxNum + 1;
+          const baseName = selfPeer.displayName.replace(/^#\d+\s+/, "").trim() || selfPeer.peerId;
+          const updatedSelf = {
+            ...selfPeer,
+            joinNumber: bumped,
+            displayName: sanitizeInline(`${formatJoinNumber(bumped)} ${baseName}`, 40),
+            seq: Math.max(Date.now(), selfPeer.seq + 1)
+          };
+          this.selfPeer = updatedSelf;
+          selfPeer = updatedSelf;
+          this.knownPeers.set(updatedSelf.peerId, updatedSelf);
+          this.persistSnapshotNow();
+          changed = true;
+        }
+        if (selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
           const backoffUntil = this.meshDialBackoffUntil.get(p.peerId) ?? 0;
           if (Date.now() >= backoffUntil) {
             this.enqueueMeshDial(p);
@@ -6954,8 +6993,8 @@ var init_p2p_room_node = __esm(() => {
         this.meshDialBackoffUntil.delete(peer.peerId);
       }).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
-        const isDeadLocalGhost = this.roomEpoch === epoch && !this.links.has(peer.peerId) && !this.reconnecting.has(peer.peerId) && !this.offlinePeers.has(peer.peerId) && (msg.includes("\u76EE\u6807\u623F\u95F4\u6216\u8282\u70B9\u4E0D\u5728\u7EBF") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9")) && sortedEndpoints.some((u) => u.includes("127.0.0.1") || u.includes("localhost"));
-        if (isDeadLocalGhost) {
+        const isDeadGhost = this.roomEpoch === epoch && !this.links.has(peer.peerId) && !this.reconnecting.has(peer.peerId) && !this.offlinePeers.has(peer.peerId) && (msg.includes("\u76EE\u6807\u623F\u95F4\u6216\u8282\u70B9\u4E0D\u5728\u7EBF") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9"));
+        if (isDeadGhost) {
           this.knownPeers.delete(peer.peerId);
           this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 60000);
         } else {
@@ -7180,9 +7219,12 @@ var init_p2p_room_node = __esm(() => {
       let all = false;
       const found = new Set;
       const missingHistoryTargets = new Set;
+      const stripNumPrefix = (s) => s.replace(/^#\d+\s+/, "").trim();
       const sortedPeers = [...peers].sort((a, b) => b.displayName.length - a.displayName.length);
       for (const p of sortedPeers) {
-        for (const candidate of [p.peerId, p.displayName]) {
+        const bare = stripNumPrefix(p.displayName);
+        const bareUnique = bare && bare !== p.displayName && peers.filter((x) => stripNumPrefix(x.displayName).toLowerCase() === bare.toLowerCase()).length === 1;
+        for (const candidate of bareUnique ? [p.peerId, p.displayName, bare] : [p.peerId, p.displayName]) {
           const clean = candidate.trim();
           if (!clean)
             continue;
@@ -7392,9 +7434,9 @@ var init_p2p_room_node = __esm(() => {
         ts: Date.now()
       };
       if (this.identity) {
-        payload.originSigV = 2;
-        payload.originSig = signChatPayload(this.identity.privateKey, payload);
-        payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
+        payload.originSigV = 3;
+        payload.originSig = signChatPayloadV3(this.identity.privateKey, payload);
+        payload.originSigV3 = payload.originSig;
       }
       this.rememberMessageId(payload.messageId);
       const delivered = this.dispatchPayload(payload);
@@ -7801,14 +7843,15 @@ var init_p2p_room_node = __esm(() => {
         entry.timer = null;
         if (!this.active || this.links.has(entry.peer.peerId))
           return;
-        if (entry.peer.endpoints.length === 0) {
+        const latestPeer = this.knownPeers.get(entry.peer.peerId) ?? entry.peer;
+        if (latestPeer.endpoints.length === 0) {
           this.schedulePeerReconnect(entry);
           return;
         }
-        const candidates = new Set(entry.peer.endpoints);
+        const candidates = new Set(latestPeer.endpoints);
         const defaultGwPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) || DEFAULT_P2P_GATEWAY_PORT;
         if (this.roomId) {
-          for (const ep of entry.peer.endpoints) {
+          for (const ep of latestPeer.endpoints) {
             try {
               const u = new URL(ep);
               if (u.port && Number(u.port) !== defaultGwPort) {
@@ -7838,7 +7881,8 @@ var init_p2p_room_node = __esm(() => {
           locked,
           loopbackUrl: localUrl,
           ownerPid: process.pid,
-          agentType: this.opts.agentType
+          agentType: this.opts.agentType,
+          ...this.roomKey ? { roomKey: this.roomKey } : {}
         }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).then((res) => {
           if (res.ok && this.selfPeer && this.roomEpoch === epoch) {
             const changed = res.endpoints.join(",") !== this.selfPeer.endpoints.join(",");
@@ -7878,7 +7922,7 @@ var init_p2p_room_node = __esm(() => {
               continue;
             if (this.dialingPeers.has(pid) || this.pendingMeshDials.has(pid))
               continue;
-            if (this.selfPeer.peerId < pid && peer.endpoints.length > 0) {
+            if (peer.endpoints.length > 0) {
               const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
               if (now >= backoffUntil) {
                 this.enqueueMeshDial(peer);
@@ -8214,9 +8258,12 @@ class P2PGatewayServer {
       startedAt: Date.now()
     }, this.runtimeRoot);
     this.pruneTimer = setInterval(() => {
-      const removed = this.router.pruneDeadProxyRoutes();
-      if (removed > 0)
-        this.log(`pruned ${removed} dead loopback proxy route(s)`);
+      const pruned = this.router.pruneDeadProxyRoutes();
+      for (const item of pruned) {
+        this.proxyRoutes.delete(`${item.roomId}\x00${item.peerId}`);
+      }
+      if (pruned.length > 0)
+        this.log(`pruned ${pruned.length} dead loopback proxy route(s)`);
       this.reapIdleSessions();
     }, this.reapIntervalMs);
     this.pruneTimer.unref();
@@ -8231,6 +8278,42 @@ class P2PGatewayServer {
   async waitForRestore() {
     return this.restorePromise;
   }
+  isExternalPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0)
+      return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === "EPERM";
+    }
+  }
+  cleanupHostedSessionResources(sess) {
+    if (sess.agyFlushTimer) {
+      clearTimeout(sess.agyFlushTimer);
+      sess.agyFlushTimer = null;
+    }
+    if (sess.codexQueueFlushTimer) {
+      clearTimeout(sess.codexQueueFlushTimer);
+      sess.codexQueueFlushTimer = null;
+    }
+    sess.agyQueue.length = 0;
+    sess.codexQueuePending.length = 0;
+    sess.pendingBacklog.length = 0;
+    for (const closeStream of [...sess.streamCloseFns]) {
+      try {
+        closeStream();
+      } catch {}
+    }
+    sess.streamCloseFns.clear();
+    sess.streamListeners.clear();
+    for (const w of [...sess.waiters]) {
+      try {
+        w(null);
+      } catch {}
+    }
+    sess.waiters.clear();
+  }
   async reapIdleSessions(now = Date.now()) {
     if (this.sessionIdleTtlMs <= 0)
       return 0;
@@ -8239,14 +8322,10 @@ class P2PGatewayServer {
       const lastActive = sess.node.getLastControlActivityAt();
       if (now - lastActive > this.sessionIdleTtlMs) {
         this.log(`reaping idle session=${key} (inactive ${Math.round((now - lastActive) / 3600000)}h > TTL)`);
-        if (sess.agyFlushTimer) {
-          clearTimeout(sess.agyFlushTimer);
-          sess.agyFlushTimer = null;
-        }
-        sess.agyQueue.length = 0;
-        sess.pendingBacklog.length = 0;
+        this.cleanupHostedSessionResources(sess);
         await sess.node.leave().catch(() => {});
         removeSessionToken(key, this.runtimeRoot);
+        this.parkedMailboxes.delete(key);
         this.sessions.delete(key);
         reaped++;
       }
@@ -8581,7 +8660,11 @@ class P2PGatewayServer {
       const codexHome = process.env.CODEX_HOME?.trim() || join18(homedir7(), ".codex");
       if (!existsSync17(codexHome))
         return;
-      const files = readdirSync5(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort().reverse();
+      const files = readdirSync5(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
+        const na = Number.parseInt(a.slice(6, -7), 10) || 0;
+        const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
+        return nb - na;
+      });
       let row = null;
       for (const f of files) {
         let db = null;
@@ -8789,7 +8872,12 @@ ${replyHint}` : batch.join(`
             return Response.json({ ok: true, key: k });
         }
       }
-      for (const reg of this.proxyRoutes.values()) {
+      for (const [proxyKey, reg] of [...this.proxyRoutes.entries()]) {
+        if (reg.ownerPid > 0 && !this.isExternalPidAlive(reg.ownerPid)) {
+          this.proxyRoutes.delete(proxyKey);
+          this.router.unregisterTarget(reg.roomId, reg.peerId);
+          continue;
+        }
         if (reg.roomId === room && typeof reg.roomKey === "string" && reg.roomKey) {
           return Response.json({ ok: true, key: reg.roomKey });
         }
@@ -8823,7 +8911,12 @@ ${replyHint}` : batch.join(`
             }
           }
           if (!activeKey) {
-            for (const p of this.proxyRoutes.values()) {
+            for (const [proxyKey, p] of [...this.proxyRoutes.entries()]) {
+              if (p.ownerPid > 0 && !this.isExternalPidAlive(p.ownerPid)) {
+                this.proxyRoutes.delete(proxyKey);
+                this.router.unregisterTarget(p.roomId, p.peerId);
+                continue;
+              }
               if (p.roomId === entry.roomId && p.peerId !== entry.peerId && typeof p.roomKey === "string" && p.roomKey) {
                 activeKey = p.roomKey;
                 break;
@@ -8845,6 +8938,9 @@ ${replyHint}` : batch.join(`
         }
         const prev = this.proxyRoutes.get(existingKey);
         const allowOverwrite = Boolean(prev && prev.ownerPid === entry.ownerPid && prev.loopbackUrl === entry.loopbackUrl);
+        if (!entry.roomKey && allowOverwrite && typeof prev?.roomKey === "string" && prev.roomKey) {
+          entry.roomKey = prev.roomKey;
+        }
         const ok = this.router.registerTarget({
           kind: "loopback-proxy",
           roomId: entry.roomId,
@@ -8911,6 +9007,11 @@ ${replyHint}` : batch.join(`
         if (!restored) {
           this.sessions.delete(snapshotKey);
           return Response.json({ ok: false, error: "snapshot not found for mailbox parking" }, { status: 404 });
+        }
+        const restoredToken = sess.node.getSessionToken();
+        if (restoredToken) {
+          sess.sessionToken = restoredToken;
+          writeSessionToken(snapshotKey, restoredToken, this.runtimeRoot);
         }
         this.parkedMailboxes.add(snapshotKey);
         sess.node.setWindowOpen(false);
@@ -9167,31 +9268,9 @@ ${replyHint}` : batch.join(`
         }
         case "leave": {
           const res = await node.leave();
-          if (sess.agyFlushTimer) {
-            clearTimeout(sess.agyFlushTimer);
-            sess.agyFlushTimer = null;
-          }
-          if (sess.codexQueueFlushTimer) {
-            clearTimeout(sess.codexQueueFlushTimer);
-            sess.codexQueueFlushTimer = null;
-          }
-          sess.agyQueue.length = 0;
-          sess.codexQueuePending.length = 0;
-          sess.pendingBacklog.length = 0;
-          for (const closeStream of [...sess.streamCloseFns]) {
-            try {
-              closeStream();
-            } catch {}
-          }
-          sess.streamCloseFns.clear();
-          sess.streamListeners.clear();
-          for (const w of sess.waiters) {
-            try {
-              w(null);
-            } catch {}
-          }
-          sess.waiters.clear();
+          this.cleanupHostedSessionResources(sess);
           removeSessionToken(sessionKey, this.runtimeRoot);
+          this.parkedMailboxes.delete(sessionKey);
           this.sessions.delete(sessionKey);
           return Response.json({ ok: true, data: res });
         }
@@ -9489,17 +9568,11 @@ ${replyHint}` : batch.join(`
           }
           if (hostedTarget && res.action === "local_kicked") {
             const targetKey = hostedTarget.sessionKey;
+            this.cleanupHostedSessionResources(hostedTarget);
             await hostedTarget.node.leave().catch(() => {});
             removeSessionToken(targetKey, this.runtimeRoot);
             this.parkedMailboxes.delete(targetKey);
             this.sessions.delete(targetKey);
-            for (const closeFn of [...hostedTarget.streamCloseFns]) {
-              try {
-                closeFn();
-              } catch {}
-            }
-            hostedTarget.streamCloseFns.clear();
-            hostedTarget.streamListeners.clear();
           }
           return Response.json({ ok: true, data: res });
         }

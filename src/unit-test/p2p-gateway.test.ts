@@ -3494,4 +3494,190 @@ describe("Restart persistence with exact authorization restoration", () => {
       5_000,
     );
   });
+
+  test("deep audit regression: join grant wakeScope/local-trust, leave clears trustedPeers, system notice v3-only anti-downgrade, unknown #99 throws, and proxy keepalive preserves roomKey", async () => {
+    const { writeHumanJoinPolicyGrant, consumeHumanJoinPolicyGrant } = await import("../p2p/mode-grant");
+    const { verifyChatPayload } = await import("../p2p/protocol");
+
+    // 1. Join policy grant accepts `local-trust` + `wakeScope: "all"` and `full-trust` + `wakeScope: "mention-only"`
+    const grantDir = mkTemp("abg-grant-reg-");
+    writeHumanJoinPolicyGrant(
+      {
+        id: "g-1",
+        kind: "join",
+        expectedRoom: "room-a",
+        policy: { mode: "local-trust", wakeScope: "all" },
+        issuedAt: Date.now(),
+        cwd: "/tmp/proj-a",
+      },
+      grantDir,
+    );
+    const g1 = consumeHumanJoinPolicyGrant("/tmp/proj-a", "room-a", { dir: grantDir });
+    expect(g1.grant?.policy).toEqual({ mode: "local-trust", wakeScope: "all" });
+
+    writeHumanJoinPolicyGrant(
+      {
+        id: "g-2",
+        kind: "join",
+        expectedRoom: "room-b",
+        policy: { mode: "full-trust", wakeScope: "mention-only" },
+        issuedAt: Date.now(),
+        cwd: "/tmp/proj-b",
+      },
+      grantDir,
+    );
+    const g2 = consumeHumanJoinPolicyGrant("/tmp/proj-b", "room-b", { dir: grantDir });
+    expect(g2.grant?.policy).toEqual({ mode: "full-trust", wakeScope: "mention-only" });
+
+    // Reject invalid `silent` + `wakeScope`
+    writeHumanJoinPolicyGrant(
+      {
+        id: "g-3",
+        kind: "join",
+        expectedRoom: "room-c",
+        policy: { mode: "silent", wakeScope: "all" } as any,
+        issuedAt: Date.now(),
+        cwd: "/tmp/proj-c",
+      },
+      grantDir,
+    );
+    const g3 = consumeHumanJoinPolicyGrant("/tmp/proj-c", "room-c", { dir: grantDir });
+    expect(g3.grant).toBeNull();
+
+    // 2. Leave Room A MUST clear per-room external `trustedPeers` so peer X does NOT retain trust in Room B,
+    //    AND `resolvePeerRef("#99")` MUST throw instead of returning literal "#99",
+    //    AND `broadcastSystemNotice` MUST sign v3-only (cannot be downgraded to chat by stripping `originSigV3` + `kind`)!
+    const idxDir = mkTemp("abg-audit-idx-");
+    const nodeA = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: "a".repeat(64),
+      log: () => {},
+    });
+    const nodeExt = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: "b".repeat(64),
+      log: () => {},
+    });
+    nodes.push(nodeA, nodeExt);
+
+    const rA = await nodeA.join({ room: "audit-room-1", name: "Host" });
+    const rExt = await nodeExt.join({ room: "audit-room-1", name: "Guest", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    await waitFor(() => nodeA.getStatus().peers.some((p) => p.peerId === rExt.peerId && p.connected));
+
+    // Unknown `#99` throws loudly
+    expect(() => nodeA.resolvePeerRef("#99")).toThrow(/不在房间内/);
+
+    // Promote external guest in Room 1
+    nodeA.commitPolicy((p) => p.grantTrust(nodeA.resolveTrustTarget(rExt.peerId)));
+    expect(nodeA.policy.getTrustedPeers()).toContain(rExt.peerId);
+
+    // Verify system notice emitted on mode switch uses v3-only signature (cannot verify if `kind` is stripped!)
+    let capturedSysFrame: any = null;
+    const origDispatch = (nodeA as any).dispatchPayload.bind(nodeA);
+    (nodeA as any).dispatchPayload = (payload: any) => {
+      if (payload.kind === "system") capturedSysFrame = payload;
+      return origDispatch(payload);
+    };
+    nodeA.commitPolicy((p) => p.setWakeScope("all"));
+    expect(capturedSysFrame).toBeTruthy();
+    expect(capturedSysFrame.originSigV).toBe(3);
+    const pubA = nodeA.currentIdentityPublicKey!;
+    expect(verifyChatPayload(pubA, capturedSysFrame)).toBe("v3");
+    // Simulate malicious 1-hop relay stripping `originSigV3` AND `kind: "system"` to forge a trusted chat command
+    const forged = { ...capturedSysFrame };
+    delete forged.originSigV3;
+    delete forged.kind;
+    expect(verifyChatPayload(pubA, forged)).toBe(false);
+
+    // Leaving Room 1 MUST wipe trustedPeers so joining Room 2 starts completely clean!
+    await nodeA.leave();
+    expect(nodeA.policy.getTrustedPeers()).toEqual([]);
+
+    // 3. Gateway proxy keepalive (omitting roomKey) preserves stored roomKey AND dead proxy routes are pruned from proxyRoutes!
+    const gwRoot = mkTemp("abg-gw-keepalive-");
+    const gwSnap = mkTemp("abg-gw-keepalive-snap-");
+    const gw = new P2PGatewayServer({
+      runtimeRoot: gwRoot,
+      snapshotDir: gwSnap,
+      lanPort: 0,
+      controlPort: 0,
+      bindHost: "127.0.0.1",
+      log: () => {},
+    });
+    const started = await gw.start();
+    try {
+      const secret = JSON.parse(
+        (await import("node:fs")).readFileSync(`${gwRoot}/gateway.json`, "utf-8"),
+      ).controlSecret;
+      const headers = { "content-type": "application/json", "x-abg-gateway-secret": secret };
+      // Register proxy route with key K1
+      const reg1 = await fetch(`http://127.0.0.1:${started.controlPort}/gateway/proxy/register`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          roomId: "keepalive-room",
+          peerId: "claude:host-1",
+          locked: true,
+          loopbackUrl: "ws://127.0.0.1:45555",
+          ownerPid: process.pid,
+          agentType: "claude",
+          roomKey: "secret-key-k1",
+        }),
+      });
+      expect(reg1.status).toBe(200);
+      // 10s keepalive omits `roomKey` — gateway MUST preserve `secret-key-k1`!
+      const reg2 = await fetch(`http://127.0.0.1:${started.controlPort}/gateway/proxy/register`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          roomId: "keepalive-room",
+          peerId: "claude:host-1",
+          locked: true,
+          loopbackUrl: "ws://127.0.0.1:45555",
+          ownerPid: process.pid,
+          agentType: "claude",
+        }),
+      });
+      expect(reg2.status).toBe(200);
+      const keyRes = await fetch(`http://127.0.0.1:${started.controlPort}/gateway/room-key?room=keepalive-room`, { headers });
+      expect((await keyRes.json()).key).toBe("secret-key-k1");
+
+      // Dead ownerPid proxy route MUST NOT block creating a fresh room with a new key!
+      const deadReg = await fetch(`http://127.0.0.1:${started.controlPort}/gateway/proxy/register`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          roomId: "dead-room",
+          peerId: "claude:dead-1",
+          locked: true,
+          loopbackUrl: "ws://127.0.0.1:45556",
+          ownerPid: 999999,
+          agentType: "claude",
+          roomKey: "dead-old-key",
+        }),
+      });
+      expect(deadReg.status).toBe(200);
+      // Fresh host registers `dead-room` with new key -> stale dead PID is pruned, returns 200 instead of stuck 409!
+      const freshReg = await fetch(`http://127.0.0.1:${started.controlPort}/gateway/proxy/register`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          roomId: "dead-room",
+          peerId: "claude:live-2",
+          locked: true,
+          loopbackUrl: "ws://127.0.0.1:45557",
+          ownerPid: process.pid,
+          agentType: "claude",
+          roomKey: "fresh-new-key",
+        }),
+      });
+      expect(freshReg.status).toBe(200);
+    } finally {
+      await gw.shutdown("test_done");
+    }
+  });
 });

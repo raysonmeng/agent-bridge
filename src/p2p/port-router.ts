@@ -418,13 +418,13 @@ export class P2PPortRouter {
     return true;
   }
 
-  /** Remove any loopback-proxy routes whose owning process has exited. */
-  pruneDeadProxyRoutes(): number {
-    let removed = 0;
+  /** Remove any loopback-proxy routes whose owning process has exited, returning pruned entries. */
+  pruneDeadProxyRoutes(): Array<{ roomId: string; peerId: string }> {
+    const removed: Array<{ roomId: string; peerId: string }> = [];
     for (const target of [...this.routes.values()]) {
       if (target.kind === "loopback-proxy" && target.ownerPid > 0 && !isPidAlive(target.ownerPid)) {
         this.unregisterTarget(target.roomId, target.peerId);
-        removed++;
+        removed.push({ roomId: target.roomId, peerId: target.peerId });
       }
     }
     return removed;
@@ -722,7 +722,10 @@ export class P2PPortRouter {
     };
 
     upstream.onclose = (ev) => {
-      if (ev.code === CLOSE_CODE_AUTH_FAILED) {
+      // Only record auth failure once (avoid double-counting when `inspectOutboundAuthFrame` already recorded bad_key/identity_mismatch)
+      // and do not penalize non-auth closes like `room_full` or `blocked`.
+      if (ev.code === CLOSE_CODE_AUTH_FAILED && !ws.data.authenticated && !ws.data.authFailRecorded && ws.data.challengeSent) {
+        ws.data.authFailRecorded = true;
         this.recordAuthFailure(ws.data.remoteIp);
       }
       try {

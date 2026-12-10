@@ -274,8 +274,11 @@ export class P2PGatewayServer {
 
     // Periodic maintenance: scrub dead proxy routes AND reclaim idle abandoned sessions beyond TTL
     this.pruneTimer = setInterval(() => {
-      const removed = this.router.pruneDeadProxyRoutes();
-      if (removed > 0) this.log(`pruned ${removed} dead loopback proxy route(s)`);
+      const pruned = this.router.pruneDeadProxyRoutes();
+      for (const item of pruned) {
+        this.proxyRoutes.delete(`${item.roomId}\0${item.peerId}`);
+      }
+      if (pruned.length > 0) this.log(`pruned ${pruned.length} dead loopback proxy route(s)`);
       void this.reapIdleSessions();
     }, this.reapIntervalMs);
     this.pruneTimer.unref();
@@ -298,6 +301,49 @@ export class P2PGatewayServer {
     return this.restorePromise;
   }
 
+  /** Best-effort PID liveness check for external loopback-proxy owners (Claude/Codex bridge processes). */
+  private isExternalPidAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err: any) {
+      return err?.code === "EPERM";
+    }
+  }
+
+  /** Cleanly tear down timers, stream listeners, and pending long-poll waiters for a hosted session. */
+  private cleanupHostedSessionResources(sess: HostedSession): void {
+    if (sess.agyFlushTimer) {
+      clearTimeout(sess.agyFlushTimer);
+      sess.agyFlushTimer = null;
+    }
+    if (sess.codexQueueFlushTimer) {
+      clearTimeout(sess.codexQueueFlushTimer);
+      sess.codexQueueFlushTimer = null;
+    }
+    sess.agyQueue.length = 0;
+    sess.codexQueuePending.length = 0;
+    sess.pendingBacklog.length = 0;
+    for (const closeStream of [...sess.streamCloseFns]) {
+      try {
+        closeStream();
+      } catch {
+        /* ignore */
+      }
+    }
+    sess.streamCloseFns.clear();
+    sess.streamListeners.clear();
+    for (const w of [...sess.waiters]) {
+      try {
+        w(null);
+      } catch {
+        /* ignore */
+      }
+    }
+    sess.waiters.clear();
+  }
+
   /** Reclaim sessions whose last activity exceeded `sessionIdleTtlMs` to prevent 32-peer slot exhaustion. */
   async reapIdleSessions(now = Date.now()): Promise<number> {
     if (this.sessionIdleTtlMs <= 0) return 0;
@@ -306,14 +352,10 @@ export class P2PGatewayServer {
       const lastActive = sess.node.getLastControlActivityAt();
       if (now - lastActive > this.sessionIdleTtlMs) {
         this.log(`reaping idle session=${key} (inactive ${Math.round((now - lastActive) / 3600_000)}h > TTL)`);
-        if (sess.agyFlushTimer) {
-          clearTimeout(sess.agyFlushTimer);
-          sess.agyFlushTimer = null;
-        }
-        sess.agyQueue.length = 0;
-        sess.pendingBacklog.length = 0;
+        this.cleanupHostedSessionResources(sess);
         await sess.node.leave().catch(() => {});
         removeSessionToken(key, this.runtimeRoot);
+        this.parkedMailboxes.delete(key);
         this.sessions.delete(key);
         reaped++;
       }
@@ -719,8 +761,11 @@ export class P2PGatewayServer {
       if (!existsSync(codexHome)) return;
       const files = readdirSync(codexHome)
         .filter((f) => /^state_\d+\.sqlite$/.test(f))
-        .sort()
-        .reverse();
+        .sort((a, b) => {
+          const na = Number.parseInt(a.slice(6, -7), 10) || 0;
+          const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
+          return nb - na;
+        });
       let row: { title?: string; rollout_path?: string; updated_at_ms?: number } | null = null;
       for (const f of files) {
         let db: Database | null = null;
@@ -974,7 +1019,12 @@ export class P2PGatewayServer {
           if (k) return Response.json({ ok: true, key: k });
         }
       }
-      for (const reg of this.proxyRoutes.values()) {
+      for (const [proxyKey, reg] of [...this.proxyRoutes.entries()]) {
+        if (reg.ownerPid > 0 && !this.isExternalPidAlive(reg.ownerPid)) {
+          this.proxyRoutes.delete(proxyKey);
+          this.router.unregisterTarget(reg.roomId, reg.peerId);
+          continue;
+        }
         if (reg.roomId === room && typeof (reg as any).roomKey === "string" && (reg as any).roomKey) {
           return Response.json({ ok: true, key: (reg as any).roomKey });
         }
@@ -1021,7 +1071,12 @@ export class P2PGatewayServer {
             }
           }
           if (!activeKey) {
-            for (const p of this.proxyRoutes.values()) {
+            for (const [proxyKey, p] of [...this.proxyRoutes.entries()]) {
+              if (p.ownerPid > 0 && !this.isExternalPidAlive(p.ownerPid)) {
+                this.proxyRoutes.delete(proxyKey);
+                this.router.unregisterTarget(p.roomId, p.peerId);
+                continue;
+              }
               if (p.roomId === entry.roomId && p.peerId !== entry.peerId && typeof (p as any).roomKey === "string" && (p as any).roomKey) {
                 activeKey = (p as any).roomKey as string;
                 break;
@@ -1052,6 +1107,10 @@ export class P2PGatewayServer {
         }
         const prev = this.proxyRoutes.get(existingKey);
         const allowOverwrite = Boolean(prev && prev.ownerPid === entry.ownerPid && prev.loopbackUrl === entry.loopbackUrl);
+        // Preserve existing roomKey across periodic keepalive refreshes when the keepalive payload omits it
+        if (!entry.roomKey && allowOverwrite && typeof (prev as any)?.roomKey === "string" && (prev as any).roomKey) {
+          entry.roomKey = (prev as any).roomKey;
+        }
         const ok = this.router.registerTarget(
           {
             kind: "loopback-proxy",
@@ -1130,6 +1189,11 @@ export class P2PGatewayServer {
         if (!restored) {
           this.sessions.delete(snapshotKey);
           return Response.json({ ok: false, error: "snapshot not found for mailbox parking" }, { status: 404 });
+        }
+        const restoredToken = sess.node.getSessionToken();
+        if (restoredToken) {
+          sess.sessionToken = restoredToken;
+          writeSessionToken(snapshotKey, restoredToken, this.runtimeRoot);
         }
         this.parkedMailboxes.add(snapshotKey);
         sess.node.setWindowOpen(false);
@@ -1441,35 +1505,9 @@ export class P2PGatewayServer {
         }
         case "leave": {
           const res = await node.leave();
-          if (sess.agyFlushTimer) {
-            clearTimeout(sess.agyFlushTimer);
-            sess.agyFlushTimer = null;
-          }
-          if (sess.codexQueueFlushTimer) {
-            clearTimeout(sess.codexQueueFlushTimer);
-            sess.codexQueueFlushTimer = null;
-          }
-          sess.agyQueue.length = 0;
-          sess.codexQueuePending.length = 0;
-          sess.pendingBacklog.length = 0;
-          for (const closeStream of [...sess.streamCloseFns]) {
-            try {
-              closeStream();
-            } catch {
-              /* ignore */
-            }
-          }
-          sess.streamCloseFns.clear();
-          sess.streamListeners.clear();
-          for (const w of sess.waiters) {
-            try {
-              w(null);
-            } catch {
-              /* ignore */
-            }
-          }
-          sess.waiters.clear();
+          this.cleanupHostedSessionResources(sess);
           removeSessionToken(sessionKey, this.runtimeRoot);
+          this.parkedMailboxes.delete(sessionKey);
           // Remove only THIS session from the shared gateway — never stop the gateway for other sessions!
           this.sessions.delete(sessionKey);
           return Response.json({ ok: true, data: res });
@@ -1792,19 +1830,11 @@ export class P2PGatewayServer {
           // cleanly force it to leave and wipe its persisted snapshot so it never comes back as a zombie!
           if (hostedTarget && res.action === "local_kicked") {
             const targetKey = hostedTarget.sessionKey;
+            this.cleanupHostedSessionResources(hostedTarget);
             await hostedTarget.node.leave().catch(() => {});
             removeSessionToken(targetKey, this.runtimeRoot);
             this.parkedMailboxes.delete(targetKey);
             this.sessions.delete(targetKey);
-            for (const closeFn of [...hostedTarget.streamCloseFns]) {
-              try {
-                closeFn();
-              } catch {
-                /* ignore */
-              }
-            }
-            hostedTarget.streamCloseFns.clear();
-            hostedTarget.streamListeners.clear();
           }
           return Response.json({ ok: true, data: res });
         }

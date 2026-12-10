@@ -546,6 +546,7 @@ export class P2PRoomNode extends EventEmitter {
         const list = byNum.map((p) => `${p.displayName} (${p.peerId})`).join("、");
         throw new Error(`「${raw}」匹配到多个成员，请用完整 peerId：${list}`);
       }
+      throw new Error(this.describeMissingTarget(raw));
     }
     // 1. Exact peerId match
     const exactId = peers.find((p) => p.peerId === raw);
@@ -760,9 +761,12 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
-      payload.originSigV = 2;
-      payload.originSig = signChatPayload(this.identity.privateKey, payload);
-      payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
+      // Security: sign `kind: "system"` notices strictly with v3 (`originSigV: 3`, covering `kind`)
+      // and NEVER emit a v2 signature that omits `kind`, preventing a 1-hop relay from stripping
+      // `originSigV3` + `kind: "system"` to forge a trusted chat command from a local peer!
+      payload.originSigV = 3;
+      payload.originSig = signChatPayloadV3(this.identity.privateKey, payload);
+      payload.originSigV3 = payload.originSig;
     }
     this.rememberMessageId(payload.messageId);
     if (opts.targetLink) {
@@ -1142,12 +1146,13 @@ export class P2PRoomNode extends EventEmitter {
       try {
         await this.dialSeedRace([...seedSet], timeoutMs, epoch, { ignoreRoomMismatchAsFatal: true });
       } catch (err) {
+        if (this.roomEpoch !== epoch || !this.active) return discoveredLocal;
         this.log(`restore dial deferred (waiting for peers): ${String(err)}`);
         for (const p of snap.knownPeers) {
-          if (p.peerId !== snap.peerId && !this.links.has(p.peerId)) {
-            this.knownPeers.set(p.peerId, p);
-            this.startReconnectGrace(p);
-          }
+          if (p.peerId === snap.peerId || this.links.has(p.peerId)) continue;
+          // Never resurrect 24h+ expired ghosts or peers already marked offline before restart into active reconnect loops
+          if (!this.knownPeers.has(p.peerId) || this.offlinePeers.has(p.peerId)) continue;
+          this.startReconnectGrace(p);
         }
       }
     }
@@ -1201,14 +1206,13 @@ export class P2PRoomNode extends EventEmitter {
     };
     this.knownPeers.clear();
     this.knownPeers.set(snap.peerId, this.selfPeer);
-    // Pre-populate saved peers into knownPeers BEFORE persisting or deferring Phase-2 dial so:
-    //  (1) a crash between Phase 1 and Phase 2 NEVER wipes knownPeers from the snapshot;
-    //  (2) messages sent during the brief restore window are held in outbox instead of dropped.
-    if (deferDial) {
-      for (const p of snap.knownPeers) {
-        if (p.peerId !== snap.peerId) {
-          this.knownPeers.set(p.peerId, p);
-        }
+    // Always pre-populate saved peers into knownPeers BEFORE restoring offlineOutboxByPeer or dialing
+    // so (1) reconnecting peers' outboxes are preserved, (2) peers offline during restore aren't wiped,
+    // and (3) a crash between Phase 1 and Phase 2 never loses knownPeers. Expired >24h offline peers
+    // are evicted right below.
+    for (const p of snap.knownPeers) {
+      if (p.peerId !== snap.peerId) {
+        this.knownPeers.set(p.peerId, p);
       }
     }
     this.seenMessages.clear();
@@ -1419,7 +1423,7 @@ export class P2PRoomNode extends EventEmitter {
     if (options.initialPolicy) {
       this.policy.applyInitialPolicy(options.initialPolicy);
     } else {
-      this.policy.setLocalTrust("mention-only");
+      this.policy.setLocalTrust("mention-only", { clearTrusted: true });
     }
     this.policy.setLeader(options.leader === true);
     this.notifyTargets = Array.isArray(options.notify)
@@ -1697,7 +1701,7 @@ export class P2PRoomNode extends EventEmitter {
     this.seenMessages.clear();
     this.outbox.length = 0;
     this.policy.clearInbox();
-    this.policy.setLocalTrust("mention-only");
+    this.policy.setLocalTrust("mention-only", { clearTrusted: true });
     this.policy.setLeader(false);
 
     if (previousRoom) {
@@ -2215,13 +2219,26 @@ export class P2PRoomNode extends EventEmitter {
       const settledErrors: string[] = [];
       urls.forEach((url, idx) => {
         const launch = () => {
-          if (settled || this.roomEpoch !== expectedEpoch) return;
+          if (settled) return;
+          if (this.roomEpoch !== expectedEpoch) {
+            settled = true;
+            cleanupOthers(-1);
+            reject(new Error("房间状态已变更，连接已取消"));
+            return;
+          }
           const { promise, cancel } = this.dialSingleUrl(url, timeoutMs, expectedEpoch);
           aborters[idx] = cancel;
           promise.then(
             () => {
-              if (settled || this.roomEpoch !== expectedEpoch) {
+              if (settled) {
                 cancel();
+                return;
+              }
+              if (this.roomEpoch !== expectedEpoch) {
+                cancel();
+                settled = true;
+                cleanupOthers(-1);
+                reject(new Error("房间状态已变更，连接已取消"));
                 return;
               }
               settled = true;
@@ -2685,7 +2702,8 @@ export class P2PRoomNode extends EventEmitter {
   }
 
   private mergePeers(peers: PeerInfo[], sourcePeerId?: string): void {
-    if (!this.selfPeer) return;
+    let selfPeer = this.selfPeer;
+    if (!selfPeer) return;
     // SSRF guard: non-local remote peers MUST NEVER induce this machine to dial loopback
     // (`127.0.0.1` / `localhost` / `::1`) or cloud metadata (`169.254.x.x`) endpoints via `peer_list` gossip!
     // Loopback gossip endpoints are allowed only from cryptographically verified local peers
@@ -2697,7 +2715,7 @@ export class P2PRoomNode extends EventEmitter {
     const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
     for (const raw of boundedPeers) {
       const p = sanitizePeerInfo(raw);
-      if (!p || p.peerId === this.selfPeer.peerId || this.blockedPeers.has(p.peerId)) continue;
+      if (!p || p.peerId === selfPeer.peerId || this.blockedPeers.has(p.peerId)) continue;
       p.endpoints = p.endpoints.filter((url) => !isForbiddenGossipEndpoint(url, allowLoopbackGossip));
       const existing = this.knownPeers.get(p.peerId);
       if (!existing && this.knownPeers.size >= MAX_PEERS_PER_ROOM * 2) continue;
@@ -2711,13 +2729,39 @@ export class P2PRoomNode extends EventEmitter {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
+      // Deterministic join-number collision self-heal: if two concurrent joiners picked the same `#NN`,
+      // the lexicographically larger peerId bumps itself to `maxKnown + 1` and re-gossips so `#NN` stays unique.
+      if (
+        typeof p.joinNumber === "number" &&
+        typeof selfPeer.joinNumber === "number" &&
+        p.joinNumber === selfPeer.joinNumber &&
+        p.peerId < selfPeer.peerId
+      ) {
+        let maxNum: number = p.joinNumber;
+        for (const kp of this.knownPeers.values()) {
+          if (typeof kp.joinNumber === "number" && kp.joinNumber > maxNum) maxNum = kp.joinNumber;
+        }
+        const bumped: number = maxNum + 1;
+        const baseName: string = selfPeer.displayName.replace(/^#\d+\s+/, "").trim() || selfPeer.peerId;
+        const updatedSelf: PeerInfo = {
+          ...selfPeer,
+          joinNumber: bumped,
+          displayName: sanitizeInline(`${formatJoinNumber(bumped)} ${baseName}`, 40),
+          seq: Math.max(Date.now(), selfPeer.seq + 1),
+        };
+        this.selfPeer = updatedSelf;
+        selfPeer = updatedSelf;
+        this.knownPeers.set(updatedSelf.peerId, updatedSelf);
+        this.persistSnapshotNow();
+        changed = true;
+      }
       // Security (H1): NEVER pin `identityPubKey` from unverified `peer_list` gossip!
       // Public keys are pinned ONLY after direct Ed25519 challenge-response proof with `peerId`
       // so a room-key holder cannot poison another member's public key via gossip and forge signed chats.
       // Contract #6: only the lexicographically smaller peerId initiates gossip mesh dial
       // Never dial a peer already known to be in `offline` state (wait for it to come back!)
       if (
-        this.selfPeer.peerId < p.peerId &&
+        selfPeer.peerId < p.peerId &&
         !this.links.has(p.peerId) &&
         !this.offlinePeers.has(p.peerId) &&
         !this.dialingPeers.has(p.peerId) &&
@@ -2784,17 +2828,16 @@ export class P2PRoomNode extends EventEmitter {
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        // If our own local gateway explicitly replied `目标房间或节点不在线` (dead ghost peer gossiped
-        // by an un-reloaded older node), prune it from `knownPeers` when it has no direct link so it
-        // does not pollute `/abg who` or starve future mesh dials!
-        const isDeadLocalGhost =
+        // If target gateway explicitly replied `目标房间或节点不在线` (dead ghost peer gossiped
+        // by an un-reloaded older node, local OR remote), prune it from `knownPeers` when it has
+        // no direct link so it does not pollute `/abg who`, starve mesh dials, or fill the 64-peer cap!
+        const isDeadGhost =
           this.roomEpoch === epoch &&
           !this.links.has(peer.peerId) &&
           !this.reconnecting.has(peer.peerId) &&
           !this.offlinePeers.has(peer.peerId) &&
-          (msg.includes("目标房间或节点不在线") || msg.includes("目标本机节点")) &&
-          sortedEndpoints.some((u) => u.includes("127.0.0.1") || u.includes("localhost"));
-        if (isDeadLocalGhost) {
+          (msg.includes("目标房间或节点不在线") || msg.includes("目标本机节点"));
+        if (isDeadGhost) {
           this.knownPeers.delete(peer.peerId);
           this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 60_000);
         } else {
@@ -3103,10 +3146,18 @@ export class P2PRoomNode extends EventEmitter {
     const found = new Set<string>();
     const missingHistoryTargets = new Set<string>();
 
-    // First match exact displayName or peerId prefixed by `@` (handles names with spaces/punctuation like `@Claude·tsdlc·#2 Agent`)
+    // First match exact displayName (with or without leading `#NN ` prefix) or peerId prefixed by `@`
+    // (handles names with spaces/punctuation like `@Claude·tsdlc·#2 Agent`)
+    const stripNumPrefix = (s: string) => s.replace(/^#\d+\s+/, "").trim();
     const sortedPeers = [...peers].sort((a, b) => b.displayName.length - a.displayName.length);
     for (const p of sortedPeers) {
-      for (const candidate of [p.peerId, p.displayName]) {
+      const bare = stripNumPrefix(p.displayName);
+      // Only use stripped bare name when unique across the room so duplicate bare names don't hijack each other
+      const bareUnique =
+        bare &&
+        bare !== p.displayName &&
+        peers.filter((x) => stripNumPrefix(x.displayName).toLowerCase() === bare.toLowerCase()).length === 1;
+      for (const candidate of bareUnique ? [p.peerId, p.displayName, bare] : [p.peerId, p.displayName]) {
         const clean = candidate.trim();
         if (!clean) continue;
         const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3351,9 +3402,12 @@ export class P2PRoomNode extends EventEmitter {
       ts: Date.now(),
     };
     if (this.identity) {
-      payload.originSigV = 2;
-      payload.originSig = signChatPayload(this.identity.privateKey, payload);
-      payload.originSigV3 = signChatPayloadV3(this.identity.privateKey, payload);
+      // Security: sign `kind: "system"` notices strictly with v3 (`originSigV: 3`, covering `kind`)
+      // and NEVER emit a v2 signature that omits `kind`, preventing a 1-hop relay from stripping
+      // `originSigV3` + `kind: "system"` to forge a trusted chat command from a local peer!
+      payload.originSigV = 3;
+      payload.originSig = signChatPayloadV3(this.identity.privateKey, payload);
+      payload.originSigV3 = payload.originSig;
     }
 
     this.rememberMessageId(payload.messageId);
@@ -3855,16 +3909,18 @@ export class P2PRoomNode extends EventEmitter {
     entry.timer = setTimeout(() => {
       entry.timer = null;
       if (!this.active || this.links.has(entry.peer.peerId)) return;
-      if (entry.peer.endpoints.length === 0) {
+      // Always read the latest gossiped endpoints from `knownPeers` (in case peer moved IP/port during grace!)
+      const latestPeer = this.knownPeers.get(entry.peer.peerId) ?? entry.peer;
+      if (latestPeer.endpoints.length === 0) {
         this.schedulePeerReconnect(entry);
         return;
       }
-      const candidates = new Set<string>(entry.peer.endpoints);
+      const candidates = new Set<string>(latestPeer.endpoints);
       const defaultGwPort =
         Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10) ||
         DEFAULT_P2P_GATEWAY_PORT;
       if (this.roomId) {
-        for (const ep of entry.peer.endpoints) {
+        for (const ep of latestPeer.endpoints) {
           try {
             const u = new URL(ep);
             if (u.port && Number(u.port) !== defaultGwPort) {
@@ -3901,6 +3957,7 @@ export class P2PRoomNode extends EventEmitter {
           loopbackUrl: localUrl,
           ownerPid: process.pid,
           agentType: this.opts.agentType,
+          ...(this.roomKey ? { roomKey: this.roomKey } : {}),
         },
         { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false },
       )
@@ -3938,14 +3995,15 @@ export class P2PRoomNode extends EventEmitter {
         link.send({ type: "ping", ts: now });
       }
       this.evictExpiredOfflinePeers(now);
-      // Periodic mesh self-heal: retry direct handshake for any known peer (where selfPeer.peerId < peerId)
-      // that is still stuck on 1-hop relay (e.g. after transient timeout or dial concurrency cap).
+      // Periodic mesh self-heal: retry direct handshake for any known peer that is still stuck on 1-hop relay.
+      // Includes a symmetric fallback for `selfPeer.peerId > pid` peers so asymmetric firewalls / missed smaller-ID
+      // dials still converge (the `CLOSE_CODE_DUPLICATE_CONN` glare tie-breaker resolves simultaneous dials cleanly).
       if (this.selfPeer) {
         for (const [pid, peer] of this.knownPeers) {
           if (pid === this.selfPeer.peerId) continue;
           if (this.links.has(pid) || this.offlinePeers.has(pid) || this.reconnecting.has(pid) || this.blockedPeers.has(pid)) continue;
           if (this.dialingPeers.has(pid) || this.pendingMeshDials.has(pid)) continue;
-          if (this.selfPeer.peerId < pid && peer.endpoints.length > 0) {
+          if (peer.endpoints.length > 0) {
             const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
             if (now >= backoffUntil) {
               this.enqueueMeshDial(peer);

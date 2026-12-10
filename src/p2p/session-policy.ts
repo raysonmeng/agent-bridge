@@ -537,7 +537,9 @@ export class SessionPolicy {
   /** Apply an initial join policy atomically before any remote peer messages arrive. */
   applyInitialPolicy(initial: InitialRoomPolicy): void {
     this.trustedPeers.clear();
+    this.trustedPeerExpiries.clear();
     this.watchedPeers.clear();
+    this.muted = false;
     this.mode = "local-trust";
     const resolvedScope: WakeScope =
       initial.wakeScope ?? (initial.mode === "local-trust" || !initial.mode ? "mention-only" : "all");
@@ -729,6 +731,7 @@ export class SessionPolicy {
       this.isPeerTrusted(payload.originPeerId, {
         isVerifiedLocal: opts.isVerifiedLocal,
         isPairedMachine: opts.isPairedMachine,
+        now,
       });
     const trusted = senderTrusted && !isDirectedToOthersOnly;
 

@@ -474,8 +474,16 @@ export function writeHumanJoinPolicyGrant(grant: JoinPolicyGrant, dir = p2pModeG
   return file;
 }
 
-const VALID_AUTH_MODES = new Set<SessionAuthMode>(["silent", "mention", "watch", "observe", "trust", "full-trust"]);
-const ALLOWED_POLICY_KEYS = new Set(["mode", "watchedPeers", "trustedPeers"]);
+const VALID_AUTH_MODES = new Set<SessionAuthMode>([
+  "silent",
+  "mention",
+  "watch",
+  "observe",
+  "local-trust",
+  "trust",
+  "full-trust",
+]);
+const ALLOWED_POLICY_KEYS = new Set(["mode", "wakeScope", "watchedPeers", "trustedPeers"]);
 
 function sanitizeAndValidateInitialPolicy(raw: unknown): InitialRoomPolicy | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -487,6 +495,11 @@ function sanitizeAndValidateInitialPolicy(raw: unknown): InitialRoomPolicy | nul
   if (obj.mode !== undefined) {
     if (typeof obj.mode !== "string" || !VALID_AUTH_MODES.has(obj.mode as SessionAuthMode)) return null;
     mode = obj.mode as SessionAuthMode;
+  }
+  let wakeScope: WakeScope | undefined;
+  if (obj.wakeScope !== undefined) {
+    if (obj.wakeScope !== "all" && obj.wakeScope !== "mention-only") return null;
+    wakeScope = obj.wakeScope;
   }
   const cleanList = (v: unknown): string[] | null | undefined => {
     if (v === undefined) return undefined;
@@ -506,15 +519,17 @@ function sanitizeAndValidateInitialPolicy(raw: unknown): InitialRoomPolicy | nul
 
   const hasWatched = Boolean(watchedPeers && watchedPeers.length > 0);
   const hasTrusted = Boolean(trustedPeers && trustedPeers.length > 0);
+  if (mode === "silent" && wakeScope !== undefined) return null;
   if (mode === "full-trust" && hasTrusted) return null;
-  if ((mode === "silent" || mode === "mention" || mode === "observe") && hasWatched) return null;
-  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "watch") && hasTrusted) return null;
+  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "local-trust") && hasWatched) return null;
+  if ((mode === "silent" || mode === "mention" || mode === "observe" || mode === "watch" || mode === "local-trust") && hasTrusted) return null;
   if (mode === "trust" && !hasTrusted) return null;
   if (mode === "watch" && !hasWatched) return null;
-  if (!mode && !hasWatched && !hasTrusted) return null;
+  if (!mode && !wakeScope && !hasWatched && !hasTrusted) return null;
 
   return {
     ...(mode ? { mode } : {}),
+    ...(wakeScope ? { wakeScope } : {}),
     ...(hasWatched ? { watchedPeers } : {}),
     ...(hasTrusted ? { trustedPeers } : {}),
   };

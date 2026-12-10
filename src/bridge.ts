@@ -180,8 +180,9 @@ async function bindAndRestoreClaudeSession(sessionId: string): Promise<{ bound: 
   return { bound: true };
 }
 
+let initialRestorePromise: Promise<unknown> | null = null;
 if (boundClaudeSessionId) {
-  void bindAndRestoreClaudeSession(boundClaudeSessionId);
+  initialRestorePromise = bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 
 // Optional zero-friction auto-join when spawned as a child session (`AGENTBRIDGE_AUTO_JOIN_ROOM`)
@@ -198,8 +199,8 @@ if (autoJoinRoom) {
   const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
   const autoJoinRole = process.env.AGENTBRIDGE_AUTO_JOIN_ROLE?.trim() || "";
   void (async () => {
-    if (boundClaudeSessionId) {
-      await new Promise((r) => setTimeout(r, 800));
+    if (initialRestorePromise) {
+      await initialRestorePromise.catch(() => {});
     }
     if (p2pNode.active) return;
     try {

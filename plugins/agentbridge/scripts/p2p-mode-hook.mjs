@@ -93,7 +93,7 @@ function tokenize(rest) {
 function parseModeArgs(rest) {
   const trimmed = rest.trim();
   if (!trimmed) return { action: "" };
-  const rawParts = trimmed.split(/\s+/);
+  const rawParts = tokenize(trimmed);
   let wakeScope;
   const parts = [];
   for (const tok of rawParts) {
@@ -266,8 +266,8 @@ function parseJoinFull(rest) {
 
   if (!room) return null;
   if (explicitMode === "full-trust" && trusted.size > 0) return null;
-  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe") && watched.size > 0) return null;
-  if (["silent", "mention", "observe", "watch"].includes(explicitMode) && trusted.size > 0) return null;
+  if ((explicitMode === "silent" || explicitMode === "mention" || explicitMode === "observe" || explicitMode === "local-trust") && watched.size > 0) return null;
+  if (["silent", "mention", "observe", "watch", "local-trust"].includes(explicitMode) && trusted.size > 0) return null;
   if (explicitMode === "trust" && trusted.size === 0) return null;
   if (explicitMode === "watch" && watched.size === 0) return null;
   if (explicitMode === "silent" && explicitWakeScope) return null;
@@ -277,7 +277,7 @@ function parseJoinFull(rest) {
 
   let initialPolicy;
   if (explicitMode || explicitWakeScope || watched.size > 0 || trusted.size > 0) {
-    const mode = explicitMode ?? (trusted.size > 0 ? "trust" : watched.size > 0 ? "watch" : "observe");
+    const mode = explicitMode ?? (trusted.size > 0 ? "trust" : watched.size > 0 ? "watch" : "local-trust");
     initialPolicy = {
       mode,
       ...(explicitWakeScope ? { wakeScope: explicitWakeScope } : {}),
@@ -331,10 +331,17 @@ function parseAbgPrompt(prompt) {
   // Match bare `/abg` or `/agentbridge:abg` or `$abg` (require slash/dollar for bare command to avoid prose)
   const bare = /^(?:\/(?:agentbridge:)?abg|\$abg)$/i.exec(trimmed);
   if (bare) return { sub: "help", rest: "" };
-  const m = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  const m = /^(\/(?:agentbridge:)?abg|\$abg|abg)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (!m) return null;
-  const sub = m[1].toLowerCase();
-  const rest = (m[2] ?? "").trim();
+  const hadExplicitPrefix = m[1].startsWith("/") || m[1].startsWith("$");
+  const sub = m[2].toLowerCase();
+  const rest = (m[3] ?? "").trim();
+  // Guard against hijacking normal user prose like "abg status 为什么返回不对？" when typed without `/` or `$`!
+  if (!hadExplicitPrefix) {
+    const zeroArgSubs = new Set(["help", "rooms", "list", "who", "status", "invite", "leave", "mute", "unmute"]);
+    if (zeroArgSubs.has(sub) && rest.length > 0) return null;
+    if (/[？?。！!]/.test(rest) && sub !== "say" && sub !== "role" && sub !== "doing") return null;
+  }
   if (sub === "trust") return { sub: "mode", rest: `trust ${rest}`.trim() };
   if (sub === "untrust") return { sub: "mode", rest: `untrust ${rest}`.trim() };
   if (sub === "mute") return { sub: "mode", rest: "mute" };
@@ -350,7 +357,7 @@ function parseAbgPrompt(prompt) {
   }
   // Natural-language Chinese instant shortcuts so users typing `/abg 开启全信任` or `/abg 观察模式`
   // get the exact same ~200ms zero-LLM local mode switch on THIS Claude window (never misrouting to Bash!).
-  const fullRest = (rest ? `${m[1]} ${rest}` : m[1]).trim();
+  const fullRest = (rest ? `${m[2]} ${rest}` : m[2]).trim();
   const zhScope = /\s*(?:仅@|被@|艾特|mention(?:-only)?)\s*$/i.test(fullRest)
     ? " --mention-only"
     : /\s*(?:全盘|全部|广播|all)\s*$/i.test(fullRest)

@@ -241,6 +241,8 @@ export class CodexP2PManager {
     if (pending) {
       this.nodes.delete(PENDING_THREAD_KEY);
       if (!this.nodes.has(newThreadId)) {
+        const sk = this.snapshotKeyForThread(newThreadId);
+        if (sk) pending.setSnapshotKey(sk);
         this.nodes.set(newThreadId, pending);
       } else {
         await pending.leave().catch(() => {});
@@ -323,7 +325,8 @@ export class CodexP2PManager {
       } else if (grant.action === "mention") {
         policy.setMention();
       } else if (grant.action === "observe") {
-        policy.setObserve(grant.peers, grant.wakeScope);
+        const resolvedPeers = grant.peers?.map((p) => node.resolvePeerRef(p));
+        policy.setObserve(resolvedPeers, grant.wakeScope);
       } else if (grant.action === "local-trust") {
         policy.setLocalTrust(grant.wakeScope);
       } else if (grant.action === "watch" && grant.peerId) {
@@ -514,7 +517,14 @@ export class CodexP2PManager {
         case "mode_receive": {
           const node = this.nodes.get(key);
           if (!node || !node.active) return { ok: false, error: "当前 Codex 线程未加入任何 P2P 房间" };
-          node.commitPolicy((p) => p.applySafeReceiveMode(action.receive));
+          const r = action.receive;
+          const resolvedReceive =
+            r.mode === "watch" || r.mode === "unwatch"
+              ? { ...r, peerId: node.resolvePeerRef(r.peerId) }
+              : r.mode === "observe" && r.peers
+                ? { ...r, peers: r.peers.map((p) => node.resolvePeerRef(p)) }
+                : r;
+          node.commitPolicy((p) => p.applySafeReceiveMode(resolvedReceive));
           return { ok: true, data: { ...node.policy.snapshot(), summary: formatModeSummary(node.policy) } };
         }
         case "mode_grant": {
