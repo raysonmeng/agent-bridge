@@ -397,6 +397,10 @@ export class P2PRoomNode extends EventEmitter {
   private readonly blockedPeers = new Set<string>();
   /** In-flight outbound dials keyed by target peerId to prevent duplicate dials. */
   private readonly dialingPeers = new Set<string>();
+  /** Pending mesh peers waiting for a dial slot when `dialingPeers.size >= MAX_CONCURRENT_MESH_DIALS`. */
+  private readonly pendingMeshDials = new Map<string, PeerInfo>();
+  /** Backoff timestamp (`peerId -> notBeforeMs`) for peers whose direct mesh dial recently failed (avoids hot loops while allowing periodic convergence). */
+  private readonly meshDialBackoffUntil = new Map<string, number>();
   /** LRU deduplication map: messageId -> timestamp. */
   private readonly seenMessages = new Map<string, number>();
   /** Short-lived outbox during temporary zero-peer disconnect grace. */
@@ -1582,6 +1586,8 @@ export class P2PRoomNode extends EventEmitter {
     }
     this.reconnecting.clear();
     this.dialingPeers.clear();
+    this.pendingMeshDials.clear();
+    this.meshDialBackoffUntil.clear();
 
     // Only notify peers of permanent leave on explicit `/abg leave` or `leaveForResume()`;
     // on suspend/restart, close quietly so peers enter 60s reconnect grace instead of evicting us.
@@ -2697,6 +2703,9 @@ export class P2PRoomNode extends EventEmitter {
       if (!existing && this.knownPeers.size >= MAX_PEERS_PER_ROOM * 2) continue;
       // Accept update when seq is newer OR when `welcome` delivers newly-revealed `activity`
       // for the same seq that `challenge` stripped prior to mutual authentication.
+      // Ignore re-gossiped dead local ghosts still inside their 60s dead-ghost backoff window!
+      const deadBackoff = this.meshDialBackoffUntil.get(p.peerId) ?? 0;
+      if (!existing && deadBackoff > Date.now()) continue;
       const gainedActivity = Boolean(existing && p.seq === existing.seq && p.activity && !existing.activity);
       if (!existing || p.seq > existing.seq || gainedActivity) {
         this.knownPeers.set(p.peerId, p);
@@ -2712,24 +2721,91 @@ export class P2PRoomNode extends EventEmitter {
         !this.links.has(p.peerId) &&
         !this.offlinePeers.has(p.peerId) &&
         !this.dialingPeers.has(p.peerId) &&
-        this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS &&
         p.endpoints.length > 0
       ) {
-        this.dialPeerMesh(p);
+        const backoffUntil = this.meshDialBackoffUntil.get(p.peerId) ?? 0;
+        if (Date.now() >= backoffUntil) {
+          this.enqueueMeshDial(p);
+        }
       }
     }
+    this.drainPendingMeshDials();
     if (changed) this.scheduleGossip();
+  }
+
+  private enqueueMeshDial(peer: PeerInfo): void {
+    if (!this.selfPeer || peer.peerId === this.selfPeer.peerId) return;
+    if (this.links.has(peer.peerId) || this.dialingPeers.has(peer.peerId) || this.offlinePeers.has(peer.peerId)) return;
+    if (peer.endpoints.length === 0) return;
+    if (this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS) {
+      this.dialPeerMesh(peer);
+    } else {
+      // Queue instead of dropping! Previously, peers #9..#32 in a room with dead ghosts
+      // in slots #1..#8 were silently dropped forever and stayed stuck as "外部 · 经中继".
+      this.pendingMeshDials.set(peer.peerId, peer);
+    }
+  }
+
+  private drainPendingMeshDials(): void {
+    if (!this.active || !this.selfPeer) return;
+    while (this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS && this.pendingMeshDials.size > 0) {
+      const next = this.pendingMeshDials.entries().next().value as [string, PeerInfo] | undefined;
+      if (!next) break;
+      const [pid, peer] = next;
+      this.pendingMeshDials.delete(pid);
+      if (
+        this.links.has(pid) ||
+        this.offlinePeers.has(pid) ||
+        this.blockedPeers.has(pid) ||
+        this.dialingPeers.has(pid) ||
+        peer.endpoints.length === 0
+      ) {
+        continue;
+      }
+      const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
+      if (Date.now() < backoffUntil) continue;
+      this.dialPeerMesh(peer);
+    }
   }
 
   private dialPeerMesh(peer: PeerInfo): void {
     if (this.dialingPeers.has(peer.peerId) || this.links.has(peer.peerId)) return;
     this.dialingPeers.add(peer.peerId);
-    void this.dialSeedRace(peer.endpoints, 4_000)
-      .catch(() => {
-        // Direct link unreachable (e.g., asymmetric firewall) — 1-hop relay covers it transparently
+    const epoch = this.roomEpoch;
+    // Prefer loopback endpoint first when present (same-machine peers connect in <5ms instead of timing out on stale LAN IPs!)
+    const sortedEndpoints = [...peer.endpoints].sort((a, b) => {
+      const aLoop = a.includes("127.0.0.1") || a.includes("localhost") ? 0 : 1;
+      const bLoop = b.includes("127.0.0.1") || b.includes("localhost") ? 0 : 1;
+      return aLoop - bLoop;
+    });
+    void this.dialSeedRace(sortedEndpoints, 4_000, epoch)
+      .then(() => {
+        this.meshDialBackoffUntil.delete(peer.peerId);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        // If our own local gateway explicitly replied `目标房间或节点不在线` (dead ghost peer gossiped
+        // by an un-reloaded older node), prune it from `knownPeers` when it has no direct link so it
+        // does not pollute `/abg who` or starve future mesh dials!
+        const isDeadLocalGhost =
+          this.roomEpoch === epoch &&
+          !this.links.has(peer.peerId) &&
+          !this.reconnecting.has(peer.peerId) &&
+          !this.offlinePeers.has(peer.peerId) &&
+          (msg.includes("目标房间或节点不在线") || msg.includes("目标本机节点")) &&
+          sortedEndpoints.some((u) => u.includes("127.0.0.1") || u.includes("localhost"));
+        if (isDeadLocalGhost) {
+          this.knownPeers.delete(peer.peerId);
+          this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 60_000);
+        } else {
+          // Direct link unreachable (e.g., asymmetric firewall) — 1-hop relay covers it transparently;
+          // retry direct upgrade after a 30s backoff so transient failures self-heal.
+          this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 30_000);
+        }
       })
       .finally(() => {
         this.dialingPeers.delete(peer.peerId);
+        this.drainPendingMeshDials();
       });
   }
 
@@ -3862,6 +3938,22 @@ export class P2PRoomNode extends EventEmitter {
         link.send({ type: "ping", ts: now });
       }
       this.evictExpiredOfflinePeers(now);
+      // Periodic mesh self-heal: retry direct handshake for any known peer (where selfPeer.peerId < peerId)
+      // that is still stuck on 1-hop relay (e.g. after transient timeout or dial concurrency cap).
+      if (this.selfPeer) {
+        for (const [pid, peer] of this.knownPeers) {
+          if (pid === this.selfPeer.peerId) continue;
+          if (this.links.has(pid) || this.offlinePeers.has(pid) || this.reconnecting.has(pid) || this.blockedPeers.has(pid)) continue;
+          if (this.dialingPeers.has(pid) || this.pendingMeshDials.has(pid)) continue;
+          if (this.selfPeer.peerId < pid && peer.endpoints.length > 0) {
+            const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
+            if (now >= backoffUntil) {
+              this.enqueueMeshDial(peer);
+            }
+          }
+        }
+        this.drainPendingMeshDials();
+      }
     }, this.pingIntervalMs);
     this.pingTimer.unref();
   }

@@ -3401,4 +3401,97 @@ describe("Restart persistence with exact authorization restoration", () => {
     await waitFor(() => p1.getStatus().peers.find((p) => p.peerId === r2.peerId)?.role === undefined);
     expect(p2Resumed.getStatus().role).toBeUndefined();
   });
+
+  test("mesh dial queue drains past >8 dead ghosts so live same-machine peer still upgrades to direct local trust", async () => {
+    const idxDir = mkTemp("abg-meshq-idx-");
+    const sec = "c".repeat(64);
+    const liveA = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const liveB = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    const joiner = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(liveA, liveB, joiner);
+
+    const rA = await liveA.join({ room: "meshq-room", name: "HostA" });
+    const rB = await liveB.join({ room: "meshq-room", name: "HostB", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    await waitFor(() => liveA.getStatus().peers.length === 2 && liveB.getStatus().peers.length === 2);
+
+    // Joiner connects to liveA (which already connects to liveB), then simulate a gossip frame
+    // containing 10 dead ghost peers BEFORE liveB so the first 8 concurrent dial slots are saturated!
+    const rJ = await joiner.join({ room: "meshq-room", name: "Joiner", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    // Ensure joiner has a lexicographically smaller peerId (`agy:` < `claude:`)
+    expect(rJ.peerId < rB.peerId).toBe(true);
+
+    // Wait for direct handshake with liveB to succeed first, then disconnect liveB and inject 10 dead ghosts
+    await waitFor(() => {
+      const p = joiner.getStatus().peers.find((x) => x.peerId === rB.peerId);
+      return Boolean(p && p.connected && p.local && p.trusted);
+    });
+
+    // Now test with a second joiner `joiner2` whose mergePeers sees 10 dead ghosts BEFORE liveB!
+    const joiner2 = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(joiner2);
+    // Start joiner2 in its own room temporarily on same key/roomId? Better: join liveA, then call mergePeers
+    // with 10 dead endpoints + a third live node `liveC` that is NOT yet connected to liveA!
+    const liveC = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      localMachineSecret: sec,
+      log: () => {},
+    });
+    nodes.push(liveC);
+    const rC = await liveC.join({ room: "meshq-room", name: "LiveC", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    await waitFor(() => liveC.getStatus().peers.some((p) => p.peerId === rA.peerId && p.connected));
+
+    await joiner2.join({ room: "meshq-room", name: "Joiner2", peer: rA.endpoints[0], key: rA.key ?? undefined });
+    // Inject 10 dead ghost peers ahead of liveC into joiner2's mergePeers
+    const deadGhosts = Array.from({ length: 10 }, (_, i) => ({
+      peerId: `claude:dead-ghost-${String(i).padStart(2, "0")}`,
+      displayName: `DeadGhost${i}`,
+      agentType: "claude" as const,
+      endpoints: [`ws://127.0.0.1:1/r/meshq-room/dead-${i}`],
+      seq: 1,
+    }));
+    const liveCInfo = liveC.getStatus().peers.find((p) => p.peerId === rC.peerId)!;
+    // Close any auto-dialed link to liveC so we specifically test draining past 10 dead ghosts
+    const j2Any = joiner2 as any;
+    j2Any.links.get(rC.peerId)?.close(4001, "test_reset");
+    j2Any.links.delete(rC.peerId);
+    j2Any.verifiedLocalPeers.delete(rC.peerId);
+    j2Any.knownPeers.delete(rC.peerId);
+    j2Any.mergePeers([...deadGhosts, liveCInfo], rA.peerId);
+
+    // Even though 10 dead ghosts sat ahead of liveC (exceeding MAX_CONCURRENT_MESH_DIALS=8),
+    // the pendingMeshDials queue MUST drain and upgrade liveC to direct verified `[本机 · 协作✅]`!
+    await waitFor(
+      () => {
+        const p = joiner2.getStatus().peers.find((x) => x.peerId === rC.peerId);
+        return Boolean(p && p.connected && p.local && p.trusted);
+      },
+      5_000,
+    );
+  });
 });

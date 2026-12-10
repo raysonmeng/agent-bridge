@@ -15705,10 +15705,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-  commit: defineString("a9f4615", "source"),
+  commit: defineString("e7f09f5", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("dc447f31c529", "source")
+  codeHash: defineString("4aa0e9734167", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -16496,6 +16496,8 @@ class P2PRoomNode extends EventEmitter2 {
   offlineOutboxByPeer = new Map;
   blockedPeers = new Set;
   dialingPeers = new Set;
+  pendingMeshDials = new Map;
+  meshDialBackoffUntil = new Map;
   seenMessages = new Map;
   outbox = [];
   authThrottle = new Map;
@@ -17439,6 +17441,8 @@ class P2PRoomNode extends EventEmitter2 {
     }
     this.reconnecting.clear();
     this.dialingPeers.clear();
+    this.pendingMeshDials.clear();
+    this.meshDialBackoffUntil.clear();
     if (opts.explicit && previousRoom && selfId) {
       const leaving = {
         type: "peer_leaving",
@@ -18372,24 +18376,80 @@ class P2PRoomNode extends EventEmitter2 {
       const existing = this.knownPeers.get(p.peerId);
       if (!existing && this.knownPeers.size >= MAX_PEERS_PER_ROOM * 2)
         continue;
+      const deadBackoff = this.meshDialBackoffUntil.get(p.peerId) ?? 0;
+      if (!existing && deadBackoff > Date.now())
+        continue;
       const gainedActivity = Boolean(existing && p.seq === existing.seq && p.activity && !existing.activity);
       if (!existing || p.seq > existing.seq || gainedActivity) {
         this.knownPeers.set(p.peerId, p);
         changed = true;
       }
-      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS && p.endpoints.length > 0) {
-        this.dialPeerMesh(p);
+      if (this.selfPeer.peerId < p.peerId && !this.links.has(p.peerId) && !this.offlinePeers.has(p.peerId) && !this.dialingPeers.has(p.peerId) && p.endpoints.length > 0) {
+        const backoffUntil = this.meshDialBackoffUntil.get(p.peerId) ?? 0;
+        if (Date.now() >= backoffUntil) {
+          this.enqueueMeshDial(p);
+        }
       }
     }
+    this.drainPendingMeshDials();
     if (changed)
       this.scheduleGossip();
+  }
+  enqueueMeshDial(peer) {
+    if (!this.selfPeer || peer.peerId === this.selfPeer.peerId)
+      return;
+    if (this.links.has(peer.peerId) || this.dialingPeers.has(peer.peerId) || this.offlinePeers.has(peer.peerId))
+      return;
+    if (peer.endpoints.length === 0)
+      return;
+    if (this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS) {
+      this.dialPeerMesh(peer);
+    } else {
+      this.pendingMeshDials.set(peer.peerId, peer);
+    }
+  }
+  drainPendingMeshDials() {
+    if (!this.active || !this.selfPeer)
+      return;
+    while (this.dialingPeers.size < MAX_CONCURRENT_MESH_DIALS && this.pendingMeshDials.size > 0) {
+      const next = this.pendingMeshDials.entries().next().value;
+      if (!next)
+        break;
+      const [pid, peer] = next;
+      this.pendingMeshDials.delete(pid);
+      if (this.links.has(pid) || this.offlinePeers.has(pid) || this.blockedPeers.has(pid) || this.dialingPeers.has(pid) || peer.endpoints.length === 0) {
+        continue;
+      }
+      const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
+      if (Date.now() < backoffUntil)
+        continue;
+      this.dialPeerMesh(peer);
+    }
   }
   dialPeerMesh(peer) {
     if (this.dialingPeers.has(peer.peerId) || this.links.has(peer.peerId))
       return;
     this.dialingPeers.add(peer.peerId);
-    this.dialSeedRace(peer.endpoints, 4000).catch(() => {}).finally(() => {
+    const epoch = this.roomEpoch;
+    const sortedEndpoints = [...peer.endpoints].sort((a, b) => {
+      const aLoop = a.includes("127.0.0.1") || a.includes("localhost") ? 0 : 1;
+      const bLoop = b.includes("127.0.0.1") || b.includes("localhost") ? 0 : 1;
+      return aLoop - bLoop;
+    });
+    this.dialSeedRace(sortedEndpoints, 4000, epoch).then(() => {
+      this.meshDialBackoffUntil.delete(peer.peerId);
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isDeadLocalGhost = this.roomEpoch === epoch && !this.links.has(peer.peerId) && !this.reconnecting.has(peer.peerId) && !this.offlinePeers.has(peer.peerId) && (msg.includes("\u76EE\u6807\u623F\u95F4\u6216\u8282\u70B9\u4E0D\u5728\u7EBF") || msg.includes("\u76EE\u6807\u672C\u673A\u8282\u70B9")) && sortedEndpoints.some((u) => u.includes("127.0.0.1") || u.includes("localhost"));
+      if (isDeadLocalGhost) {
+        this.knownPeers.delete(peer.peerId);
+        this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 60000);
+      } else {
+        this.meshDialBackoffUntil.set(peer.peerId, Date.now() + 30000);
+      }
+    }).finally(() => {
       this.dialingPeers.delete(peer.peerId);
+      this.drainPendingMeshDials();
     });
   }
   listLivePeersForGossip(includeActivity = true) {
@@ -19296,6 +19356,23 @@ class P2PRoomNode extends EventEmitter2 {
         link.send({ type: "ping", ts: now });
       }
       this.evictExpiredOfflinePeers(now);
+      if (this.selfPeer) {
+        for (const [pid, peer] of this.knownPeers) {
+          if (pid === this.selfPeer.peerId)
+            continue;
+          if (this.links.has(pid) || this.offlinePeers.has(pid) || this.reconnecting.has(pid) || this.blockedPeers.has(pid))
+            continue;
+          if (this.dialingPeers.has(pid) || this.pendingMeshDials.has(pid))
+            continue;
+          if (this.selfPeer.peerId < pid && peer.endpoints.length > 0) {
+            const backoffUntil = this.meshDialBackoffUntil.get(pid) ?? 0;
+            if (now >= backoffUntil) {
+              this.enqueueMeshDial(peer);
+            }
+          }
+        }
+        this.drainPendingMeshDials();
+      }
     }, this.pingIntervalMs);
     this.pingTimer.unref();
   }
