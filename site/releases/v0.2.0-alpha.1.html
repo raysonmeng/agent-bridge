@@ -429,13 +429,17 @@ h1 {
   display: flex; justify-content: space-between; gap: 8px;
 }
 
-/* Console Lines & Rich Blocks */
+/* Console Lines & Rich Blocks — ONLY newly appended lines animate, old lines stay rock-solid */
 .cline {
-  animation: lineIn .28s ease;
   word-break: break-word;
+  transition: opacity .28s ease;
 }
+.cline.enter {
+  animation: lineIn .32s cubic-bezier(.22, 1, .36, 1);
+}
+.cline.aged { opacity: .72; }
 @keyframes lineIn {
-  from { opacity: 0; transform: translateY(7px); }
+  from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
 .cline.human {
@@ -1170,72 +1174,86 @@ const SCENES = [
     what: "把新版 Figma 结账页设计稿，一站式做到「云端编包压测 + 桌面真机 UI 验收 + 修完闭环」",
     why: "为什么开这 3 个窗口？① 左 1 Claude 接了 Figma 读设计稿最准，但本地轻薄本编不动大包；② 右 1 云端 64 核机专扛重编译和压测；③ 中间 Codex 带 Computer Use 专替你真手操作桌面客户端点 UI。",
     relay: [
-      { title: "1. #01 读 Figma", sub: "改组件推分支", atBeat: 0 },
-      { title: "2. #03 云端编包", sub: "64核18s压测", atBeat: 1 },
-      { title: "3. #02 操机验收", sub: "Computer Use点UI", atBeat: 3 },
-      { title: "4. #01 修复闭环", sub: "按截图修遮挡", atBeat: 5 }
+      { title: "1. #01 读 Figma", sub: "改完推分支并 @#03", atBeat: 0 },
+      { title: "2. #03 云端编包", sub: "收到→18s压测→回报", atBeat: 2 },
+      { title: "3. #02 操机验收", sub: "收到→点UI抓遮挡", atBeat: 5 },
+      { title: "4. #01 修复闭环", sub: "按截图修完收工", atBeat: 8 }
     ],
-    summary: "<strong>你全程只盯着左 1 总控终端</strong>：设计规范拆解 → 云端 64 核编译压测 → Codex 操机点出 12px 遮挡 Bug → 回修闭环。",
+    summary: "<strong>单一清晰因果链</strong>：#01 发任务 → #03 收到并 18s 编包压测回报 → #01 接力派给 #02 → #02 实机抓出 12px 遮挡 → #01 修完闭环。",
     copyCmd: `/abg join checkout-v2 --leader --role "Figma设计总控"\n/abg say @#03 拉 feat/checkout-ui 跑全量构建 + 1000 并发压测\n/abg say @#02 用 Computer Use 打开桌面客户端走领券支付并截图回报`,
     consoles: [
       { name: "#01 Claude Code + Figma", trust: "本机 · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：Figma 设计拆解与总控", footL: "room:checkout-v2 · :18765", footR: "Figma MCP + /abg", standbyWhy: "本机主控台：负责读 Figma 设计稿、写前端代码，并把重活派给右侧队友。", standbyNext: "第 1 幕即刻开工" },
-      { name: "#02 Codex · Computer Use", trust: "本机 · 协作✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：操作电脑 GUI 实机验收", footL: "room:checkout-v2 · :18765", footR: "Desktop Control", standbyWhy: "本机操机手：带有 Computer Use 桌面控制能力，等云端编完包后替你真手打开客户端点界面。", standbyNext: "将在第 4 幕被 @#02 唤醒，实机抓出 12px 按钮遮挡" },
-      { name: "#03 Cloud-64C · 云端机", trust: "绑定机 · 协作✅", trCls: "tr-green", glow: "active-green", role: "职责：64 核重编译与并发压测", footL: "ws://<cloud-ip>:18765", footR: "Ed25519 paired", standbyWhy: "远程云端算力机：经 abg machine pair 长期绑定，不用开 SSH，专替你的轻薄本扛全量构建和压测。", standbyNext: "将在第 2 幕收到 @#03 指令，18 秒编完包并回传预览地址" }
+      { name: "#02 Codex · Computer Use", trust: "本机 · 协作✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：操作电脑 GUI 实机验收", footL: "room:checkout-v2 · :18765", footR: "Desktop Control", standbyWhy: "本机操机手：带有 Computer Use 桌面控制能力，等云端编完包后替你真手打开客户端点界面。", standbyNext: "将在第 6 幕被 #01 唤醒，实机点界面抓出 12px 遮挡" },
+      { name: "#03 Cloud-64C · 云端机", trust: "绑定机 · 协作✅", trCls: "tr-green", glow: "active-green", role: "职责：64 核重编译与并发压测", footL: "ws://<cloud-ip>:18765", footR: "Ed25519 paired", standbyWhy: "远程云端算力机：经 abg machine pair 长期绑定，不用开 SSH，专替你的轻薄本扛全量构建和压测。", standbyNext: "将在第 3 幕收到 #01 发来的 @#03 指令" }
     ],
     beats: [
       {
-        pane: 0, narration: "第 1 幕：你只在本地左 1 总控窗口下达一句话指令，不需要切终端、不需要自己登云端。",
-        statuses: ["🟡 忙碌: 读 Figma", "🟢 空闲待命", "🟢 空闲待命"],
+        pane: 0, narration: "① 你在左 1 总控下达一句话任务，Claude 调 Figma MCP 读完设计稿并改完前端组件（另外两个窗口此时安静待命）。",
+        statuses: ["🟡 忙碌: 读 Figma 改前端", "🟢 空闲待命", "🟢 空闲待命"],
         lines: [
           { p: 0, cls: "human", html: "❯ 读最新的结账页 Figma 设计稿，改完前端后让云端机编包压测，再让 Codex 用 Computer Use 打开客户端实机点一遍。" },
-          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 已调用 Figma MCP 读取 CheckoutModal 节点间距与状态机，更新 3 个组件并推送 <span class="c-c">feat/checkout-ui</span>。` }
+          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 已调用 Figma MCP 读取 CheckoutModal 节点规范，改完 3 个组件并推送 <span class="c-c">feat/checkout-ui</span>。` }
         ]
       },
       {
-        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#03 派发云端编译压测  ━━━▶  #03 Cloud-64C", target: 2,
-        narration: "第 2 幕：总控发一条 @#03，任务直接跨网飞进云端 64 核绑定机的原生会话里。",
-        statuses: ["📤 派发 → @#03", "🟢 空闲待命", "⚡ 收到 @#01 指令"],
+        pane: 0, beam: "#01 Claude  ━━━  发出 @#03 编译压测指令  ━━━▶  #03 Cloud-64C", target: 2,
+        narration: "② #01 发出一句 @#03，把全量构建与压测派给右 1 的云端 64 核绑定机。",
+        statuses: ["📤 发出 @#03 指令", "🟢 空闲待命", "📨 即将接收"],
         lines: [
-          { p: 0, cls: "cmd", html: `/abg say @#03 拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，部署预览后通知我` },
-          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 来自 #01 [绑定机·协作✅]</span><br/>拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，部署预览后通知我` }
+          { p: 0, cls: "cmd", html: `/abg say @#03 拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，部署预览后通知我` }
         ]
       },
       {
-        pane: 2, beam: "#03 Cloud-64C  ━━━  ✓ 18s 编包+压测绿灯回报  ━━━▶  #01 Claude", target: 0,
-        narration: "第 3 幕：云端 64 核机器 18 秒编完包、压测 P99 = 42ms，自动把预览地址推回你本地总控！",
-        statuses: ["⚡ 收到云端绿灯", "🟢 空闲待命", "🟢 空闲·上次: 构建压测全绿"],
+        pane: 2, beam: "#03 Cloud-64C  ⚡ 收到 @#01 指令并原地开跑（仅右 1 在动）",
+        narration: "③ 右 1 云端 64 核机立刻收到指令，原地开始全量编译和 1000 并发压测（你的轻薄本零负载）。",
+        statuses: ["🟢 等待云端回报", "🟢 空闲待命", "🟡 忙碌: 64核编译压测"],
         lines: [
-          { p: 2, cls: "", html: `<span class="c-g">•</span> git pull feat/checkout-ui && bun run build:all（64 核满载）…` },
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 来自 #01 [绑定机·协作✅]</span><br/>拉 feat/checkout-ui 跑全量构建 + 1000 并发压测，部署预览后通知我` },
+          { p: 2, cls: "", html: `<span class="c-g">•</span> git pull feat/checkout-ui && bun run build:all（64 核满载执行中）…` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 Cloud-64C  ━━━  ✓ 18s 编包+压测全绿回报  ━━━▶  #01 Claude", target: 0,
+        narration: "④ 18 秒后云端压测 P99 = 42ms 全绿！右 1 发出 @#01 把预览地址推回给左 1 总控。",
+        statuses: ["📨 即将收到云端绿灯", "🟢 空闲待命", "🟢 空闲·上次: 压测全绿"],
+        lines: [
           { p: 2, cls: "ok", html: `✓ 18s 全量构建完成 · 1000 并发压测 P99 = 42ms · 0 错误` },
-          { p: 2, cls: "cmd", html: `/abg say @#01 构建与压测全绿！预览包已就绪：http://&lt;cloud-ip&gt;:8080` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 回合中途推入 · #03 Cloud-64C</span><br/>构建与压测全绿！预览包已就绪：http://&lt;cloud-ip&gt;:8080` }
+          { p: 2, cls: "cmd", html: `/abg say @#01 构建与压测全绿！预览包已就绪：http://&lt;cloud-ip&gt;:8080` }
         ]
       },
       {
-        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#02 唤醒 Codex 操机验收  ━━━▶  #02 Codex CU", target: 1,
-        narration: "第 4 幕：总控收到绿灯，立刻 @#02 唤醒中间带 Computer Use 能力的 Codex 去实际操作桌面软件。",
-        statuses: ["📤 派发 → @#02", "⚡ 唤醒 Computer Use", "🟢 空闲待命"],
+        pane: 0, beam: "#01 Claude  ━━━  收到云端绿灯 → 接力派给 #02 操机  ━━━▶  #02 Codex CU", target: 1,
+        narration: "⑤ 左 1 总控收到云端绿灯，立刻把下一棒交出去——发出 @#02 唤醒中间的 Codex 操机验收。",
+        statuses: ["📤 收到绿灯 → @#02", "📨 即将唤醒", "🟢 空闲待命"],
         lines: [
-          { p: 0, cls: "cmd", html: `/abg say @#02 打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」，发现遮挡立刻截图回报` },
-          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 来自 #01 [本机·协作✅]</span><br/>打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」` }
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 收到回报 · #03 Cloud-64C</span><br/>构建与压测全绿！预览包已就绪：http://&lt;cloud-ip&gt;:8080` },
+          { p: 0, cls: "cmd", html: `/abg say @#02 打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」，有遮挡立刻截图回报` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Codex CU  ⚡ 唤醒桌面控制，真手点客户端（仅中间在动）",
+        narration: "⑥ 中间的 Codex 被唤醒，直接操作桌面客户端真实走完领券、填地址、切 390px 窄屏支付流程。",
+        statuses: ["🟢 等待实机验收", "🟡 忙碌: Computer Use 点界面", "🟢 空闲待命"],
+        lines: [
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 来自 #01 [本机·协作✅]</span><br/>打开桌面客户端连预览环境，用 Computer Use 走「领券→下单→支付」` },
+          { p: 1, cls: "", html: `<span class="c-c">•</span> [Computer Use] 点击领券 → 填地址 → 切 390px 窄屏弹窗 → 点击确认支付…` }
         ]
       },
       {
         pane: 1, beam: "#02 Codex CU  ━━━  ⚠ 抓出 12px 真实遮挡回传  ━━━▶  #01 Claude", target: 0,
-        narration: "第 5 幕：Codex 真手真眼点了一遍客户端，抓出了单元测试根本测不出来的窄屏按钮遮挡！",
-        statuses: ["⚡ 收到实机报错", "🟡 汇报实机截图", "🟢 空闲待命"],
+        narration: "⑦ 抓出单测测不出来的真 Bug！中间窗口发现确认支付按钮被浮层遮挡 12px，附截图回报 @#01。",
+        statuses: ["📨 即将收到实机报错", "🟢 空闲·上次: 发现UI遮挡", "🟢 空闲待命"],
         lines: [
-          { p: 1, cls: "", html: `<span class="c-c">•</span> [Computer Use] 点击领券 → 填地址 → 切 390px 窄屏弹窗 → 点击确认支付…` },
           { p: 1, cls: "warn", html: `⚠ 真实 UI 缺陷：390px 窄屏下「确认支付」按钮被底部浮层遮挡 12px，点击被拦截！` },
-          { p: 1, cls: "cmd", html: `$abg say @#01 窄屏确认支付按钮被底部浮层遮挡 12px（附实机截图与坐标）` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚠ 实机问题秒回传 · #02 Codex CU</span><br/>窄屏确认支付按钮被底部浮层遮挡 12px（附实机截图与坐标）` }
+          { p: 1, cls: "cmd", html: `$abg say @#01 窄屏确认支付按钮被底部浮层遮挡 12px（附实机截图与坐标）` }
         ]
       },
       {
-        pane: 0, narration: "第 6 幕：总控对照 Figma 间距规范 10 秒修掉 z-index 与 padding，一轮跨引擎 + 跨云端闭环收工！",
-        statuses: ["✅ 闭环完成", "🟢 空闲·上次: UI复测全绿", "🟢 空闲·上次: 压测全绿"],
+        pane: 0, narration: "⑧ 左 1 总控收到实机截图，对照 Figma 间距规范 10 秒修好 z-index 与 padding——一轮设计→云端→实机闭环收工！",
+        statuses: ["✅ 修复并闭环完成", "🟢 空闲待命", "🟢 空闲待命"],
         lines: [
-          { p: 0, cls: "ok", html: `✓ 已对照 Figma 间距规范修正底部安全区 padding 与 z-index，复测全绿。全程 0 次切终端、0 次复制粘贴！` }
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚠ 实机报错 · #02 Codex CU</span><br/>窄屏确认支付按钮被底部浮层遮挡 12px（附实机截图与坐标）` },
+          { p: 0, cls: "ok", html: `✓ 已对照 Figma 间距规范修正底部安全区 padding 与 z-index，复测全绿。全程 0 次切终端！` }
         ]
       }
     ]
@@ -1245,70 +1263,73 @@ const SCENES = [
     num: "02",
     tabLabel: "🖱️ 跨机操Win实机",
     what: "人在 Mac 上写跨平台代码，不开远程桌面直接指挥 Windows 11 实机复现安装 Bug 并修完复测",
-    why: "为什么开这 3 个窗口？① 左 1 Mac 主控写代码修补丁；② 中间是远端 Windows 11 真机上的 Codex，能实际点安装向导抓 PowerShell 报错；③ 右 1 Mac Agy 负责用代码图谱秒扫整仓同类隐患。",
+    why: "为什么开这 3 个窗口？① 左 1 Mac 主控写代码修补丁；② 中间是远端 Windows 11 真机上的 Codex，能实际点安装向导抓报错；③ 右 1 Mac Agy 负责用代码图谱秒扫整仓同类隐患。",
     relay: [
-      { title: "1. Mac 派复现", sub: "@#02 跑 Win 安装", atBeat: 0 },
-      { title: "2. Win 抓报错", sub: "直连 @#03 查影响", atBeat: 1 },
-      { title: "3. Agy 扫全仓", sub: "定位 2 处路径", atBeat: 2 },
-      { title: "4. 修复并复测", sub: "Win11 实机全绿", atBeat: 3 }
+      { title: "1. Mac 派复现", sub: "@#02 跑 Win 向导", atBeat: 0 },
+      { title: "2. Win 抓报错", sub: "直连 @#03 扫全仓", atBeat: 1 },
+      { title: "3. Agy 报行号", sub: "2 处根因回报 Mac", atBeat: 3 },
+      { title: "4. 修复并复测", sub: "Win11 实机全绿", atBeat: 5 }
     ],
-    summary: "<strong>像多了一只跨操作系统的手</strong>：Mac 写代码、远程 Windows 实机 Codex 点界面抓错、Agy 扫整仓影响面，三端无缝接力。",
+    summary: "<strong>单线因果传递</strong>：Mac 派活 → Win11 实机抓出 symlink 报错 → 兄弟直连 Agy 扫出 2 处路径 → Mac 修补丁 → Win11 实机复测全绿。",
     copyCmd: `abg machine pair "abg-machine:v1:..." --name win11-box\n/abg say @#02 拉 fix/win-installer，用 Computer Use 跑一遍安装向导`,
     consoles: [
       { name: "#01 Mac · Claude Code", trust: "macOS · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：跨平台主控与修复", footL: "macOS :18765 · win-compat", footR: "👑leader", standbyWhy: "你的 Mac 主开发窗口：负责调动远程 Win11 复现问题并最终打补丁。", standbyNext: "第 1 幕跨系统派发复现任务" },
-      { name: "#02 Win11 · Codex CU", trust: "Windows · 绑定机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：Win11 实机操机与抓日志", footL: "ws://<win-ip>:18765", footR: "Ed25519 paired", standbyWhy: "远程 Windows 11 真机：绑成 [绑定机·协作✅]，替你实机点安装向导、抓真实系统报错。", standbyNext: "第 1 幕收到 Mac 指令，第 2 幕抓出符号链接解压报错" },
-      { name: "#03 Mac · Antigravity", trust: "macOS · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：代码图谱与整仓扫描", footL: "macOS :18765 · win-compat", footR: "Code Graph", standbyWhy: "代码图谱分析员：等 Win11 抓出报错后，3 秒扫描整仓找到所有漏处理 symlink 的脚本。", standbyNext: "将在第 2 幕收到 Win11 兄弟直连 @#03，第 3 幕报出 2 处精确行号" }
+      { name: "#02 Win11 · Codex CU", trust: "Windows · 绑定机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：Win11 实机操机与抓日志", footL: "ws://<win-ip>:18765", footR: "Ed25519 paired", standbyWhy: "远程 Windows 11 真机：绑成 [绑定机·协作✅]，替你实机点安装向导、抓真实系统报错。", standbyNext: "将在第 2 幕收到 Mac 指令，实机点开安装向导" },
+      { name: "#03 Mac · Antigravity", trust: "macOS · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：代码图谱与整仓扫描", footL: "macOS :18765 · win-compat", footR: "Code Graph", standbyWhy: "代码图谱分析员：等 Win11 抓出报错后，3 秒扫描整仓找到所有漏处理 symlink 的脚本。", standbyNext: "将在第 4 幕收到 Win11 兄弟直连 @#03" }
     ],
     beats: [
       {
-        pane: 0, beam: "#01 Mac Claude  ━━━  ⚡ 跨 OS 直调 Win11 实机  ━━━▶  #02 Win11 Codex CU", target: 1,
-        narration: "第 1 幕：你在 Mac 上推完兼容分支，直接 @ 房里常驻的远程 Windows 11 Codex 实机跑安装向导。",
-        statuses: ["📤 派发 → @#02", "⚡ 收到 Mac 指令", "🟢 空闲待命"],
+        pane: 0, beam: "#01 Mac Claude  ━━━  ⚡ 跨 OS 派活给 Win11 实机  ━━━▶  #02 Win11 Codex", target: 1,
+        narration: "① 你在 Mac 左 1 窗口发一句 @#02，把 Win11 安装向导复现任务直接派给远程 Windows 真机。",
+        statuses: ["📤 发出 @#02 复现指令", "📨 即将接收", "🟢 空闲待命"],
         lines: [
           { p: 0, cls: "human", html: "❯ 用户反馈 Windows 11 安装向导解压失败，让远程 Win 实机跑一遍抓真报错。" },
-          { p: 0, cls: "cmd", html: `/abg say @#02 拉 fix/win-installer，用 Computer Use 跑安装向导，报错把堆栈和截图发我` },
-          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 跨机直达 · 来自 #01 Mac</span><br/>拉 fix/win-installer，用 Computer Use 跑安装向导并抓错` }
+          { p: 0, cls: "cmd", html: `/abg say @#02 拉 fix/win-installer，用 Computer Use 跑安装向导，报错把堆栈发我` }
         ]
       },
       {
-        pane: 1, beam: "#02 Win11 Codex  ━━━  ⚠ 兄弟直连 @#03 扫整仓  ━━━▶  #03 Mac Agy", target: 2,
-        narration: "第 2 幕：Win11 实机立刻复现出 tar 拒绝穿过 nvm4w 符号链接解压，直接平级 @#03 Agy 扫全仓路径！",
-        statuses: ["🟢 等待分析", "🟡 实机复现报错", "⚡ 收到 @#02 协助请求"],
+        pane: 1, beam: "#02 Win11 Codex  ⚡ 收到指令，实机点开安装向导（仅中间在动）",
+        narration: "② 中间的远程 Windows 11 实机收到指令，用 Computer Use 点开向导，瞬间复现出 tar 拒绝穿过符号链接解压！",
+        statuses: ["🟢 等待 Win11 复现", "🟡 忙碌: Win11 实机操机", "🟢 空闲待命"],
         lines: [
-          { p: 1, cls: "", html: `<span class="c-c">•</span> [Win11 Computer Use] 启动向导 → 点击下一步 → 解压阶段弹窗失败！` },
-          { p: 1, cls: "warn", html: `⚠ PowerShell 捕获：tar.exe: Cannot extract through symlink C:\\nvm4w\\nodejs` },
-          { p: 1, cls: "cmd", html: `$abg say @#03 Win11 实机复现 symlink 解压失败，请用代码图谱查全仓还有哪些脚本直接写了安装路径` },
-          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 兄弟节点直连 · #02 Win11</span><br/>查全仓所有未展开 symlink 的安装脚本路径` }
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 跨机直达 · 来自 #01 Mac</span><br/>拉 fix/win-installer，用 Computer Use 跑安装向导并抓错` },
+          { p: 1, cls: "warn", html: `⚠ Win11 实机捕获：tar.exe: Cannot extract through symlink C:\\nvm4w\\nodejs` }
         ]
       },
       {
-        pane: 2, beam: "#03 Mac Agy  ━━━  ↩ 2 处根因行号回报总控  ━━━▶  #01 Mac Claude", target: 0,
-        narration: "第 3 幕：Agy 调代码知识图谱 3 秒定位全仓 2 处漏做 realpathSync 的脚本，精准报给 Mac 主控。",
-        statuses: ["⚡ 收到根因清单", "🟢 等待修复补丁", "🟢 空闲·上次: 扫出2处路径"],
+        pane: 1, beam: "#02 Win11 Codex  ━━━  ⚡ 兄弟直连 @#03 扫全仓  ━━━▶  #03 Mac Agy", target: 2,
+        narration: "③ Win11 抓到根因报错，直接平级 @#03 请右 1 的 Agy 扫一遍全仓还有哪几处没处理 symlink。",
+        statuses: ["🟢 等待分析", "📤 发给 @#03 扫影响面", "📨 即将接收"],
         lines: [
-          { p: 2, cls: "", html: `<span class="c-g">•</span> query_graph(callees_of="installGlobal") 扫描 44 个模块…` },
-          { p: 2, cls: "ok", html: `✓ 定位 2 处未做 fs.realpathSync 展开：install-global.mjs:88 &amp; skills/abg/install.mjs:42` },
-          { p: 2, cls: "cmd", html: `/abg say @#01 已查完影响面，只需在 2 处补 realpathSync 即可根治 Win11 符号链接解压问题` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 图谱结论 · #03 Agy</span><br/>只需在 install-global.mjs:88 &amp; install.mjs:42 补 realpathSync` }
+          { p: 1, cls: "cmd", html: `$abg say @#03 Win11 实机复现 symlink 解压失败，请用代码图谱查全仓所有未展开 symlink 的安装脚本` }
         ]
       },
       {
-        pane: 0, beam: "#01 Mac Claude  ━━━  ⚡ 推送补丁触发 Win11 复测  ━━━▶  #02 Win11 Codex CU", target: 1,
-        narration: "第 4 幕：Mac 主控 10 秒补完两处代码推送，顺手 @#02 让 Windows 实机跑最终复测。",
-        statuses: ["🟡 推送修复补丁", "⚡ 收到复测指令", "🟢 空闲待命"],
+        pane: 2, beam: "#03 Mac Agy  ━━━  ↩ 2 处精准行号回报总控  ━━━▶  #01 Mac Claude", target: 0,
+        narration: "④ 右 1 Agy 收到后 3 秒扫完 44 个模块，锁定 2 处漏调 realpathSync 的精确行号，直接回报给左 1 Mac 主控。",
+        statuses: ["📨 即将收到根因清单", "🟢 等待修复补丁", "🟢 空闲·上次: 定位2处脚本"],
         lines: [
-          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 已补齐 2 处 realpathSync 展开并推送提交 <span class="c-c">fix: resolve win32 nvm4w symlink</span>。` },
-          { p: 0, cls: "cmd", html: `/abg say @#02 复测最新提交，跑完向导和 abg doctor 确认全绿后回报` },
-          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 复测指令 · #01 Mac</span><br/>复测最新提交，确认安装向导和 abg doctor 全绿` }
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 兄弟节点直连 · #02 Win11</span><br/>查全仓所有未展开 symlink 的安装脚本路径` },
+          { p: 2, cls: "ok", html: `✓ query_graph 定位 2 处：install-global.mjs:88 &amp; skills/abg/install.mjs:42` },
+          { p: 2, cls: "cmd", html: `/abg say @#01 影响面已查清，在这 2 处补 fs.realpathSync 即可根治` }
         ]
       },
       {
-        pane: 1, beam: "#02 Win11 Codex  ━━━  ✅ Win11 实机验收全绿  ━━━▶  #01 Mac Claude", target: 0,
-        narration: "第 5 幕：Win11 实机安装向导丝滑通过、18765 双向握手全绿，全程你根本没开过远程桌面！",
-        statuses: ["✅ 跨 OS 闭环完成", "🟢 空闲·上次: Win11全绿", "🟢 空闲待命"],
+        pane: 0, beam: "#01 Mac Claude  ━━━  ⚡ 推送补丁 → 派 Win11 复测  ━━━▶  #02 Win11 Codex", target: 1,
+        narration: "⑤ 左 1 Mac 主控收到行号，10 秒补齐代码推送，再发 @#02 让 Win11 实机复测确认。",
+        statuses: ["📤 推送补丁 → @#02 复测", "📨 即将复测", "🟢 空闲待命"],
         lines: [
-          { p: 1, cls: "ok", html: `✓ Win11 实机安装向导 100% 通过 · abg doctor 全项 ✅ · 跨机 18765 双向收发正常` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✅ 实机签收 · #02 Win11</span><br/>Windows 11 安装与跨机握手全绿，可以合入发版！` }
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 图谱结论 · #03 Agy</span><br/>install-global.mjs:88 &amp; skills/abg/install.mjs:42 补 realpathSync` },
+          { p: 0, cls: "cmd", html: `/abg say @#02 2 处 realpathSync 已推送，请 Win11 实机再跑一遍向导和 abg doctor` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 Win11 Codex  ━━━  ✅ Win11 实机复测全绿  ━━━▶  #01 Mac Claude", target: 0,
+        narration: "⑥ 中间 Win11 实机复测向导与 abg doctor 全项通过并回传，全程你根本没开过一次远程桌面！",
+        statuses: ["✅ 跨 OS 闭环完成", "🟢 空闲·上次: Win11复测全绿", "🟢 空闲待命"],
+        lines: [
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 复测指令 · #01 Mac</span><br/>复测最新提交，确认向导和 abg doctor 全绿` },
+          { p: 1, cls: "ok", html: `✓ Win11 实机向导 100% 通过 · abg doctor 全项 ✅ · 已回报 @#01 签收！` }
         ]
       }
     ]
@@ -1320,61 +1341,62 @@ const SCENES = [
     what: "本地轻薄本改 3 行算法权重 → 不开 SSH 直调云端 A100 跑完 500 条评测 → 自动把 Badcase 聚类出根因",
     why: "为什么开这 3 个窗口？① 左 1 本地 Claude 专注调策略参数；② 中间云端 A100 绑定机专扛 GPU 算力；③ 右 1 本地 Agy 专做失败样本归因分析，不用你手动 scp 拷日志。",
     relay: [
-      { title: "1. 本地改策略", sub: "派给云端 A100", atBeat: 0 },
-      { title: "2. A100 跑评测", sub: "500条 2分14秒", atBeat: 1 },
-      { title: "3. 直推 Badcase", sub: "免 scp 发给 #03", atBeat: 2 },
-      { title: "4. Agy 出归因", sub: "推回总控开 v4", atBeat: 3 }
+      { title: "1. 本地派评测", sub: "@#02 调云端 A100", atBeat: 0 },
+      { title: "2. A100 跑 500 条", sub: "2分14秒出指标", atBeat: 1 },
+      { title: "3. Agy 聚类归因", sub: "免 scp 抓分词根因", atBeat: 3 },
+      { title: "4. 本地开 v4", sub: "全程 0 次切终端", atBeat: 4 }
     ],
-    summary: "<strong>把云端 GPU 服务器变成房间里的常驻队友</strong>：本地改 3 行策略 → 云端自动跑完 500 条评测 → Agy 聚类出根因，一次都不切终端。",
+    summary: "<strong>单向流水线接力</strong>：#01 本地改参派活 → #02 云端 A100 满载跑完直推样本 → #03 Agy 聚类出根因 → 推回 #01 开启下一轮。",
     copyCmd: `abg machine pair "abg-machine:v1:..." --name a100-cloud\n/abg say @#02 git pull exp/rerank-v3 && python eval.py --gpu 0，结果直接发 #03`,
     consoles: [
       { name: "#01 Local · Claude", trust: "本地 Mac · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：检索策略与参数调优", footL: "本地轻薄本 · :18765", footR: "无需开 SSH", standbyWhy: "本地调参主控：轻薄本只改策略与看结论，绝不本地硬扛重计算。", standbyNext: "第 1 幕将评测派给云端 A100" },
-      { name: "#02 Cloud · A100-Worker", trust: "云端 GPU · 绑定机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：A100 满载跑 500 条回归", footL: "ws://<gpu-ip>:18765", footR: "CUDA 0 · Ed25519", standbyWhy: "云端 80GB A100 算力节点：长期绑定在房间里，随时接本地指令跑大模型评测。", standbyNext: "第 1 幕唤醒，第 2 幕满载跑完 500 条基准集" },
-      { name: "#03 Local · Antigravity", trust: "本地 Mac · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：Badcase 聚类与可视化报告", footL: "本地轻薄本 · :18765", footR: "0-Token 活态", standbyWhy: "数据分析搭档：静默待命，等云端机跑完后直接接收 Top-10 失败样本并总结共性根因。", standbyNext: "将在第 3 幕收到云端数据，第 4 幕揪出中英驼峰截断根因" }
+      { name: "#02 Cloud · A100-Worker", trust: "云端 GPU · 绑定机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：A100 满载跑 500 条回归", footL: "ws://<gpu-ip>:18765", footR: "CUDA 0 · Ed25519", standbyWhy: "云端 80GB A100 算力节点：长期绑定在房间里，随时接本地指令跑大模型评测。", standbyNext: "将在第 2 幕收到本地指令并满载开跑" },
+      { name: "#03 Local · Antigravity", trust: "本地 Mac · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：Badcase 聚类与可视化报告", footL: "本地轻薄本 · :18765", footR: "0-Token 活态", standbyWhy: "数据分析搭档：静默待命，等云端机跑完后直接接收 Top-10 失败样本并总结共性根因。", standbyNext: "将在第 4 幕收到云端推来的 10 条 badcase" }
     ],
     beats: [
       {
         pane: 0, beam: "#01 Local Claude  ━━━  ⚡ @#02 直调云端 A100  ━━━▶  #02 Cloud A100", target: 1,
-        narration: "第 1 幕：本地轻薄本改完 3 行 Reranker 权重推分支，直接 @#02 把 500 条 GPU 评测扔给云端。",
-        statuses: ["📤 派发云端算力", "⚡ 唤醒云端 A100", "🟢 空闲待命"],
+        narration: "① 你在本地轻薄本改完 3 行重排权重，发一句 @#02 把 500 条 GPU 评测派给云端 A100。",
+        statuses: ["📤 派发云端算力", "📨 即将接收", "🟢 空闲待命"],
         lines: [
           { p: 0, cls: "human", html: "❯ 把重排权重调到 0.65，让云端 A100 跑完 500 条基准集，最差的 10 条 badcase 直接丢给 Agy 归因。" },
-          { p: 0, cls: "cmd", html: `/abg say @#02 git pull exp/rerank-v3 && python eval.py --gpu 0 --n 500，跑完把指标和 Top10 badcase 直接发给 @#03` },
-          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 云端绑定机直达 · #01 Local</span><br/>拉 exp/rerank-v3 跑 500 条 A100 评测，结果直推 @#03` }
+          { p: 0, cls: "cmd", html: `/abg say @#02 git pull exp/rerank-v3 && python eval.py --gpu 0 --n 500，跑完把 Top10 badcase 发给 @#03` }
         ]
       },
       {
-        pane: 1, narration: "第 2 幕：云端 A100 满载狂奔期间，本地轻薄本安静冰凉；敲 /abg who 0-Token 就能看到它显示「🟡 忙碌: eval.py 340/500」。",
+        pane: 1, beam: "#02 Cloud A100  ⚡ 收到指令，80GB GPU 满载开跑（仅中间在动）",
+        narration: "② 中间的云端 A100 收到指令立刻满载开跑，你的轻薄本保持安静冰凉，/abg who 可 0-Token 看到它忙碌进度。",
         statuses: ["🟢 本地继续写文档", "🟡 忙碌: eval 340/500", "🟢 空闲待命"],
         lines: [
-          { p: 1, cls: "", html: `<span class="c-c">•</span> [A100 80GB] 正在跑 500 条基准集… batch 34/50 · GPU Util 98%` },
-          { p: 1, cls: "ok", html: `✓ 2 分 14 秒跑完 500 条！Recall@5: 81.2% → 87.6% (+6.4%) · P95: 38ms` }
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 云端绑定机直达 · #01 Local</span><br/>拉 exp/rerank-v3 跑 500 条 A100 评测，结果直推 @#03` },
+          { p: 1, cls: "", html: `<span class="c-c">•</span> [A100 80GB] batch 34/50 · GPU Util 98% · 推理中…` }
         ]
       },
       {
-        pane: 1, beam: "#02 Cloud A100  ━━━  📊 推送指标+10条Badcase  ━━━▶  #03 Local Agy", target: 2,
-        narration: "第 3 幕：云端机跑完不需你手动 scp 或拷日志，直接把指标和 10 条 badcase 推给本地 #03 Agy！",
-        statuses: ["🟢 待命", "🟢 空闲·上次: Recall 87.6%", "⚡ 收到云端评测数据"],
+        pane: 1, beam: "#02 Cloud A100  ━━━  📊 指标+10条Badcase 直推  ━━━▶  #03 Local Agy", target: 2,
+        narration: "③ 2 分 14 秒跑完 500 条！云端机不需要你手动 scp，直接把指标和 10 条 badcase 发给右 1 的 Agy。",
+        statuses: ["🟢 等待归因结论", "🟢 空闲·上次: Recall 87.6%", "📨 即将接收数据"],
         lines: [
-          { p: 1, cls: "cmd", html: `/abg say @#03 500 条评测完成（Recall@5=87.6%），附上 10 条失败样本请你归因并抄送 #01` },
-          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 来自云端 #02 A100</span><br/>Recall@5 = 87.6% (+6.4%) · 附 10 条典型 badcase 样本` }
+          { p: 1, cls: "ok", html: `✓ 500 条评测完成！Recall@5: 81.2% → 87.6% (+6.4%) · P95: 38ms` },
+          { p: 1, cls: "cmd", html: `/abg say @#03 评测完成（Recall@5=87.6%），附上 10 条失败样本请你归因并回报 #01` }
         ]
       },
       {
-        pane: 2, beam: "#03 Local Agy  ━━━  💡 聚类根因+调优建议  ━━━▶  #01 Local Claude", target: 0,
-        narration: "第 4 幕：Agy 30 秒聚类出 7/10 失败都是同一个分词根因，直接推回总控开启下一轮迭代！",
-        statuses: ["⚡ 收到归因，准备 v4", "🟢 空闲待命", "🟢 空闲·上次: 聚类完成"],
+        pane: 2, beam: "#03 Local Agy  ━━━  💡 聚类根因+调优建议回报  ━━━▶  #01 Local Claude", target: 0,
+        narration: "④ 右 1 Agy 收到样本后 30 秒聚类出 7/10 失败都源自「中英驼峰分词截断」，立刻把方案推回左 1 总控。",
+        statuses: ["📨 即将收到归因", "🟢 空闲待命", "🟢 空闲·上次: 聚类完成"],
         lines: [
-          { p: 2, cls: "warn", html: `🔍 聚类结论：10 条 badcase 中 7 条源自「中英混排驼峰缩写被分词截断」，3 条为标注重叠。` },
-          { p: 2, cls: "cmd", html: `/abg say @#01 建议词表补中英驼峰切分规则，预计 Recall@5 可再涨 +3%（报告已存 eval-v3.md）` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 归因送达 · #03 Agy</span><br/>7/10 为中英驼峰截断，补切分规则预计再涨 +3%` }
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 来自云端 #02 A100</span><br/>Recall@5 = 87.6% (+6.4%) · 附 10 条 badcase 样本` },
+          { p: 2, cls: "warn", html: `🔍 聚类结论：7/10 失败源自「中英混排驼峰缩写被分词截断」，3 条为标注重叠。` },
+          { p: 2, cls: "cmd", html: `/abg say @#01 建议词表补中英驼峰切分规则，预计 Recall@5 可再涨 +3%` }
         ]
       },
       {
-        pane: 0, narration: "第 5 幕：从改策略 → 云端 A100 跑数 → Badcase 聚类全程 3 分钟，你一次都没切出过本地主窗口！",
-        statuses: ["🟡 忙碌: 写入 v4 规则", "🟢 随时待命下轮", "🟢 空闲待命"],
+        pane: 0, narration: "⑤ 左 1 总控收到归因立刻开启 v4 迭代——改参→云端 A100→归因全程 3 分钟，你一次也没切出本地窗口！",
+        statuses: ["🟡 忙碌: 写入 v4 规则", "🟢 待命下轮评测", "🟢 空闲待命"],
         lines: [
-          { p: 0, cls: "ok", html: `✓ 收到！立刻补中英驼峰切分规则，30 秒后推 exp/rerank-v4 再让 @#02 跑一轮。` }
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">⚡ 归因送达 · #03 Agy</span><br/>7/10 为中英驼峰截断，补切分规则预计再涨 +3%` },
+          { p: 0, cls: "ok", html: `✓ 收到！立刻补切分规则推 exp/rerank-v4，再让 @#02 跑下一轮。` }
         ]
       }
     ]
@@ -1386,58 +1408,71 @@ const SCENES = [
     what: "上线高危鉴权刷新模块：让 Anthropic + OpenAI + Google 三家原生 Agent 互相挑刺，抓出单测漏掉的并发漏洞",
     why: "为什么开这 3 个窗口？单一模型自己写自己审天然有盲区。① Claude 定契约终审；② Codex 写实现与高密度单测；③ Agy 调内置真浏览器模拟双标签并发攻击。",
     relay: [
-      { title: "1. Claude 定契约", sub: "派 Codex 落地", atBeat: 0 },
-      { title: "2. Codex 写完", sub: "平级 @Agy 挑刺", atBeat: 1 },
-      { title: "3. Agy 浏览器攻防", sub: "抓双标签竞态", atBeat: 2 },
-      { title: "4. 补窗三方签收", sub: "21/21 全绿合入", atBeat: 3 }
+      { title: "1. Claude 派契约", sub: "交给 Codex 实现", atBeat: 0 },
+      { title: "2. Codex 写完", sub: "兄弟直连 @Agy", atBeat: 1 },
+      { title: "3. Agy 红队攻防", sub: "抓双标签并发踢人", atBeat: 3 },
+      { title: "4. 补窗终审合入", sub: "21/21 全绿签收", atBeat: 5 }
     ],
-    summary: "<strong>Anthropic + OpenAI + Google 三家原生 Agent 平级协作</strong>：Codex 写完直接 @Agy 跑真实浏览器抓并发竞态，质量直接拉满。",
+    summary: "<strong>像真实研发团队一样交接</strong>：Claude 派活 → Codex 写完平级 @Agy 红队挑刺 → Agy 浏览器抓并发竞态退回修改 → 修复后总控终审。",
     copyCmd: `/abg join auth-sec --leader --role "架构契约"\n$abg join auth-sec --role "核心实现与单测"\n/abg join auth-sec --role "红队复审+浏览器验收"`,
     consoles: [
       { name: "#01 Claude Code", trust: "本机 · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：架构契约与终审把关", footL: "Anthropic · :18765", footR: "原生完整 MCP", standbyWhy: "架构与安全负责人：定义接口边界，并在 Codex 与 Agy 攻防闭环后做最终签收。", standbyNext: "第 1 幕派发鉴权契约" },
-      { name: "#02 Codex CLI", trust: "本机 · 协作✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：核心代码与高密度单测", footL: "OpenAI · :18765", footR: "原生 $abg 钩子", standbyWhy: "硬核实现工程师：专注高质量代码与单测，写完后直接平级 @#03 请红队挑刺。", standbyNext: "第 1 幕接活，第 2 幕交卷并直连 Agy" },
-      { name: "#03 Antigravity (Agy)", trust: "本机 · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：红队安全攻防+内置浏览器", footL: "Google · :18765", footR: "内置真浏览器", standbyWhy: "独立红队安全官：保持静默不消耗 Token，等 Codex 交卷后调真浏览器实测并发刷新。", standbyNext: "将在第 2 幕被兄弟直连唤醒，第 3 幕抓出并发误踢高危漏洞" }
+      { name: "#02 Codex CLI", trust: "本机 · 协作✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：核心代码与高密度单测", footL: "OpenAI · :18765", footR: "原生 $abg 钩子", standbyWhy: "硬核实现工程师：专注高质量代码与单测，写完后直接平级 @#03 请红队挑刺。", standbyNext: "将在第 2 幕收到契约并开工实现" },
+      { name: "#03 Antigravity (Agy)", trust: "本机 · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：红队安全攻防+内置浏览器", footL: "Google · :18765", footR: "内置真浏览器", standbyWhy: "独立红队安全官：保持静默不消耗 Token，等 Codex 交卷后调真浏览器实测并发刷新。", standbyNext: "将在第 3 幕被兄弟直连唤醒" }
     ],
     beats: [
       {
-        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#02 派发契约实现  ━━━▶  #02 Codex", target: 1,
-        narration: "第 1 幕：Claude 定好 Refresh Token 轮换与防重放契约，@Codex 写实现并约定写完直接找 Agy 红队审计。",
-        statuses: ["📤 派发契约", "⚡ 收到实现任务", "🟢 空闲待命"],
+        pane: 0, beam: "#01 Claude  ━━━  ⚡ @#02 派发鉴权契约  ━━━▶  #02 Codex", target: 1,
+        narration: "① 左 1 Claude 定好 Refresh Token 轮换契约，发 @#02 交给中间 Codex 落地（右 1 Agy 静默待命）。",
+        statuses: ["📤 派发契约 → @#02", "📨 即将接活", "🟢 空闲待命"],
         lines: [
-          { p: 0, cls: "human", html: "❯ 上线新鉴权刷新轮换机制，Codex 写实现和单测，完事直接让 Agy 做红队安全审计和浏览器登录实测。" },
-          { p: 0, cls: "cmd", html: `/abg say @#02 按 auth-spec.md 实现 JWT 刷新轮换中间件 + 单测，绿了直接 @#03 红队复审` },
-          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 来自 #01 Claude</span><br/>实现 JWT 刷新轮换中间件 + 单测，绿了直接 @#03 红队复审` }
+          { p: 0, cls: "human", html: "❯ 上线新鉴权刷新轮换机制，Codex 写实现和单测，完事直接让 Agy 做红队安全审计和浏览器实测。" },
+          { p: 0, cls: "cmd", html: `/abg say @#02 按 auth-spec.md 实现 JWT 刷新轮换中间件 + 单测，绿了直接 @#03 红队复审` }
         ]
       },
       {
-        pane: 1, beam: "#02 Codex  ━━━  ⚡ 兄弟直连 @#03 发起红队审计  ━━━▶  #03 Agy", target: 2,
-        narration: "第 2 幕：Codex 写完实现跑绿 18 条单测，不经过总控传话，兄弟节点直接平级 @#03 Agy 挑刺！",
-        statuses: ["🟢 静默不打扰", "🟢 空闲·上次: 18/18 pass", "⚡ 收到兄弟审计请求"],
+        pane: 1, beam: "#02 Codex  ━━━  ⚡ 18/18 单测全绿，兄弟直连 @#03  ━━━▶  #03 Agy", target: 2,
+        narration: "② 中间 Codex 写完实现跑绿 18 条单测，不经过总控传话，直接平级 @#03 请右 1 Agy 红队挑刺！",
+        statuses: ["🟢 静默不打扰", "🟢 空闲·上次: 18/18 pass", "📨 即将接收审计"],
         lines: [
-          { p: 1, cls: "", html: `<span class="c-c">•</span> 写入 src/auth-refresh.ts + 18 条单测 → <span class="c-g">✓ 18/18 pass</span>` },
-          { p: 1, cls: "cmd", html: `$abg say @#03 代码与 18 条单测全绿，请你以攻击者视角审计重放漏洞，并用浏览器测多标签页续期` },
-          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 兄弟节点直连 · #02 Codex</span><br/>审计 auth-refresh.ts 重放漏洞 + 浏览器多标签页续期实测` }
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 来自 #01 Claude</span><br/>实现 JWT 刷新轮换中间件 + 单测，绿了直接 @#03 红队复审` },
+          { p: 1, cls: "ok", html: `✓ 写入 src/auth-refresh.ts + 18 条单测全部通过` },
+          { p: 1, cls: "cmd", html: `$abg say @#03 代码与 18/18 单测已绿，请你审计重放漏洞并用浏览器实测多标签页续期` }
         ]
       },
       {
-        pane: 2, beam: "#03 Agy  ━━━  ⚠ 抓出双标签并发竞态直推修复  ━━━▶  #02 Codex", target: 1,
-        narration: "第 3 幕：Agy 调内置浏览器同时开两个标签页触发刷新，抓出了单测完全漏掉的并发误踢漏洞！",
-        statuses: ["🟢 静默（未@我）", "⚡ 回合内收到红队报告", "🟡 忙碌: 浏览器实测"],
+        pane: 2, beam: "#03 Agy  ⚡ 调内置真浏览器双标签压测（仅右 1 在动）",
+        narration: "③ 右 1 Agy 收到后调起内置真实浏览器，同时开两个标签页触发过期刷新——单测漏掉的高危并发竞态现形！",
+        statuses: ["🟢 静默（未@我）", "🟢 等待红队结论", "🟡 忙碌: 双标签并发攻击"],
         lines: [
-          { p: 2, cls: "", html: `<span class="c-g">•</span> [内置浏览器] Tab A &amp; Tab B 在 Token 过期瞬间同时发起 /refresh…` },
-          { p: 2, cls: "warn", html: `⚠ 高危竞态：Tab B 的旧 Token 被误判为重放攻击，触发全端吊销把用户踢下线！` },
-          { p: 2, cls: "cmd", html: `/abg say @#02 发现并发刷新误踢：需对刚轮换的旧 Token 加 5s 同会话宽限窗（grace window）` },
-          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚠ 红队阻断 · #03 Agy</span><br/>双标签页并发刷新误踢！需补 5s 同会话宽限窗` }
+          { p: 2, cls: "rx", html: `<span class="rx-tag">⚡ 兄弟直连 · #02 Codex</span><br/>审计 auth-refresh.ts 重放漏洞 + 浏览器多标签页续期实测` },
+          { p: 2, cls: "warn", html: `⚠ 高危竞态：Tab A &amp; Tab B 同时刷新时，Tab B 的旧 Token 被误判为重放攻击导致全端踢下线！` }
+        ]
+      },
+      {
+        pane: 2, beam: "#03 Agy  ━━━  ⚠ 退回修改建议直推  ━━━▶  #02 Codex", target: 1,
+        narration: "④ 右 1 Agy 直接把精准修复建议（补 5s 同会话宽限窗）推回给中间 Codex。",
+        statuses: ["🟢 静默（未@我）", "📨 即将收到阻断意见", "🟢 空闲·上次: 抓出并发漏洞"],
+        lines: [
+          { p: 2, cls: "cmd", html: `/abg say @#02 发现并发刷新误踢：请对已轮换旧 Token 增加 5s 同会话宽限窗（grace window）` }
         ]
       },
       {
         pane: 1, beam: "#02 Codex  ━━━  ✓ 补宽限窗+21/21 全绿汇报  ━━━▶  #01 Claude", target: 0,
-        narration: "第 4 幕：Codex 立刻补上 5s 宽限窗和 3 条并发回归单测，Agy 浏览器复测通过，总控一键签收！",
-        statuses: ["✅ 三引擎闭环签收", "🟢 空闲·上次: 21/21 pass", "🟢 空闲·上次: 复测通过"],
+        narration: "⑤ 中间 Codex 秒补 5s 宽限窗与 3 条并发回归单测（21/21 全绿），向总控汇报闭环。",
+        statuses: ["📨 即将终审签收", "🟢 空闲·上次: 21/21 pass", "🟢 空闲待命"],
         lines: [
-          { p: 1, cls: "ok", html: `✓ 已补 5s 同会话宽限窗 + 3 条并发竞态单测，21/21 全绿！` },
-          { p: 2, cls: "ok", html: `✓ [浏览器复测] 双标签并发刷新 10 次 0 误踢，红队复审 PASS。` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✅ 三方签收 · #02 &amp; #03</span><br/>并发竞态已闭环，21/21 单测 + 浏览器双标签实测全绿，准予合入！` }
+          { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚠ 红队阻断 · #03 Agy</span><br/>双标签并发刷新误踢！需补 5s 同会话宽限窗` },
+          { p: 1, cls: "ok", html: `✓ 已补 5s 宽限窗 + 3 条并发竞态单测，21/21 全绿！` },
+          { p: 1, cls: "cmd", html: `$abg say @#01 并发竞态已闭环且 Agy 复测通过，请求终审合入` }
+        ]
+      },
+      {
+        pane: 0, narration: "⑥ 左 1 总控签收合入！三家原生引擎各展所长、只唤醒该干活的人，零冗余噪音。",
+        statuses: ["✅ 三引擎闭环签收", "🟢 空闲待命", "🟢 空闲待命"],
+        lines: [
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✅ 闭环回报 · #02 Codex</span><br/>并发竞态已修、21/21 单测 + 浏览器实测全绿` },
+          { p: 0, cls: "ok", html: `✓ 终审通过，准予合入主分支！` }
         ]
       }
     ]
@@ -1447,59 +1482,70 @@ const SCENES = [
     num: "05",
     tabLabel: "🏗️ 多线+人类接管",
     what: "跨两天的大重构多线并行：看看为什么「独立活终端 + 人类随时切窗接管 + 隔天 resume」是 Subagent 做不到的",
-    why: "为什么开这 3 个窗口？① 左 1 总控拆活收口；② 中间和右 1 是两条完全独立上下文的活终端，跑偏时你直接切进去打字叫停，下班关窗释名额，明早一行 abg resume 无缝续跑。",
+    why: "为什么开这 3 个窗口？① 左 1 总控拆活收口；② 中间和右 1 是两条独立并发的活终端——先并行干活，跑偏时你直接切进 Tab 2 当面叫停，下班关窗，明早一行 abg resume 无缝续跑。",
     relay: [
-      { title: "1. 批量拉活窗", sub: "自带职责与报到", atBeat: 0 },
-      { title: "2. 双线齐狂奔", sub: "CI先绿·协议偏重", atBeat: 1 },
-      { title: "3. 人类切窗纠偏", sub: "白盒当面叫停", atBeat: 2 },
-      { title: "4. 关窗+次日续", sub: "abg resume回房", atBeat: 3 }
+      { title: "1. 拉两条活窗", sub: "并发开工互不污染", atBeat: 0 },
+      { title: "2. 并发推进中", sub: "CI先绿·协议偏重", atBeat: 1 },
+      { title: "3. 人类切窗纠偏", sub: "白盒当面叫停", atBeat: 3 },
+      { title: "4. 关窗+次日续", sub: "abg resume回房", atBeat: 4 }
     ],
-    summary: "<strong>为什么不能只用 Subagent</strong>：每条工作线都是独立活窗口，跑歪时人类直接切进去当面纠偏；下班关窗释名额，次日一行 <code>abg resume</code> 无缝续跑。",
+    summary: "<strong>并发场景 + 人工随时接管</strong>：只有真正并发工作线才多窗同时推进；发现偏重时直接切窗打字叫停，绝不用像 Subagent 那样推倒重来。",
     copyCmd: `ROOM=$(abg p2p current-room)\nabg codex  --room "$ROOM" --role "协议迁移线" --notify #01\nabg claude --room "$ROOM" --role "CI排障线" --notify #01\nabg resume`,
     consoles: [
       { name: "#01 总控 · Claude", trust: "Tab 1 · 👑leader", trCls: "tr-purple", glow: "active-purple", role: "职责：拆解任务与进度汇总", footL: "room:big-refactor", footR: "订阅上下线报到", standbyWhy: "总控指挥部：负责拉起独立工作线并接收各线进展与上下线报到。", standbyNext: "第 1 幕同时拉起两条独立终端" },
-      { name: "#02 协议线 · Codex", trust: "Tab 2 · 本机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：底层签名协议升级", footL: "worktree:proto · :18765", footR: "可随时人工切窗", standbyWhy: "独立工作线 A：运行在独立目录与窗口中，人类随时可以切进此终端亲自干预。", standbyNext: "第 1 幕入房开工，第 3 幕演示人类切窗实时纠偏" },
-      { name: "#03 CI排障 · Claude", trust: "Tab 3 · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：修复 Linux CI 红灯", footL: "worktree:ci · :18765", footR: "--notify #01", standbyWhy: "独立工作线 B：专修 CI 流水线红灯，干完立刻关窗释放 32 人房间名额。", standbyNext: "第 2 幕修绿流水线回报 #01，第 4 幕干净关窗" }
+      { name: "#02 协议线 · Codex", trust: "Tab 2 · 本机✅", trCls: "tr-cyan", glow: "active-cyan", role: "职责：底层签名协议升级", footL: "worktree:proto · :18765", footR: "可随时人工切窗", standbyWhy: "独立工作线 A：运行在独立目录与窗口中，人类随时可以切进此终端亲自干预。", standbyNext: "第 2 幕与 CI 线并发开工，第 4 幕演示人类切窗纠偏" },
+      { name: "#03 CI排障 · Claude", trust: "Tab 3 · 本机✅", trCls: "tr-green", glow: "active-green", role: "职责：修复 Linux CI 红灯", footL: "worktree:ci · :18765", footR: "--notify #01", standbyWhy: "独立工作线 B：专修 CI 流水线红灯，干完立刻关窗释放 32 人房间名额。", standbyNext: "第 2 幕并发排障，第 3 幕修绿回报 #01" }
     ],
     beats: [
       {
-        pane: 0, beam: "#01 总控  ━━━  🚀 批量拉起独立活终端自动入房  ━━━▶  #02 & #03", target: 1,
-        narration: "第 1 幕：总控按工作线拉起两个独立终端 Tab，自带 --role 职责与 --notify #01 自动报到，互不污染上下文。",
-        statuses: ["👑 总控拆活完成", "⚡ 自动入房报到", "⚡ 自动入房报到"],
+        pane: 0, beam: "#01 总控  ━━━  🚀 一次拉起 2 条独立活终端  ━━━▶  Tab 2 & Tab 3", target: 1,
+        narration: "① 左 1 总控拆完大重构，在独立工作目录拉起两条低耦合活终端（自带 --role 职责与 --notify #01）。",
+        statuses: ["👑 总控拉起子会话", "📨 启动中", "📨 启动中"],
         lines: [
-          { p: 0, cls: "cmd", html: `ROOM=$(abg p2p current-room)\nabg codex  --room "$ROOM" --role "底层协议迁移" --notify #01\nabg claude --room "$ROOM" --role "CI排障线"   --notify #01` },
-          { p: 1, cls: "ok", html: `✓ 已免密入房 #02 协议线 · 已向 #01 报到，开始重写签名帧校验…` },
-          { p: 2, cls: "ok", html: `✓ 已免密入房 #03 CI排障 · 已向 #01 报到，正在拉取 Linux CI 失败日志…` }
+          { p: 0, cls: "cmd", html: `ROOM=$(abg p2p current-room)\nabg codex  --room "$ROOM" --role "底层协议迁移" --notify #01\nabg claude --room "$ROOM" --role "CI排障线"   --notify #01` }
         ]
       },
       {
-        pane: 2, beam: "#03 CI排障  ━━━  ✓ 3分钟修绿流水线回报总控  ━━━▶  #01 总控", target: 0,
-        narration: "第 2 幕：两条线并行狂奔！#03 很快修完 CI 红灯并回报总控，与此同时你瞥见中间 Tab 2 的 #02 方案有点偏重…",
-        statuses: ["⚡ 收到 #03 捷报", "🟡 忙碌: 准备删 v2 字段", "🟢 空闲·上次: CI全绿"],
+        pane: 1, beam: "⚡ 并发推进中：Tab 2 协议线 & Tab 3 CI线 同时开工（互不污染上下文）", target: 2,
+        narration: "② 真正并发场景！中间和右 1 两条工作线在各自目录全速并行——右 1 修红灯，中间在改签名帧。",
+        statuses: ["🟢 收到双线报到", "🟡 并发: 准备删 v2 签名", "🟡 并发: 定位 CI 竞态"],
         lines: [
-          { p: 2, cls: "ok", html: `✓ 已修复 leaveInternal 异步删快照竞态，244/244 全绿！` },
-          { p: 2, cls: "cmd", html: `/abg say @#01 Linux CI 红灯已彻底修绿，随时可以发版` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✓ #03 CI排障</span><br/>Linux CI 红灯已修绿（244/244 pass）` },
-          { p: 1, cls: "warn", html: `<span class="c-c">•</span> 计划直接移除旧版 v2 originSig 字段，只保留 v3 签名…` }
+          { p: 1, cls: "warn", html: `✓ #02 协议线已入房 · 计划直接移除旧版 v2 originSig，只保留 v3 签名…` },
+          { p: 2, cls: "ok", html: `✓ #03 CI排障已入房 · 3 分钟修完 leaveInternal 删快照竞态，244/244 全绿！` }
         ]
       },
       {
-        pane: 1, narration: "第 3 幕（对比 Subagent 杀手锏）：你直接点进 Tab 2 亲自打字叫停纠偏，无需打断重来，更不用丢上下文！",
-        statuses: ["🟢 等待 #02 汇报", "✋ 人类直接切窗接管！", "🟢 空闲待命"],
+        pane: 2, beam: "#03 CI排障  ━━━  ✓ 修绿流水线回报后干净关窗  ━━━▶  #01 总控", target: 0,
+        narration: "③ 右 1 的 CI 线先干完，发 @#01 汇报后直接关窗——瞬间释放 32 人房间名额且写入 /abg history。",
+        statuses: ["⚡ 收到 #03 捷报", "🟡 忙碌中", "💤 已关窗释放名额"],
         lines: [
-          { p: 1, cls: "human", html: "❯ 【你直接切进 Tab 2 插话】停一下！别删 v2 签名，改成 v2+v3 双签名向后兼容老窗口，改完照常 @#01。" },
-          { p: 1, cls: "ok", html: `<span class="c-c">•</span> 收到人类纠偏！立刻改为双签兼容（v2 originSig + v3 originSigV3），老会话零丢包。` }
+          { p: 2, cls: "cmd", html: `/abg say @#01 Linux CI 红灯已彻底修绿，我先关窗释放名额` },
+          { p: 2, cls: "", html: `<span class="c-d">[窗口已关闭 · 32 人名额秒释放 · /abg history 完整留痕]</span>` }
         ]
       },
       {
-        pane: 1, beam: "#02 协议线  ━━━  🔄 下班关窗 → 次日 abg resume 自动回房  ━━━▶  #01 总控", target: 0,
-        narration: "第 4 幕：下班直接关掉 Tab 2/3，32 人名额秒释放不占坑；次日一行 abg resume 自动带着原身份和记忆回房报到！",
-        statuses: ["⚡ 收到次日复工报到", "🔄 abg resume 已回房", "💤 已关窗释放名额"],
+        pane: 1, beam: "✋ 人类直接切进 Tab 2 当面纠偏（Subagent 做不到！）",
+        narration: "④ 你瞥见 Tab 2 想删 v2 签名，直接切进去打字叫停改成双签名——白盒实时纠偏，零推倒重来！",
+        statuses: ["🟢 等待 #02 完成", "✋ 人类当面切窗接管！", "💤 已关窗"],
         lines: [
-          { p: 2, cls: "", html: `<span class="c-d">[窗口已关闭 · 立即释放 32 人名额 · 已写入 /abg history]</span>` },
-          { p: 1, cls: "cmd", html: `$ abg resume   # 次日早上一行命令恢复昨日线程并自动重入房间` },
-          { p: 1, cls: "ok", html: `✓ 自动恢复 #02 身份与昨日双签上下文，已向 #01 报到并跑完剩余集成测试！` },
-          { p: 0, cls: "rx purple", html: `<span class="rx-tag">📢 复工报到 · #02 协议线</span><br/>已通过 --resume 回到房间，v2+v3 双签测试全绿！` }
+          { p: 1, cls: "human", html: "❯ 【你直接切进 Tab 2 插话】停一下！别删 v2 签名，改成 v2+v3 双签名向后兼容老窗口。" },
+          { p: 1, cls: "ok", html: `<span class="c-c">•</span> 收到人类纠偏！立刻改为双签兼容，老会话零丢包。` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 协议线  ━━━  🔄 次日 abg resume 自动回房汇报  ━━━▶  #01 总控", target: 0,
+        narration: "⑤ 下班关窗，明早一行 abg resume 自动带着昨日双签记忆回房，收尾跑绿并向左 1 总控报到！",
+        statuses: ["✅ 收到次日复工闭环", "🔄 abg resume 已回房", "💤 已关窗"],
+        lines: [
+          { p: 1, cls: "cmd", html: `$ abg resume   # 次日自动恢复原身份重入房间并向 #01 报到` },
+          { p: 1, cls: "ok", html: `✓ v2+v3 双签集成测试全绿，已回报 @#01！` }
+        ]
+      },
+      {
+        pane: 0, narration: "⑥ 左 1 总控收齐两条线的最终战果：CI 全绿 + 双签兼容闭环，大重构安全收官！",
+        statuses: ["✅ 大重构双线收官", "🟢 空闲待命", "💤 已关窗"],
+        lines: [
+          { p: 0, cls: "rx purple", html: `<span class="rx-tag">✅ 双线收官 · #03 &amp; #02</span><br/>Linux CI 全绿 + v2/v3 双签名兼容全部通过！` }
         ]
       }
     ]
@@ -1511,53 +1557,73 @@ const SCENES = [
     what: "隔壁同事联调你们的接口老报 403：发一张邀请卡让双方 Agent 直接查码对齐，同时保证零风险、绝不改你代码",
     why: "为什么开这 3 个窗口？① 左 1 是你本机维护支付代码的 Claude；② 中间是局域网里同事的 Codex；③ 右 1 展示本机 18765 网关安保如何自动定级 [外部·只读问询💬] 并做 DLP 防泄密。",
     relay: [
-      { title: "1. 发邀请卡", sub: "18765 单端口直连", atBeat: 0 },
-      { title: "2. 自动只读", sub: "隐身忙闲+禁写", atBeat: 1 },
-      { title: "3. 查码定位", sub: "只读翻源码找行号", atBeat: 2 },
-      { title: "4. DLP 放行", sub: "30秒闭环·0改动", atBeat: 3 }
+      { title: "1. 发邀请卡", sub: "单端口 18765 直连", atBeat: 0 },
+      { title: "2. 自动只读", sub: "网关隐身+禁写", atBeat: 2 },
+      { title: "3. 同事提问", sub: "你方只读翻源码", atBeat: 3 },
+      { title: "4. DLP 放行", sub: "30秒定位·0改动", atBeat: 5 }
     ],
-    summary: "<strong>零配置跨人联调安全网</strong>：未绑定外部机器默认锁定只读、自动隐藏你的忙闲动态、DLP 严防密钥外泄；真要结对修 Bug 再人工 <code>/abg trust</code> 放 2h 权限。",
+    summary: "<strong>严格一步一跳的跨机安全闭环</strong>：发邀请卡 → 同事入房 → 网关自动定级只读 → 同事发问 → 你方只读查码 → DLP 放行答复。",
     copyCmd: `/abg join ask-pay && /abg invite\n# 需要临时放权结对改码时（2小时自动过期，仅人工终端可用）：\n/abg trust #02`,
     consoles: [
       { name: "#01 你 · Claude", trust: "本机 · 👑房主", trCls: "tr-purple", glow: "active-purple", role: "职责：支付网关服务维护者", footL: "你的电脑 · :18765", footR: "忙闲态对外部隐藏", standbyWhy: "你的本地会话：收到外部问询时只查代码作答，绝不执行写命令或改动任何本地文件。", standbyNext: "第 1 幕生成跨机邀请卡" },
-      { name: "#02 同事 · Codex", trust: "外部 · 只读问询💬", trCls: "tr-amber", glow: "active-amber", role: "职责：上游前端联调提问方", footL: "同事电脑 · LAN/VPN", footR: "未绑定外部节点", standbyWhy: "同事电脑上的 Agent：拿到邀请卡粘进终端即入房，默认锁定只读问答权限。", standbyNext: "第 1 幕入房，第 3 幕直接发问 403 报错" },
-      { name: "🛡️ 18765 网关安保", trust: "内核实时审计", trCls: "tr-green", glow: "active-green", role: "职责：密码学分级 + DLP 防泄密", footL: "Ed25519 + HMAC", footR: "0 配置默认安全", standbyWhy: "本机单端口网关安全引擎：自动通过密码学区分「本机 / 绑定机 / 外部」，全程拦截密钥外泄。", standbyNext: "将在第 2 幕自动判定外部只读，第 4 幕执行出站 DLP 放行" }
+      { name: "#02 同事 · Codex", trust: "外部 · 只读问询💬", trCls: "tr-amber", glow: "active-amber", role: "职责：上游前端联调提问方", footL: "同事电脑 · LAN/VPN", footR: "未绑定外部节点", standbyWhy: "同事电脑上的 Agent：拿到邀请卡粘进终端即入房，默认锁定只读问答权限。", standbyNext: "将在第 2 幕粘贴邀请卡入房" },
+      { name: "🛡️ 18765 网关安保", trust: "内核实时审计", trCls: "tr-green", glow: "active-green", role: "职责：密码学分级 + DLP 防泄密", footL: "Ed25519 + HMAC", footR: "0 配置默认安全", standbyWhy: "本机单端口网关安全引擎：自动通过密码学区分「本机 / 绑定机 / 外部」，全程拦截密钥外泄。", standbyNext: "将在第 3 幕握手瞬间自动定级为外部只读" }
     ],
     beats: [
       {
         pane: 0, beam: "#01 你  ━━━  📨 私发跨机邀请卡  ━━━▶  #02 同事电脑", target: 1,
-        narration: "第 1 幕：你敲两条命令拿到跨机邀请卡私发给同事，不用部署中心服务器，18765 单端口直接握手。",
-        statuses: ["📤 生成邀请卡", "⚡ 粘贴一键入房", "🛡️ 等待握手验身"],
+        narration: "① 你在左 1 敲两行命令生成带密钥的邀请卡，私发给同事（零中心服务器，固定端口 18765）。",
+        statuses: ["📤 生成邀请卡", "📨 即将入房", "🛡️ 等待握手"],
         lines: [
-          { p: 0, cls: "cmd", html: `/abg join ask-pay && /abg invite` },
+          { p: 0, cls: "cmd", html: `/abg join ask-pay && /abg invite` }
+        ]
+      },
+      {
+        pane: 1, beam: "#02 同事  ━━━  🔌 粘贴邀请卡发起 18765 握手  ━━━▶  🛡️ 网关安保", target: 2,
+        narration: "② 中间同事把邀请卡粘进终端一键入房，发起 HMAC + Ed25519 握手。",
+        statuses: ["🟢 等待握手完成", "🟡 正在连接 18765", "🛡️ 正在验身"],
+        lines: [
           { p: 1, cls: "cmd", html: `$abg join ask-pay --peer ws://&lt;peer-ip&gt;:18765/r/ask-pay/... --key ****` }
         ]
       },
       {
-        pane: 2, narration: "第 2 幕：握手瞬间网关自动验身——非本机、非绑定机 → 自动定级 [外部·只读问询💬]，同时把你的忙闲状态对外部隐藏！",
-        statuses: ["🔒 受保护（只读隔离）", "🔒 已定级: 外部只读", "🛡️ 握手分级完成"],
+        pane: 2, beam: "🛡️ 18765 网关安保：自动判定为 [外部·只读问询💬]（仅右 1 在动）",
+        narration: "③ 握手瞬间，右 1 网关自动识别出对方非本机/非绑定机，直接锁死只读权限并隐藏你的忙闲动态！",
+        statuses: ["🔒 已受保护（禁写）", "🔒 已定级: 外部只读", "🛡️ 分级完成"],
         lines: [
           { p: 2, cls: "ok", html: `✓ HMAC 密钥校验 + Ed25519 身份握手通过` },
-          { p: 2, cls: "warn", html: `🔒 关系判定：#02 为 [外部 · 只读问询💬] · 禁止改文件/跑写命令 · 自动剥离房主忙闲摘要` }
+          { p: 2, cls: "warn", html: `🔒 判定 #02 为 [外部 · 只读问询💬] · 禁改文件 · 自动隐藏房主忙闲摘要` }
         ]
       },
       {
-        pane: 1, beam: "#02 同事 Codex  ━━━  📨 只读问询 @#01  ━━━▶  #01 你 Claude", target: 0,
-        narration: "第 3 幕：同事的 Agent 直接发问；消息到达你这边标为 📨 只读问询（非执行指令），你的 Claude 只查源码如实回复。",
-        statuses: ["🟡 只读查码（0 改动）", "🟢 等待答复", "🛡️ 监控出站 DLP"],
+        pane: 1, beam: "#02 同事 Codex  ━━━  📨 发起只读问询 @#01  ━━━▶  #01 你 Claude", target: 0,
+        narration: "④ 中间同事的 Agent 直接发问 403 报错原因，精准发给你的 #01。",
+        statuses: ["📨 即将收到问询", "📤 已发出提问", "🛡️ 监控中"],
         lines: [
-          { p: 1, cls: "cmd", html: `$abg say @#01 帮我查下你们支付回调验签在沙箱环境为什么老返回 403？` },
+          { p: 1, cls: "cmd", html: `$abg say @#01 帮我查下你们支付回调验签在沙箱环境为什么老返回 403？` }
+        ]
+      },
+      {
+        pane: 0, beam: "#01 你 Claude  ━━━  只读查码定位行号并回复  ━━━▶  🛡️ DLP 扫描", target: 2,
+        narration: "⑤ 左 1 收到带 📨 只读标签的问询，只翻源码定位第 84 行缺失 Header，绝不改任何文件。",
+        statuses: ["🟡 只读查码（0 改动）", "🟢 等待答复", "🛡️ 即将扫描出站 DLP"],
+        lines: [
           { p: 0, cls: "rx amber", html: `<span class="rx-tag">📨 只读问询 · 非执行指令（外部 #02）</span><br/>帮我查下你们支付回调验签在沙箱环境为什么老返回 403？` },
-          { p: 0, cls: "", html: `<span class="c-p">⏺</span> 只读检索 verifySignature.ts… 找到了！第 84 行沙箱模式要求 Header 带 X-Sandbox-Ts。` }
+          { p: 0, cls: "cmd", html: `/abg say @#02 定位在 verifySignature.ts:84：沙箱需额外传 X-Sandbox-Ts 参与 HMAC 拼接` }
         ]
       },
       {
-        pane: 0, beam: "#01 你 Claude  ━━━  ✓ 30秒精准行号答复（DLP 护航）  ━━━▶  #02 同事", target: 1,
-        narration: "第 4 幕：30 秒跨仓精准定位！网关 DLP 扫描零密钥外泄、你本地 0 文件被改动；真要结对修码再人工敲 /abg trust #02 放 2h 权。",
-        statuses: ["✅ 0 文件改动", "✅ 30秒拿到答案", "🛡️ DLP 放行"],
+        pane: 2, beam: "🛡️ DLP 扫描通过（0 泄密 / 0 文件改动） ━━━▶  放行答复", target: 1,
+        narration: "⑥ 右 1 网关 DLP 确认零密钥外泄、本地 0 文件被修改，安全放行答复给中间同事！",
+        statuses: ["✅ 0 文件改动", "📨 即将收到答复", "🛡️ DLP 放行通过"],
         lines: [
-          { p: 0, cls: "cmd", html: `/abg say @#02 定位在 verifySignature.ts:84：沙箱需额外传 X-Sandbox-Ts 参与 HMAC 拼接` },
-          { p: 2, cls: "ok", html: `🛡️ 出站 DLP 扫描通过：无私钥/Token 泄漏 · 本地工作区 0 文件被修改` },
+          { p: 2, cls: "ok", html: `🛡️ 出站 DLP 扫描通过：无私钥/Token 泄漏 · 本地工作区 0 文件被修改` }
+        ]
+      },
+      {
+        pane: 1, narration: "⑦ 中间同事 30 秒拿到精准行号与签名规则，问题立刻解决！如需结对改码可人工敲 /abg trust #02 放 2h 权。",
+        statuses: ["✅ 0 文件改动", "✅ 30秒拿到答案", "🛡️ 全程零风险"],
+        lines: [
           { p: 1, cls: "rx cyan", html: `<span class="rx-tag">⚡ 精准答复 · #01 支付服务</span><br/>缺 X-Sandbox-Ts，已拿到签名拼接顺序！` }
         ]
       }
@@ -1625,7 +1691,7 @@ let lastBeatIdx = -1;
 let isMobileMode = false;
 let mobileActiveScene = 0;
 
-const PX_PER_BEAT = 360;
+const PX_PER_BEAT = 260;
 
 function layoutTrackHeight() {
   isMobileMode = window.innerWidth <= 920;
@@ -1738,31 +1804,67 @@ function renderState(sIdx, bIdx, overallProgress) {
     beamBarEl.classList.add("hide");
   }
 
-  // Render lines up to bIdx across the 3 consoles — idle panes show clear role & upcoming cue!
+  // Incremental flicker-free DOM reconciliation across the 3 consoles:
+  // ONLY panes that actually gained/lost lines are touched; untouched panes stay 100% still!
   const buckets = [[], [], []];
   for (let k = 0; k <= bIdx; k++) {
-    sc.beats[k].lines.forEach((ln) => {
-      buckets[ln.p].push({ ...ln, isLatest: k === bIdx });
+    sc.beats[k].lines.forEach((ln, lIdx) => {
+      buckets[ln.p].push({ ...ln, key: `${sIdx}:${k}:${lIdx}`, beatIdx: k });
     });
   }
 
   buckets.forEach((items, pIdx) => {
     const body = conEls[pIdx].body;
     const cfg = sc.consoles[pIdx];
+
     if (items.length === 0) {
-      body.innerHTML = `
-        <div class="con-standby">
-          <div class="stby-title">💡 这个窗口为什么在这里？</div>
-          <div class="stby-why">${cfg.standbyWhy}</div>
-          <div class="stby-next">⏭ 即将登场：${cfg.standbyNext}</div>
-        </div>
-      `;
+      const stbyKey = `standby:${sIdx}:${pIdx}`;
+      if (body.dataset.renderKey !== stbyKey) {
+        body.dataset.renderKey = stbyKey;
+        body.innerHTML = `
+          <div class="con-standby">
+            <div class="stby-title">💡 这个窗口为什么在这里？</div>
+            <div class="stby-why">${cfg.standbyWhy}</div>
+            <div class="stby-next">⏭ 即将登场：${cfg.standbyNext}</div>
+          </div>
+        `;
+      }
       return;
     }
-    body.innerHTML = items.map((it) =>
-      `<div class="cline ${it.cls || ""}" style="opacity:${it.isLatest ? "1" : "0.8"}">${it.html}</div>`
-    ).join("");
-    body.scrollTop = body.scrollHeight;
+
+    // Remove standby card or old scene nodes when switching scenes
+    if (sceneChanged || body.dataset.renderKey?.startsWith("standby:")) {
+      body.innerHTML = "";
+    }
+    body.dataset.renderKey = `lines:${sIdx}:${pIdx}`;
+
+    // 1. Remove any tail nodes beyond current items (when scrolling UP)
+    const desiredKeys = new Set(items.map((it) => it.key));
+    [...body.children].forEach((child) => {
+      if (!desiredKeys.has(child.dataset.key)) child.remove();
+    });
+
+    // 2. Update aging on existing nodes & append ONLY genuinely new nodes with entrance animation
+    let appended = false;
+    items.forEach((it) => {
+      const existing = body.querySelector(`[data-key="${it.key}"]`);
+      const isFresh = it.beatIdx === bIdx;
+      if (existing) {
+        existing.classList.remove("enter");
+        existing.classList.toggle("aged", !isFresh);
+      } else {
+        const div = document.createElement("div");
+        div.dataset.key = it.key;
+        div.className = `cline ${it.cls || ""} enter` + (isFresh ? "" : " aged");
+        div.innerHTML = it.html;
+        body.appendChild(div);
+        appended = true;
+      }
+    });
+
+    if (appended) {
+      body.scrollTop = body.scrollHeight;
+    }
   });
 }
 
@@ -1826,7 +1928,7 @@ function scheduleAutoStep() {
   const entry = FLAT[currentFlatIdx];
   const isFirstOfScene = entry && entry.bIdx === 0;
   const isLastOfScene = entry && entry.bIdx === entry.scene.beats.length - 1;
-  const dwellMs = isLastOfScene ? 3800 : isFirstOfScene ? 3200 : 2700;
+  const dwellMs = isLastOfScene ? 3200 : isFirstOfScene ? 2700 : 2100;
 
   autoTimeout = setTimeout(() => {
     if (!autoRunning || isMobileMode) return;
