@@ -517,6 +517,7 @@ export class P2PGatewayServer {
       portRouter: this.router,
       snapshotKey: sessionKey,
       snapshotDir: this.snapshotDir,
+      gatewayRuntimeRoot: this.runtimeRoot,
       localIndexDir: this.opts.localIndexDir,
       enableLocalIndex: this.opts.enableLocalIndex,
       log: (m) => this.log(`[${sessionKey}] ${m}`),

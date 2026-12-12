@@ -1393,22 +1393,25 @@ function p2pRuntimeRoot() {
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
   return `/tmp/abg-p2p-${uid}`;
 }
-function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()) {
-  const dir = runtimeRoot;
+function readSecretFile(file) {
+  if (!existsSync2(file))
+    return null;
+  try {
+    const val = readFileSync2(file, "utf-8").trim();
+    return val.length >= 32 ? val : null;
+  } catch {
+    return null;
+  }
+}
+function writeSecretFileAtomic(dir, file, secret) {
   mkdirSync3(dir, { recursive: true, mode: 448 });
   try {
     chmodSync(dir, 448);
   } catch {}
-  const file = join2(dir, "local-machine-secret");
   for (let attempt = 0;attempt < 3; attempt++) {
-    if (existsSync2(file)) {
-      try {
-        const val = readFileSync2(file, "utf-8").trim();
-        if (val.length >= 32)
-          return val;
-      } catch {}
-    }
-    const secret = randomBytes2(32).toString("hex");
+    const existing = readSecretFile(file);
+    if (existing)
+      return existing;
     try {
       const fd = openSync2(file, "wx", 384);
       try {
@@ -1424,10 +1427,64 @@ function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()) {
       if (err?.code === "EEXIST")
         continue;
       writeFileSync2(file, secret, { encoding: "utf-8", mode: 384 });
+      try {
+        chmodSync(file, 384);
+      } catch {}
       return secret;
     }
   }
-  return readFileSync2(file, "utf-8").trim();
+  return readSecretFile(file) ?? secret;
+}
+function resolvePersistentSecretDir(opts) {
+  if (typeof opts === "object" && opts?.stateDir)
+    return opts.stateDir;
+  const override = process.env.AGENTBRIDGE_P2P_MACHINE_DIR?.trim();
+  if (override)
+    return override;
+  return StateDirResolver.platformBaseDir();
+}
+function resolveLegacyRuntimeRoot(opts) {
+  if (typeof opts === "string" && opts.trim())
+    return opts.trim();
+  if (typeof opts === "object" && opts?.runtimeRoot)
+    return opts.runtimeRoot;
+  return p2pRuntimeRoot();
+}
+function localMachineSecretPath(dir = resolvePersistentSecretDir()) {
+  return join2(dir, "local-machine-secret");
+}
+function legacyLocalMachineSecretPath(runtimeRoot = p2pRuntimeRoot()) {
+  return join2(runtimeRoot, "local-machine-secret");
+}
+function ensureLocalMachineSecret(opts) {
+  const persistentDir = resolvePersistentSecretDir(opts);
+  const persistentFile = localMachineSecretPath(persistentDir);
+  const legacyRoot = resolveLegacyRuntimeRoot(opts);
+  const legacyFile = legacyLocalMachineSecretPath(legacyRoot);
+  const existingPersistent = readSecretFile(persistentFile);
+  if (existingPersistent)
+    return existingPersistent;
+  const existingLegacy = legacyFile !== persistentFile ? readSecretFile(legacyFile) : null;
+  const candidate = existingLegacy ?? randomBytes2(32).toString("hex");
+  try {
+    return writeSecretFileAtomic(persistentDir, persistentFile, candidate);
+  } catch {
+    return writeSecretFileAtomic(legacyRoot, legacyFile, candidate);
+  }
+}
+function readLocalMachineSecretCandidates(opts) {
+  const out = [];
+  const persistentFile = localMachineSecretPath(resolvePersistentSecretDir(opts));
+  const legacyFile = legacyLocalMachineSecretPath(resolveLegacyRuntimeRoot(opts));
+  const p = readSecretFile(persistentFile);
+  if (p)
+    out.push(p);
+  if (legacyFile !== persistentFile) {
+    const l = readSecretFile(legacyFile);
+    if (l && !out.includes(l))
+      out.push(l);
+  }
+  return out;
 }
 function splitPeerIdList(raw, out, flagName) {
   const items = raw.split(",").map((s) => sanitizeInline(s, 120)).filter(Boolean);
@@ -1590,6 +1647,7 @@ function parseJoinCliArgs(args) {
 }
 var MAX_POLICY_PEERS = 32, VALID_AUTH_MODES, ALLOWED_POLICY_KEYS;
 var init_mode_grant = __esm(() => {
+  init_state_dir();
   init_protocol();
   init_session_policy();
   VALID_AUTH_MODES = new Set([
@@ -3738,10 +3796,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.1", "0.0.0-source"),
-    commit: defineString("7710028", "source"),
+    commit: defineString("c5abdab", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("b1654311c833", "source")
+    codeHash: defineString("1bae3aa3ae95", "source")
   });
 });
 
@@ -4996,7 +5054,9 @@ var init_p2p_room_node = __esm(() => {
     verifiedLocalPeers = new Set;
     verifiedPeerMachineKeys = new Map;
     machineIdentity;
+    explicitLocalMachineSecret;
     localMachineSecret;
+    seenLocalMachineSecrets = new Set;
     handshakedDisplayNames = new Map;
     sessionToken;
     lastControlActivityAt = Date.now();
@@ -5036,11 +5096,17 @@ var init_p2p_room_node = __esm(() => {
       this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
       this.offlinePeerTtlMs = opts.offlinePeerTtlMs ?? DEFAULT_OFFLINE_PEER_TTL_MS;
       this.windowOpen = opts.windowOpen ?? true;
-      this.localMachineSecret = opts.localMachineSecret !== undefined ? opts.localMachineSecret : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
+      this.explicitLocalMachineSecret = opts.localMachineSecret !== undefined;
+      this.localMachineSecret = this.explicitLocalMachineSecret ? opts.localMachineSecret : ensureLocalMachineSecret({
+        stateDir: opts.machineDir,
+        runtimeRoot: opts.gatewayRuntimeRoot
+      });
+      if (this.localMachineSecret)
+        this.seenLocalMachineSecrets.add(this.localMachineSecret);
       let resolvedMachineId = null;
       if (opts.machineIdentity) {
         resolvedMachineId = opts.machineIdentity;
-      } else {
+      } else if (!this.explicitLocalMachineSecret || opts.machineDir !== undefined) {
         try {
           resolvedMachineId = ensureMachineIdentity(opts.machineDir);
         } catch {
@@ -5150,16 +5216,103 @@ var init_p2p_room_node = __esm(() => {
       }
       const isConnected = this.links.has(resolved);
       const hasPinnedPub = this.peerPublicKeys.has(resolved);
-      if (!isConnected || !hasPinnedPub && !this.verifiedLocalPeers.has(resolved)) {
+      if (!isConnected || !hasPinnedPub && !this.isVerifiedSameMachinePeer(resolved)) {
         throw new Error(`\u62D2\u7EDD\u9884\u4FE1\u4EFB\u300C${query}\u300D\uFF1A\u4EC5\u5141\u8BB8\u5BF9\u5F53\u524D\u5728\u7EBF\u4E14\u5DF2\u5B8C\u6210\u76F4\u8FDE\u63E1\u624B\u7684\u6210\u5458\u63D0\u7EA7\uFF08\u9632\u6B62\u88AB\u4ED6\u4EBA\u62A2\u6CE8\u540C\u540D peerId \u5192\u5145\uFF09\u3002${this.describeMissingTarget(query)}`);
       }
       return resolved;
+    }
+    getCurrentLocalMachineSecret() {
+      if (this.explicitLocalMachineSecret)
+        return this.localMachineSecret;
+      const candidates = readLocalMachineSecretCandidates({
+        stateDir: this.opts.machineDir,
+        runtimeRoot: this.opts.gatewayRuntimeRoot
+      });
+      if (candidates[0]) {
+        this.localMachineSecret = candidates[0];
+        this.seenLocalMachineSecrets.add(candidates[0]);
+      }
+      return this.localMachineSecret;
+    }
+    verifyPeerLocalProof(params) {
+      if (typeof params.presentedProof !== "string" || !params.presentedProof)
+        return false;
+      const checkWith = (secret) => {
+        if (!secret)
+          return false;
+        const expected = computeLocalMachineProof({
+          localSecret: secret,
+          role: params.role,
+          roomId: params.roomId,
+          clientNonce: params.clientNonce,
+          serverNonce: params.serverNonce,
+          peerId: params.peerId
+        });
+        return verifyHandshakeProof(expected, params.presentedProof);
+      };
+      if (checkWith(this.localMachineSecret))
+        return true;
+      if (this.explicitLocalMachineSecret)
+        return false;
+      const diskCandidates = readLocalMachineSecretCandidates({
+        stateDir: this.opts.machineDir,
+        runtimeRoot: this.opts.gatewayRuntimeRoot
+      });
+      for (const candidate of diskCandidates) {
+        if (candidate !== this.localMachineSecret && checkWith(candidate)) {
+          if (diskCandidates[0]) {
+            this.localMachineSecret = diskCandidates[0];
+            this.seenLocalMachineSecrets.add(diskCandidates[0]);
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+    isVerifiedSameMachinePeer(peerId) {
+      if (this.verifiedLocalPeers.has(peerId))
+        return true;
+      const peerMachinePub = this.verifiedPeerMachineKeys.get(peerId);
+      if (!peerMachinePub || !this.machineIdentity)
+        return false;
+      const activeSelfPub = this.getActiveSelfMachinePublicKey();
+      return Boolean(activeSelfPub && peerMachinePub === activeSelfPub);
+    }
+    getActiveSelfMachinePublicKey() {
+      if (!this.machineIdentity)
+        return null;
+      if (this.opts.machineIdentity)
+        return this.machineIdentity.publicKey;
+      try {
+        const latest = ensureMachineIdentity(this.opts.machineDir);
+        return latest.publicKey;
+      } catch {
+        return this.machineIdentity.publicKey;
+      }
+    }
+    collectSensitiveDlpSecrets() {
+      const out = new Set(this.seenLocalMachineSecrets);
+      if (this.localMachineSecret)
+        out.add(this.localMachineSecret);
+      if (!this.explicitLocalMachineSecret) {
+        for (const s of readLocalMachineSecretCandidates({
+          stateDir: this.opts.machineDir,
+          runtimeRoot: this.opts.gatewayRuntimeRoot
+        })) {
+          out.add(s);
+        }
+      }
+      if (this.machineIdentity?.privateKey)
+        out.add(this.machineIdentity.privateKey);
+      if (this.identity?.privateKey)
+        out.add(this.identity.privateKey);
+      return [...out].filter((s) => typeof s === "string" && s.length >= 16);
     }
     sanitizeRoleText(raw) {
       const cleaned = typeof raw === "string" ? sanitizeInline(raw, 80) : "";
       if (!cleaned)
         return;
-      const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter((s) => typeof s === "string" && s.length >= 16);
+      const sensitive = this.collectSensitiveDlpSecrets();
       if (sensitive.some((s) => cleaned.includes(s)) || /PRIVATE KEY/i.test(cleaned)) {
         throw new Error("\u26D4 \u5B89\u5168\u62E6\u622A\uFF1A\u804C\u8D23\u63CF\u8FF0\u5305\u542B\u654F\u611F\u5BC6\u94A5\uFF0C\u5DF2\u62D2\u7EDD\u8BBE\u7F6E");
       }
@@ -5188,7 +5341,7 @@ var init_p2p_room_node = __esm(() => {
       if (!this.active || !this.selfPeer)
         return null;
       const rawSummary = typeof summary === "string" ? sanitizeInline(summary, 60) : "";
-      const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter((s) => typeof s === "string" && s.length >= 16);
+      const sensitive = this.collectSensitiveDlpSecrets();
       const hasBlockedSecret = Boolean(rawSummary) && (sensitive.some((s) => rawSummary.includes(s)) || /PRIVATE KEY/i.test(rawSummary));
       const prev = this.selfPeer.activity;
       const safeSummary = hasBlockedSecret ? undefined : rawSummary ? rawSummary : prev?.summary;
@@ -5213,7 +5366,7 @@ var init_p2p_room_node = __esm(() => {
       return next;
     }
     isPeerActivityVisibleTo(targetPeerId) {
-      if (this.verifiedLocalPeers.has(targetPeerId))
+      if (this.isVerifiedSameMachinePeer(targetPeerId))
         return true;
       const machinePub = this.verifiedPeerMachineKeys.get(targetPeerId);
       return Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
@@ -6305,8 +6458,9 @@ var init_p2p_room_node = __esm(() => {
           serverNonce,
           peerId: this.selfPeer.peerId
         }) : undefined;
-        const serverLocalProof = this.localMachineSecret ? computeLocalMachineProof({
-          localSecret: this.localMachineSecret,
+        const currentLocalSecret = this.getCurrentLocalMachineSecret();
+        const serverLocalProof = currentLocalSecret ? computeLocalMachineProof({
+          localSecret: currentLocalSecret,
           role: "server",
           roomId: this.roomId,
           clientNonce: frame.clientNonce,
@@ -6389,20 +6543,15 @@ var init_p2p_room_node = __esm(() => {
           }
           this.peerPublicKeys.set(sess.data.peer.peerId, presentedPub);
         }
-        if (this.localMachineSecret && typeof frame.clientLocalProof === "string" && frame.clientLocalProof) {
-          const expectedLocal = computeLocalMachineProof({
-            localSecret: this.localMachineSecret,
-            role: "client",
-            roomId: this.roomId,
-            clientNonce: sess.data.clientNonce,
-            serverNonce: sess.data.serverNonce,
-            peerId: sess.data.peer.peerId
-          });
-          if (verifyHandshakeProof(expectedLocal, frame.clientLocalProof)) {
-            this.verifiedLocalPeers.add(sess.data.peer.peerId);
-          } else {
-            this.verifiedLocalPeers.delete(sess.data.peer.peerId);
-          }
+        if (this.verifyPeerLocalProof({
+          presentedProof: frame.clientLocalProof,
+          role: "client",
+          roomId: this.roomId,
+          clientNonce: sess.data.clientNonce,
+          serverNonce: sess.data.serverNonce,
+          peerId: sess.data.peer.peerId
+        })) {
+          this.verifiedLocalPeers.add(sess.data.peer.peerId);
         } else {
           this.verifiedLocalPeers.delete(sess.data.peer.peerId);
         }
@@ -6677,20 +6826,15 @@ var init_p2p_room_node = __esm(() => {
               }
               this.peerPublicKeys.set(serverPeer.peerId, presentedServerPub);
             }
-            if (this.localMachineSecret && typeof frame.serverLocalProof === "string" && frame.serverLocalProof) {
-              const expectedServerLocal = computeLocalMachineProof({
-                localSecret: this.localMachineSecret,
-                role: "server",
-                roomId,
-                clientNonce,
-                serverNonce: frame.serverNonce,
-                peerId: serverPeer.peerId
-              });
-              if (verifyHandshakeProof(expectedServerLocal, frame.serverLocalProof)) {
-                this.verifiedLocalPeers.add(serverPeer.peerId);
-              } else {
-                this.verifiedLocalPeers.delete(serverPeer.peerId);
-              }
+            if (this.verifyPeerLocalProof({
+              presentedProof: frame.serverLocalProof,
+              role: "server",
+              roomId,
+              clientNonce,
+              serverNonce: frame.serverNonce,
+              peerId: serverPeer.peerId
+            })) {
+              this.verifiedLocalPeers.add(serverPeer.peerId);
             } else {
               this.verifiedLocalPeers.delete(serverPeer.peerId);
             }
@@ -6725,8 +6869,9 @@ var init_p2p_room_node = __esm(() => {
               serverNonce: frame.serverNonce,
               peerId: selfPeer.peerId
             }) : undefined;
-            const clientLocalProof = this.localMachineSecret ? computeLocalMachineProof({
-              localSecret: this.localMachineSecret,
+            const currentLocalSecret = this.getCurrentLocalMachineSecret();
+            const clientLocalProof = currentLocalSecret ? computeLocalMachineProof({
+              localSecret: currentLocalSecret,
               role: "client",
               roomId,
               clientNonce,
@@ -6846,8 +6991,8 @@ var init_p2p_room_node = __esm(() => {
       }
       if (!wasKnown && !wasReconnecting && !wasOffline) {
         this.emit("peerJoined", peer);
-        const isLocal = this.verifiedLocalPeers.has(peer.peerId);
-        const machinePub = this.verifiedPeerMachineKeys.get(peer.peerId);
+        const isLocal = this.isVerifiedSameMachinePeer(peer.peerId);
+        const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(peer.peerId) : undefined;
         const isPaired = Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
         if (!isLocal && !isPaired && this.roomId) {
           const modeInfo = peer.modeTag ? `\uFF0C\u6A21\u5F0F\uFF1A${sanitizeInline(peer.modeTag, 40)}` : "";
@@ -6898,7 +7043,7 @@ var init_p2p_room_node = __esm(() => {
       let selfPeer = this.selfPeer;
       if (!selfPeer)
         return;
-      const allowLoopbackGossip = this.opts.bindHost === "127.0.0.1" || Boolean(sourcePeerId && this.verifiedLocalPeers.has(sourcePeerId));
+      const allowLoopbackGossip = this.opts.bindHost === "127.0.0.1" || Boolean(sourcePeerId && this.isVerifiedSameMachinePeer(sourcePeerId));
       let changed = false;
       const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
       for (const raw of boundedPeers) {
@@ -7124,8 +7269,8 @@ var init_p2p_room_node = __esm(() => {
         originCryptographicallyVerified = true;
       }
       const allowExecutionTrust = originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
-      const isVerifiedLocal = allowExecutionTrust && this.verifiedLocalPeers.has(payload.originPeerId);
-      const originMachinePub = allowExecutionTrust ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
+      const isVerifiedLocal = allowExecutionTrust && this.isVerifiedSameMachinePeer(payload.originPeerId);
+      const originMachinePub = allowExecutionTrust && !isVerifiedLocal ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
       const isPairedMachine = Boolean(originMachinePub && isTrustedMachinePublicKey(originMachinePub, this.opts.machineDir));
       if (effectivePayload.kind === "system") {
         const isDirectOrigin = payload.originPeerId === ingressPeerId;
@@ -7305,14 +7450,8 @@ var init_p2p_room_node = __esm(() => {
           info: `\u6D88\u606F\u8FC7\u957F\uFF08${text.length} \u5B57\u7B26\uFF0C\u4E0A\u9650 ${MAX_MESSAGE_CHARS}\uFF09`
         };
       }
-      const sensitiveSecrets = [];
-      if (this.localMachineSecret)
-        sensitiveSecrets.push(this.localMachineSecret);
-      if (this.machineIdentity?.privateKey)
-        sensitiveSecrets.push(this.machineIdentity.privateKey);
-      if (this.identity?.privateKey)
-        sensitiveSecrets.push(this.identity.privateKey);
-      if (sensitiveSecrets.some((s) => s.length >= 16 && text.includes(s)) || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) {
+      const sensitiveSecrets = this.collectSensitiveDlpSecrets();
+      if (sensitiveSecrets.some((s) => text.includes(s)) || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) {
         return {
           ok: false,
           deliveredPeers: 0,
@@ -7577,7 +7716,7 @@ var init_p2p_room_node = __esm(() => {
         return { ok: false, action: "rejected", info: "\u4E0D\u80FD\u8E22\u81EA\u5DF1\uFF0C\u9000\u51FA\u8BF7\u7528 /abg leave" };
       }
       const targetPeer = this.knownPeers.get(targetPeerId);
-      const isTargetLocal = Boolean(opts.localOverride || this.verifiedLocalPeers.has(targetPeerId));
+      const isTargetLocal = Boolean(opts.localOverride || this.isVerifiedSameMachinePeer(targetPeerId));
       const targetName = targetPeer?.displayName ?? targetPeerId;
       const reason = typeof opts.reason === "string" && opts.reason.trim() ? sanitizeInline(opts.reason, 120) : undefined;
       if (!targetPeer && !opts.localOverride) {
@@ -7676,7 +7815,7 @@ var init_p2p_room_node = __esm(() => {
         return;
       if (frame.targetPeerId !== this.selfPeer.peerId)
         return;
-      if (!this.verifiedLocalPeers.has(fromPeerId)) {
+      if (!this.isVerifiedSameMachinePeer(fromPeerId)) {
         this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
         return;
       }
@@ -7987,7 +8126,7 @@ var init_p2p_room_node = __esm(() => {
       const watched = new Set(this.policy.getWatchedPeers());
       const peers = this.listKnownPeers().map((p) => {
         const isSelf = p.peerId === this.selfPeer?.peerId;
-        const isLocal = isSelf || this.verifiedLocalPeers.has(p.peerId);
+        const isLocal = isSelf || this.isVerifiedSameMachinePeer(p.peerId);
         const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(p.peerId) : undefined;
         const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
         const isPaired = Boolean(pairedEntry);
@@ -8446,6 +8585,7 @@ class P2PGatewayServer {
       portRouter: this.router,
       snapshotKey: sessionKey,
       snapshotDir: this.snapshotDir,
+      gatewayRuntimeRoot: this.runtimeRoot,
       localIndexDir: this.opts.localIndexDir,
       enableLocalIndex: this.opts.enableLocalIndex,
       log: (m) => this.log(`[${sessionKey}] ${m}`)

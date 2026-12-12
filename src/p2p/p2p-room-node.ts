@@ -80,7 +80,7 @@ import {
   unregisterGatewayProxyRoute,
 } from "./gateway-client";
 import { isAllowedWsUpgrade, wsOriginRejectedResponse } from "../ws-origin-guard";
-import { ensureLocalMachineSecret } from "./mode-grant";
+import { ensureLocalMachineSecret, readLocalMachineSecretCandidates } from "./mode-grant";
 import {
   ensureMachineIdentity,
   isTrustedMachinePublicKey,
@@ -363,10 +363,14 @@ export class P2PRoomNode extends EventEmitter {
   private readonly verifiedLocalPeers = new Set<string>();
   /** PeerIds whose machine Ed25519 signature was cryptographically verified during direct handshake (`peerId -> machinePublicKey`). */
   private readonly verifiedPeerMachineKeys = new Map<string, string>();
-  /** Persistent Ed25519 machine identity for cross-machine pairing (`machine-identity.json`). */
+  /** Persistent Ed25519 machine identity for cross-machine pairing & same-machine self-match (`machine-identity.json`). */
   private readonly machineIdentity: MachineIdentity | null;
-  /** Ephemeral per-machine 0600 secret under `/tmp/abg-p2p-<uid>/local-machine-secret`. */
-  private readonly localMachineSecret: string;
+  /** Whether `opts.localMachineSecret` was explicitly pinned (e.g. unit tests simulating remote machines). */
+  private readonly explicitLocalMachineSecret: boolean;
+  /** Persistent per-machine 0600 secret (`StateDirResolver.platformBaseDir()/local-machine-secret`, refreshed on disk mismatch). */
+  private localMachineSecret: string;
+  /** Historical local machine secrets ever observed by this node (retained strictly for DLP blocking, never logged). */
+  private readonly seenLocalMachineSecrets = new Set<string>();
   /** Display names authenticated during direct handshake (never overwritten by unverified peer_list gossip). */
   private readonly handshakedDisplayNames = new Map<string, string>();
   /** Optional per-session isolated gateway control token (persisted in snapshot). */
@@ -436,14 +440,18 @@ export class P2PRoomNode extends EventEmitter {
     this.allCooldownMs = opts.allCooldownMs ?? DEFAULT_ALL_COOLDOWN_MS;
     this.offlinePeerTtlMs = opts.offlinePeerTtlMs ?? DEFAULT_OFFLINE_PEER_TTL_MS;
     this.windowOpen = opts.windowOpen ?? true;
-    this.localMachineSecret =
-      opts.localMachineSecret !== undefined
-        ? opts.localMachineSecret
-        : ensureLocalMachineSecret(opts.gatewayRuntimeRoot);
+    this.explicitLocalMachineSecret = opts.localMachineSecret !== undefined;
+    this.localMachineSecret = this.explicitLocalMachineSecret
+      ? opts.localMachineSecret!
+      : ensureLocalMachineSecret({
+          stateDir: opts.machineDir,
+          runtimeRoot: opts.gatewayRuntimeRoot,
+        });
+    if (this.localMachineSecret) this.seenLocalMachineSecrets.add(this.localMachineSecret);
     let resolvedMachineId: MachineIdentity | null = null;
     if (opts.machineIdentity) {
       resolvedMachineId = opts.machineIdentity;
-    } else {
+    } else if (!this.explicitLocalMachineSecret || opts.machineDir !== undefined) {
       try {
         resolvedMachineId = ensureMachineIdentity(opts.machineDir);
       } catch {
@@ -588,7 +596,7 @@ export class P2PRoomNode extends EventEmitter {
     }
     const isConnected = this.links.has(resolved);
     const hasPinnedPub = this.peerPublicKeys.has(resolved);
-    if (!isConnected || (!hasPinnedPub && !this.verifiedLocalPeers.has(resolved))) {
+    if (!isConnected || (!hasPinnedPub && !this.isVerifiedSameMachinePeer(resolved))) {
       throw new Error(
         `拒绝预信任「${query}」：仅允许对当前在线且已完成直连握手的成员提级（防止被他人抢注同名 peerId 冒充）。${this.describeMissingTarget(query)}`,
       );
@@ -596,12 +604,118 @@ export class P2PRoomNode extends EventEmitter {
     return resolved;
   }
 
+  /**
+   * Return the current local machine secret for signing outbound `localProof` frames.
+   * For disk-backed nodes, prefers the latest persistent secret on disk so long-lived
+   * sessions automatically stay in sync if the file was migrated or recreated.
+   */
+  private getCurrentLocalMachineSecret(): string {
+    if (this.explicitLocalMachineSecret) return this.localMachineSecret;
+    const candidates = readLocalMachineSecretCandidates({
+      stateDir: this.opts.machineDir,
+      runtimeRoot: this.opts.gatewayRuntimeRoot,
+    });
+    if (candidates[0]) {
+      this.localMachineSecret = candidates[0];
+      this.seenLocalMachineSecrets.add(candidates[0]);
+    }
+    return this.localMachineSecret;
+  }
+
+  /**
+   * Verify an incoming `localProof` HMAC against our cached secret, and (for disk-backed
+   * nodes) dynamically re-read the persistent and legacy `/tmp` secret files on mismatch so
+   * long-lived sessions survive `/tmp` cleanup or secret migration without restart.
+   */
+  private verifyPeerLocalProof(params: {
+    presentedProof: string | undefined;
+    role: "server" | "client";
+    roomId: string;
+    clientNonce: string;
+    serverNonce: string;
+    peerId: string;
+  }): boolean {
+    if (typeof params.presentedProof !== "string" || !params.presentedProof) return false;
+    const checkWith = (secret: string): boolean => {
+      if (!secret) return false;
+      const expected = computeLocalMachineProof({
+        localSecret: secret,
+        role: params.role,
+        roomId: params.roomId,
+        clientNonce: params.clientNonce,
+        serverNonce: params.serverNonce,
+        peerId: params.peerId,
+      });
+      return verifyHandshakeProof(expected, params.presentedProof!);
+    };
+    if (checkWith(this.localMachineSecret)) return true;
+    if (this.explicitLocalMachineSecret) return false;
+    const diskCandidates = readLocalMachineSecretCandidates({
+      stateDir: this.opts.machineDir,
+      runtimeRoot: this.opts.gatewayRuntimeRoot,
+    });
+    for (const candidate of diskCandidates) {
+      if (candidate !== this.localMachineSecret && checkWith(candidate)) {
+        // Refresh cached secret to the primary on-disk secret (persistent first)
+        if (diskCandidates[0]) {
+          this.localMachineSecret = diskCandidates[0];
+          this.seenLocalMachineSecrets.add(diskCandidates[0]);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Whether `peerId` is cryptographically verified as running on THIS machine under THIS OS user:
+   * - Direct `localProof` HMAC match (with 0600 `local-machine-secret`), OR
+   * - Direct `machineProof` Ed25519 signature whose verified public key equals our own
+   *   persistent `machine-identity.json` public key (`0600`, same OS user).
+   * Respects `abg machine rotate`: once this machine's on-disk `machine-identity.json` is rotated,
+   * the old key is no longer treated as current self-machine identity!
+   */
+  private isVerifiedSameMachinePeer(peerId: string): boolean {
+    if (this.verifiedLocalPeers.has(peerId)) return true;
+    const peerMachinePub = this.verifiedPeerMachineKeys.get(peerId);
+    if (!peerMachinePub || !this.machineIdentity) return false;
+    const activeSelfPub = this.getActiveSelfMachinePublicKey();
+    return Boolean(activeSelfPub && peerMachinePub === activeSelfPub);
+  }
+
+  private getActiveSelfMachinePublicKey(): string | null {
+    if (!this.machineIdentity) return null;
+    if (this.opts.machineIdentity) return this.machineIdentity.publicKey;
+    try {
+      const latest = ensureMachineIdentity(this.opts.machineDir);
+      // If `abg machine rotate` replaced our on-disk keypair, only the rotated key is current.
+      return latest.publicKey;
+    } catch {
+      return this.machineIdentity.publicKey;
+    }
+  }
+
+  /** Collect all live & previously observed sensitive local secrets for DLP blocking (never log or transmit). */
+  private collectSensitiveDlpSecrets(): string[] {
+    const out = new Set<string>(this.seenLocalMachineSecrets);
+    if (this.localMachineSecret) out.add(this.localMachineSecret);
+    if (!this.explicitLocalMachineSecret) {
+      for (const s of readLocalMachineSecretCandidates({
+        stateDir: this.opts.machineDir,
+        runtimeRoot: this.opts.gatewayRuntimeRoot,
+      })) {
+        out.add(s);
+      }
+    }
+    if (this.machineIdentity?.privateKey) out.add(this.machineIdentity.privateKey);
+    if (this.identity?.privateKey) out.add(this.identity.privateKey);
+    return [...out].filter((s) => typeof s === "string" && s.length >= 16);
+  }
+
   private sanitizeRoleText(raw?: string | null): string | undefined {
     const cleaned = typeof raw === "string" ? sanitizeInline(raw, 80) : "";
     if (!cleaned) return undefined;
-    const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter(
-      (s): s is string => typeof s === "string" && s.length >= 16,
-    );
+    const sensitive = this.collectSensitiveDlpSecrets();
     if (sensitive.some((s) => cleaned.includes(s)) || /PRIVATE KEY/i.test(cleaned)) {
       throw new Error("⛔ 安全拦截：职责描述包含敏感密钥，已拒绝设置");
     }
@@ -636,9 +750,7 @@ export class P2PRoomNode extends EventEmitter {
     if (!this.active || !this.selfPeer) return null;
     const rawSummary = typeof summary === "string" ? sanitizeInline(summary, 60) : "";
     // DLP guard on activity summary: never broadcast private keys or local secrets
-    const sensitive = [this.localMachineSecret, this.machineIdentity?.privateKey, this.identity?.privateKey].filter(
-      (s): s is string => typeof s === "string" && s.length >= 16,
-    );
+    const sensitive = this.collectSensitiveDlpSecrets();
     const hasBlockedSecret =
       Boolean(rawSummary) &&
       (sensitive.some((s) => rawSummary.includes(s)) || /PRIVATE KEY/i.test(rawSummary));
@@ -673,7 +785,7 @@ export class P2PRoomNode extends EventEmitter {
 
   /** Whether `targetPeerId` is verified same-machine or a paired remote machine (allowed to view live activity). */
   private isPeerActivityVisibleTo(targetPeerId: string): boolean {
-    if (this.verifiedLocalPeers.has(targetPeerId)) return true;
+    if (this.isVerifiedSameMachinePeer(targetPeerId)) return true;
     const machinePub = this.verifiedPeerMachineKeys.get(targetPeerId);
     return Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
   }
@@ -1995,9 +2107,10 @@ export class P2PRoomNode extends EventEmitter {
           })
         : undefined;
 
-      const serverLocalProof = this.localMachineSecret
+      const currentLocalSecret = this.getCurrentLocalMachineSecret();
+      const serverLocalProof = currentLocalSecret
         ? computeLocalMachineProof({
-            localSecret: this.localMachineSecret,
+            localSecret: currentLocalSecret,
             role: "server",
             roomId: this.roomId,
             clientNonce: frame.clientNonce,
@@ -2095,21 +2208,18 @@ export class P2PRoomNode extends EventEmitter {
         this.peerPublicKeys.set(sess.data.peer.peerId, presentedPub);
       }
 
-      // Verify same-machine localProof (strictly cryptographic HMAC with 0600 /tmp secret, never IP-based!)
-      if (this.localMachineSecret && typeof frame.clientLocalProof === "string" && frame.clientLocalProof) {
-        const expectedLocal = computeLocalMachineProof({
-          localSecret: this.localMachineSecret,
+      // Verify same-machine localProof (strictly cryptographic HMAC with 0600 local-machine-secret, never IP-based!)
+      if (
+        this.verifyPeerLocalProof({
+          presentedProof: frame.clientLocalProof,
           role: "client",
           roomId: this.roomId,
           clientNonce: sess.data.clientNonce,
           serverNonce: sess.data.serverNonce,
           peerId: sess.data.peer.peerId,
-        });
-        if (verifyHandshakeProof(expectedLocal, frame.clientLocalProof)) {
-          this.verifiedLocalPeers.add(sess.data.peer.peerId);
-        } else {
-          this.verifiedLocalPeers.delete(sess.data.peer.peerId);
-        }
+        })
+      ) {
+        this.verifiedLocalPeers.add(sess.data.peer.peerId);
       } else {
         this.verifiedLocalPeers.delete(sess.data.peer.peerId);
       }
@@ -2440,21 +2550,18 @@ export class P2PRoomNode extends EventEmitter {
             this.peerPublicKeys.set(serverPeer.peerId, presentedServerPub);
           }
 
-          // Verify server same-machine localProof (strictly cryptographic HMAC with 0600 /tmp secret)
-          if (this.localMachineSecret && typeof frame.serverLocalProof === "string" && frame.serverLocalProof) {
-            const expectedServerLocal = computeLocalMachineProof({
-              localSecret: this.localMachineSecret,
+          // Verify server same-machine localProof (strictly cryptographic HMAC with 0600 local-machine-secret)
+          if (
+            this.verifyPeerLocalProof({
+              presentedProof: frame.serverLocalProof,
               role: "server",
               roomId,
               clientNonce,
               serverNonce: frame.serverNonce,
               peerId: serverPeer.peerId,
-            });
-            if (verifyHandshakeProof(expectedServerLocal, frame.serverLocalProof)) {
-              this.verifiedLocalPeers.add(serverPeer.peerId);
-            } else {
-              this.verifiedLocalPeers.delete(serverPeer.peerId);
-            }
+            })
+          ) {
+            this.verifiedLocalPeers.add(serverPeer.peerId);
           } else {
             this.verifiedLocalPeers.delete(serverPeer.peerId);
           }
@@ -2502,9 +2609,10 @@ export class P2PRoomNode extends EventEmitter {
                 peerId: selfPeer.peerId,
               })
             : undefined;
-          const clientLocalProof = this.localMachineSecret
+          const currentLocalSecret = this.getCurrentLocalMachineSecret();
+          const clientLocalProof = currentLocalSecret
             ? computeLocalMachineProof({
-                localSecret: this.localMachineSecret,
+                localSecret: currentLocalSecret,
                 role: "client",
                 roomId,
                 clientNonce,
@@ -2648,8 +2756,8 @@ export class P2PRoomNode extends EventEmitter {
       this.emit("peerJoined", peer);
       // Security visibility: when an unpaired external guest establishes a direct connection,
       // generate a LOCAL canonical system notice (never trusting arbitrary remote wire `kind: "system"` text!).
-      const isLocal = this.verifiedLocalPeers.has(peer.peerId);
-      const machinePub = this.verifiedPeerMachineKeys.get(peer.peerId);
+      const isLocal = this.isVerifiedSameMachinePeer(peer.peerId);
+      const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(peer.peerId) : undefined;
       const isPaired = Boolean(machinePub && isTrustedMachinePublicKey(machinePub, this.opts.machineDir));
       if (!isLocal && !isPaired && this.roomId) {
         const modeInfo = peer.modeTag ? `，模式：${sanitizeInline(peer.modeTag, 40)}` : "";
@@ -2710,7 +2818,7 @@ export class P2PRoomNode extends EventEmitter {
     // (or in explicit loopback-only test mode `bindHost === "127.0.0.1"`).
     const allowLoopbackGossip =
       this.opts.bindHost === "127.0.0.1" ||
-      Boolean(sourcePeerId && this.verifiedLocalPeers.has(sourcePeerId));
+      Boolean(sourcePeerId && this.isVerifiedSameMachinePeer(sourcePeerId));
     let changed = false;
     const boundedPeers = peers.slice(0, MAX_PEERS_PER_ROOM);
     for (const raw of boundedPeers) {
@@ -2988,11 +3096,12 @@ export class P2PRoomNode extends EventEmitter {
     const allowExecutionTrust =
       originCryptographicallyVerified || payload.originPeerId === ingressPeerId;
     // Security: local-machine trust checks ONLY the original author `originPeerId`
-    // (proven via direct `localProof` handshake + verified Ed25519 originSig / direct link),
+    // (proven via direct `localProof` or self-matching `machineProof` handshake + verified Ed25519 originSig / direct link),
     // NEVER the relaying node `ingressPeerId`!
     const isVerifiedLocal =
-      allowExecutionTrust && this.verifiedLocalPeers.has(payload.originPeerId);
-    const originMachinePub = allowExecutionTrust ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
+      allowExecutionTrust && this.isVerifiedSameMachinePeer(payload.originPeerId);
+    const originMachinePub =
+      allowExecutionTrust && !isVerifiedLocal ? this.verifiedPeerMachineKeys.get(payload.originPeerId) : undefined;
     const isPairedMachine = Boolean(
       originMachinePub && isTrustedMachinePublicKey(originMachinePub, this.opts.machineDir),
     );
@@ -3259,12 +3368,9 @@ export class P2PRoomNode extends EventEmitter {
       };
     }
     // DLP guard: NEVER allow this machine's local secret or Ed25519 private keys to be exfiltrated into any room message!
-    const sensitiveSecrets: string[] = [];
-    if (this.localMachineSecret) sensitiveSecrets.push(this.localMachineSecret);
-    if (this.machineIdentity?.privateKey) sensitiveSecrets.push(this.machineIdentity.privateKey);
-    if (this.identity?.privateKey) sensitiveSecrets.push(this.identity.privateKey);
+    const sensitiveSecrets = this.collectSensitiveDlpSecrets();
     if (
-      sensitiveSecrets.some((s) => s.length >= 16 && text.includes(s)) ||
+      sensitiveSecrets.some((s) => text.includes(s)) ||
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)
     ) {
       return {
@@ -3592,7 +3698,7 @@ export class P2PRoomNode extends EventEmitter {
       return { ok: false, action: "rejected", info: "不能踢自己，退出请用 /abg leave" };
     }
     const targetPeer = this.knownPeers.get(targetPeerId);
-    const isTargetLocal = Boolean(opts.localOverride || this.verifiedLocalPeers.has(targetPeerId));
+    const isTargetLocal = Boolean(opts.localOverride || this.isVerifiedSameMachinePeer(targetPeerId));
     const targetName = targetPeer?.displayName ?? targetPeerId;
     const reason = typeof opts.reason === "string" && opts.reason.trim() ? sanitizeInline(opts.reason, 120) : undefined;
 
@@ -3714,9 +3820,9 @@ export class P2PRoomNode extends EventEmitter {
     if (frame.targetPeerId !== this.selfPeer.peerId) return;
     // CRITICAL SECURITY BOUNDARY:
     // ONLY accept `peer_kick` from a cryptographically verified SAME-MACHINE peer
-    // (`verifiedLocalPeers` proved via 0600 `/tmp/abg-p2p-<uid>/local-machine-secret` during direct handshake)!
+    // (proved via 0600 `local-machine-secret` OR self-matching `machine-identity.json` Ed25519 signature during direct handshake)!
     // Remote machines can NEVER force-kick any local session — silently ignore & log!
-    if (!this.verifiedLocalPeers.has(fromPeerId)) {
+    if (!this.isVerifiedSameMachinePeer(fromPeerId)) {
       this.log(`ignored unauthorized remote peer_kick from ${fromPeerId}`);
       return;
     }
@@ -4080,7 +4186,7 @@ export class P2PRoomNode extends EventEmitter {
     const watched = new Set(this.policy.getWatchedPeers());
     const peers = this.listKnownPeers().map((p) => {
       const isSelf = p.peerId === this.selfPeer?.peerId;
-      const isLocal = isSelf || this.verifiedLocalPeers.has(p.peerId);
+      const isLocal = isSelf || this.isVerifiedSameMachinePeer(p.peerId);
       const machinePub = !isLocal ? this.verifiedPeerMachineKeys.get(p.peerId) : undefined;
       const pairedEntry = machinePub ? isTrustedMachinePublicKey(machinePub, this.opts.machineDir) : null;
       const isPaired = Boolean(pairedEntry);

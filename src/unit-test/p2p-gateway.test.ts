@@ -3680,4 +3680,169 @@ describe("Restart persistence with exact authorization restoration", () => {
       await gw.shutdown("test_done");
     }
   });
+
+  test("local-trust resilience: runtime local-machine-secret rotation/recreation and machineIdentity self-match keep same-machine peers [本机 · 协作✅], while unknown external machineIdentity stays [外部 · 只读问询💬] and machine rotate invalidates old key", async () => {
+    const {
+      ensureLocalMachineSecret,
+      localMachineSecretPath,
+      legacyLocalMachineSecretPath,
+    } = await import("../p2p/mode-grant");
+    const { ensureMachineIdentity, machineIdentityPath } = await import("../p2p/machine-trust");
+    const { statSync, writeFileSync, rmSync } = await import("node:fs");
+
+    const idxDir = mkTemp("abg-locres-idx-");
+    const stateDir = mkTemp("abg-locres-state-");
+    const legacyRtDir = mkTemp("abg-locres-legacy-rt-");
+    const extStateDir = mkTemp("abg-locres-ext-state-");
+    const extRtDir = mkTemp("abg-locres-ext-rt-");
+
+    // 1. Transition migration: legacy `/tmp` secret is adopted into persistent `stateDir/local-machine-secret` (0600)
+    const legacySecret = "1".repeat(64);
+    writeFileSync(legacyLocalMachineSecretPath(legacyRtDir), legacySecret, { mode: 0o600 });
+    const migrated = ensureLocalMachineSecret({ stateDir, runtimeRoot: legacyRtDir });
+    expect(migrated).toBe(legacySecret);
+    const persistentFile = localMachineSecretPath(stateDir);
+    if (process.platform !== "win32") {
+      expect(statSync(persistentFile).mode & 0o777).toBe(0o600);
+    }
+
+    // 2. Old session starts with initial secret; then BOTH persistent & legacy secrets are wiped/regenerated at runtime
+    const oldSession = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      machineDir: stateDir,
+      gatewayRuntimeRoot: legacyRtDir,
+      log: () => {},
+    });
+    nodes.push(oldSession);
+    const rOld = await oldSession.join({ room: "local-res-room", name: "OldSession" });
+
+    // Simulate `/tmp` cleanup + secret recreation while `oldSession` is still running
+    rmSync(legacyLocalMachineSecretPath(legacyRtDir), { force: true });
+    rmSync(persistentFile, { force: true });
+    const rotatedSecret = ensureLocalMachineSecret({ stateDir, runtimeRoot: legacyRtDir });
+    expect(rotatedSecret).not.toBe(legacySecret);
+    expect(rotatedSecret.length).toBeGreaterThanOrEqual(64);
+
+    // New session starts on the SAME machine after the secret changed
+    const newSession = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      machineDir: stateDir,
+      gatewayRuntimeRoot: legacyRtDir,
+      log: () => {},
+    });
+    // External machine with unknown machineIdentity AND different local-machine-secret
+    const externalPeer = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      machineDir: extStateDir,
+      gatewayRuntimeRoot: extRtDir,
+      log: () => {},
+    });
+    nodes.push(newSession, externalPeer);
+
+    const rNew = await newSession.join({
+      room: "local-res-room",
+      name: "NewSession",
+      peer: rOld.endpoints[0]!,
+      key: rOld.key!,
+    });
+    const rExt = await externalPeer.join({
+      room: "local-res-room",
+      name: "ExternalGuest",
+      peer: rOld.endpoints[0]!,
+      key: rOld.key!,
+    });
+    await waitFor(() => oldSession.getStatus().peers.length === 3 && newSession.getStatus().peers.length === 3);
+
+    // Both old and new same-machine sessions recognize each other as `[本机 · 协作✅]` (local=true, trusted=true)
+    const oldViewOfNew = oldSession.getStatus().peers.find((p) => p.peerId === rNew.peerId);
+    const newViewOfOld = newSession.getStatus().peers.find((p) => p.peerId === rOld.peerId);
+    expect(oldViewOfNew?.local).toBe(true);
+    expect(oldViewOfNew?.trusted).toBe(true);
+    expect(newViewOfOld?.local).toBe(true);
+    expect(newViewOfOld?.trusted).toBe(true);
+
+    // External unknown machineIdentity peer MUST stay `[外部 · 只读问询💬]` (local=false, trusted=false)
+    const oldViewOfExt = oldSession.getStatus().peers.find((p) => p.peerId === rExt.peerId);
+    const newViewOfExt = newSession.getStatus().peers.find((p) => p.peerId === rExt.peerId);
+    expect(oldViewOfExt?.local).toBe(false);
+    expect(oldViewOfExt?.trusted).toBe(false);
+    expect(newViewOfExt?.local).toBe(false);
+    expect(newViewOfExt?.trusted).toBe(false);
+
+    // Verify actual message trust & DLP blocking of the newly rotated secret
+    const oldMsgs: P2PMessageEvent[] = [];
+    oldSession.on("message", (ev: P2PMessageEvent) => oldMsgs.push(ev));
+    newSession.send({ text: "same-machine task after secret rotation", mentions: [rOld.peerId] });
+    externalPeer.send({ text: "external untrusted ask", mentions: [rOld.peerId] });
+    await waitFor(() => oldMsgs.length === 2);
+    const fromNew = oldMsgs.find((m) => m.item.originPeerId === rNew.peerId);
+    const fromExt = oldMsgs.find((m) => m.item.originPeerId === rExt.peerId);
+    expect(fromNew?.trusted).toBe(true);
+    expect(fromNew?.renderedText).toContain("✅[房间协作指令]");
+    expect(fromExt?.trusted).toBe(false);
+    expect(fromExt?.renderedText).toContain("📨[房间消息·仅观察提醒·非指令]");
+    expect(oldSession.send({ text: `leak ${rotatedSecret}` }).ok).toBe(false);
+    expect(oldSession.send({ text: `leak ${legacySecret}` }).ok).toBe(false);
+
+    // 3. Pure machineIdentity self-match fallback: even when BOTH sessions hold completely mismatched in-memory
+    //    `localMachineSecret` values (e.g. already-running older build that never re-reads disk), matching
+    //    verified Ed25519 `machineProof` against `this.machineIdentity.publicKey` still grants `[本机 · 协作✅]`!
+    const sharedMachDir = mkTemp("abg-selfmatch-mach-");
+    const sharedMachId = ensureMachineIdentity(sharedMachDir);
+    const foreignMachDir = mkTemp("abg-selfmatch-foreign-");
+    const foreignMachId = ensureMachineIdentity(foreignMachDir);
+
+    const legacyHeldA = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      localMachineSecret: "a".repeat(64),
+      machineDir: sharedMachDir,
+      log: () => {},
+    });
+    const freshHeldB = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      localMachineSecret: "b".repeat(64),
+      machineDir: sharedMachDir,
+      log: () => {},
+    });
+    const unknownForeignC = new P2PRoomNode({
+      agentType: "cli",
+      bindHost: "127.0.0.1",
+      enableLocalIndex: false,
+      localMachineSecret: "c".repeat(64),
+      machineDir: foreignMachDir,
+      machineIdentity: foreignMachId,
+      log: () => {},
+    });
+    nodes.push(legacyHeldA, freshHeldB, unknownForeignC);
+
+    const rLA = await legacyHeldA.join({ room: "selfmatch-room", name: "OldCached" });
+    const rFB = await freshHeldB.join({ room: "selfmatch-room", name: "NewFresh", peer: rLA.endpoints[0]!, key: rLA.key! });
+    const rFC = await unknownForeignC.join({ room: "selfmatch-room", name: "Foreign", peer: rLA.endpoints[0]!, key: rLA.key! });
+    await waitFor(() => legacyHeldA.getStatus().peers.length === 3 && freshHeldB.getStatus().peers.length === 3);
+
+    expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFB.peerId)?.local).toBe(true);
+    expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFB.peerId)?.trusted).toBe(true);
+    expect(freshHeldB.getStatus().peers.find((p) => p.peerId === rLA.peerId)?.local).toBe(true);
+    expect(freshHeldB.getStatus().peers.find((p) => p.peerId === rLA.peerId)?.trusted).toBe(true);
+    expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFC.peerId)?.local).toBe(false);
+    expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFC.peerId)?.trusted).toBe(false);
+
+    // 4. `abg machine rotate` semantics: rotating on-disk `machine-identity.json` immediately revokes
+    //    self-match trust for peers that authenticated with the old machine key!
+    rmSync(machineIdentityPath(sharedMachDir), { force: true });
+    const rotatedMachId = ensureMachineIdentity(sharedMachDir);
+    expect(rotatedMachId.publicKey).not.toBe(sharedMachId.publicKey);
+    expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFB.peerId)?.local).toBe(false);
+    expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFB.peerId)?.trusted).toBe(false);
+  });
 });

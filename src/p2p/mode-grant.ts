@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
+import { StateDirResolver } from "../state-dir";
 import { normalizeRoomName, sanitizeInline } from "./protocol";
 import {
   initialPolicyRequiresGrant,
@@ -50,31 +51,33 @@ export function p2pRuntimeRoot(): string {
   return `/tmp/abg-p2p-${uid}`;
 }
 
-/**
- * Return (creating atomically with O_EXCL | 0600 if absent) this OS user's ephemeral
- * per-machine secret under `/tmp/abg-p2p-<uid>/local-machine-secret`.
- * Stored strictly in `/tmp` (never `$HOME`) so it is never synced across machines via
- * iCloud/Dropbox/NFS and rotates cleanly on reboot.
- */
-export function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()): string {
-  const dir = runtimeRoot;
+export interface LocalMachineSecretOptions {
+  /** Persistent state directory for `local-machine-secret` (defaults to `StateDirResolver.platformBaseDir()`). */
+  stateDir?: string;
+  /** Legacy/ephemeral runtime root (`/tmp/abg-p2p-<uid>`) checked for seamless transition with older running sessions. */
+  runtimeRoot?: string;
+}
+
+function readSecretFile(file: string): string | null {
+  if (!existsSync(file)) return null;
+  try {
+    const val = readFileSync(file, "utf-8").trim();
+    return val.length >= 32 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSecretFileAtomic(dir: string, file: string, secret: string): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     chmodSync(dir, 0o700);
   } catch {
     /* ignore */
   }
-  const file = join(dir, "local-machine-secret");
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (existsSync(file)) {
-      try {
-        const val = readFileSync(file, "utf-8").trim();
-        if (val.length >= 32) return val;
-      } catch {
-        /* retry */
-      }
-    }
-    const secret = randomBytes(32).toString("hex");
+    const existing = readSecretFile(file);
+    if (existing) return existing;
     try {
       const fd = openSync(file, "wx", 0o600);
       try {
@@ -92,10 +95,90 @@ export function ensureLocalMachineSecret(runtimeRoot = p2pRuntimeRoot()): string
       if (err?.code === "EEXIST") continue;
       // Fallback for unusual filesystems: direct write
       writeFileSync(file, secret, { encoding: "utf-8", mode: 0o600 });
+      try {
+        chmodSync(file, 0o600);
+      } catch {
+        /* ignore */
+      }
       return secret;
     }
   }
-  return readFileSync(file, "utf-8").trim();
+  return readSecretFile(file) ?? secret;
+}
+
+function resolvePersistentSecretDir(opts?: string | LocalMachineSecretOptions): string {
+  if (typeof opts === "object" && opts?.stateDir) return opts.stateDir;
+  const override = process.env.AGENTBRIDGE_P2P_MACHINE_DIR?.trim();
+  if (override) return override;
+  return StateDirResolver.platformBaseDir();
+}
+
+function resolveLegacyRuntimeRoot(opts?: string | LocalMachineSecretOptions): string {
+  if (typeof opts === "string" && opts.trim()) return opts.trim();
+  if (typeof opts === "object" && opts?.runtimeRoot) return opts.runtimeRoot;
+  return p2pRuntimeRoot();
+}
+
+export function localMachineSecretPath(dir = resolvePersistentSecretDir()): string {
+  return join(dir, "local-machine-secret");
+}
+
+export function legacyLocalMachineSecretPath(runtimeRoot = p2pRuntimeRoot()): string {
+  return join(runtimeRoot, "local-machine-secret");
+}
+
+/**
+ * Return (creating atomically with O_EXCL | 0600 if absent) this OS user's persistent
+ * per-machine secret under `StateDirResolver.platformBaseDir()/local-machine-secret`
+ * (or the explicit `stateDir` override).
+ *
+ * Transition compatibility:
+ * - If the persistent secret does not yet exist while the legacy `/tmp/abg-p2p-<uid>/local-machine-secret`
+ *   exists (from already-running older sessions), migrate that secret into the persistent path so old
+ *   and new sessions share the same `localProof` key without interruption.
+ * - If the persistent file cannot be written (e.g. restricted sandbox where only `/tmp` is writable),
+ *   fall back cleanly to the legacy runtime root path.
+ * - Accepts a string `runtimeRoot` argument for backwards compatibility with existing callers.
+ */
+export function ensureLocalMachineSecret(opts?: string | LocalMachineSecretOptions): string {
+  const persistentDir = resolvePersistentSecretDir(opts);
+  const persistentFile = localMachineSecretPath(persistentDir);
+  const legacyRoot = resolveLegacyRuntimeRoot(opts);
+  const legacyFile = legacyLocalMachineSecretPath(legacyRoot);
+
+  // 1. Prefer existing persistent secret
+  const existingPersistent = readSecretFile(persistentFile);
+  if (existingPersistent) return existingPersistent;
+
+  // 2. Transition migration: adopt legacy /tmp secret if present so long-lived older sessions keep matching
+  const existingLegacy = legacyFile !== persistentFile ? readSecretFile(legacyFile) : null;
+  const candidate = existingLegacy ?? randomBytes(32).toString("hex");
+
+  try {
+    return writeSecretFileAtomic(persistentDir, persistentFile, candidate);
+  } catch {
+    // Fallback for sandboxed environments where persistent stateDir is not writable
+    return writeSecretFileAtomic(legacyRoot, legacyFile, candidate);
+  }
+}
+
+/**
+ * Read all valid on-disk `local-machine-secret` candidates (persistent stateDir first,
+ * then legacy `/tmp/abg-p2p-<uid>/local-machine-secret` if distinct). Used to retry
+ * `localProof` verification dynamically without restarting long-lived sessions when the
+ * secret file is recreated or migrated at runtime.
+ */
+export function readLocalMachineSecretCandidates(opts?: string | LocalMachineSecretOptions): string[] {
+  const out: string[] = [];
+  const persistentFile = localMachineSecretPath(resolvePersistentSecretDir(opts));
+  const legacyFile = legacyLocalMachineSecretPath(resolveLegacyRuntimeRoot(opts));
+  const p = readSecretFile(persistentFile);
+  if (p) out.push(p);
+  if (legacyFile !== persistentFile) {
+    const l = readSecretFile(legacyFile);
+    if (l && !out.includes(l)) out.push(l);
+  }
+  return out;
 }
 
 /**
