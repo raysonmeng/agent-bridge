@@ -158,7 +158,7 @@ export type P2PFrame =
       type: "peer_leaving";
       roomId: string;
       peerId: string;
-      reason?: "leave" | "window_closed";
+      reason?: "leave" | "window_closed" | "kicked";
     }
   | {
       type: "peer_kick";

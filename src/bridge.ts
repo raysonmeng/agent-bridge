@@ -452,14 +452,16 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
       rawOptions.initialPolicy = consumed.grant.policy;
     }
     const options = rawOptions.name
-      ? rawOptions
-      : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
+      ? { ...rawOptions, explicitName: true }
+      : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }), explicitName: false };
     const res = await p2pNode.join(options);
-    const how = res.created
-      ? "已创建并加入房间（等待他人接入）"
-      : res.discoveredLocal
-        ? "已通过本机唯一房间名自动发现并加入"
-        : "已加入房间";
+    const how = res.alreadyInRoom
+      ? "已在当前房间内（保持原节点身份、编号与状态连续，未退房重进）"
+      : res.created
+        ? "已创建并加入房间（等待他人接入）"
+        : res.discoveredLocal
+          ? "已通过本机唯一房间名自动发现并加入"
+          : "已加入房间";
     const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
     const peerLines =
       res.peers && res.peers.length > 0
@@ -808,8 +810,8 @@ claude.setP2PRoomHandler({
       sessionId: boundClaudeSessionId || undefined,
     });
     const baseOptions = options.name
-      ? options
-      : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
+      ? { ...options, explicitName: true }
+      : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }), explicitName: false };
     const mergedOptions = consumed.grant ? { ...baseOptions, initialPolicy: consumed.grant.policy } : baseOptions;
     const res = await p2pNode.join(mergedOptions);
     let monitorHint = "";

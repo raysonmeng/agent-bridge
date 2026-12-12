@@ -142,6 +142,8 @@ export interface JoinRoomOptions {
   peer?: string | string[];
   /** Optional custom display name / peer label for this session. */
   name?: string;
+  /** Whether `name` was explicitly provided by the user (false = auto-derived fallback; preserves existing name on idempotent same-room join). */
+  explicitName?: boolean;
   /** Optional static role/responsibility description for this session (e.g. `负责CI流水线与单测`). */
   role?: string;
   /** Optional list of peerIds or short names to send a directed online check-in notice to (`--notify`). */
@@ -155,6 +157,8 @@ export interface JoinRoomOptions {
   initialPolicy?: InitialRoomPolicy;
   /** Connection handshake timeout in ms (default 8000). */
   timeoutMs?: number;
+  /** Explicit override to force leaving and re-creating a fresh peerId even when already active in the same room. */
+  forceRejoin?: boolean;
 }
 
 export interface JoinRoomResult {
@@ -167,6 +171,8 @@ export interface JoinRoomResult {
   key: string | null;
   created: boolean;
   discoveredLocal: boolean;
+  /** True when the session was already active in this exact room and kept its identity/state idempotently. */
+  alreadyInRoom?: boolean;
   endpoints: string[];
   peers: PeerInfo[];
   inviteCommand: string;
@@ -508,9 +514,22 @@ export class P2PRoomNode extends EventEmitter {
   setSnapshotKey(key: string): void {
     const clean = key.trim();
     if (!clean) return;
+    const changed = this.opts.snapshotKey !== clean;
     this.opts.snapshotKey = clean;
     if (this.active) {
       this.persistSnapshotNow();
+      if (changed && this.roomId && this.selfPeer) {
+        recordRoomJoin(
+          {
+            roomId: this.roomId,
+            peerId: this.selfPeer.peerId,
+            displayName: this.selfPeer.displayName,
+            agentType: this.opts.agentType,
+            sessionKey: clean,
+          },
+          this.opts.historyDir,
+        );
+      }
     }
   }
 
@@ -1444,6 +1463,129 @@ export class P2PRoomNode extends EventEmitter {
     const roomId = normalizeRoomName(options.room);
     const explicitPeers = parsePeerUrls(options.peer);
     const customName = options.name ?? this.opts.displayName;
+
+    // Idempotent same-room guard: if this session is ALREADY active in `roomId` (and did not pass
+    // `forceRejoin` or a conflicting explicit room key), KEEP the existing peerId, `#NN` number,
+    // Ed25519 identity, inbox, knownPeers, and trust state intact instead of leaving and rejoining
+    // with a brand-new peerId/number! Applies optional in-place updates (role/leader/notify/policy/name)
+    // and triggers mesh self-heal for any missing or newly supplied peers.
+    const wantsDifferentKey =
+      typeof options.key === "string" &&
+      options.key.trim().length > 0 &&
+      options.key.trim() !== (this.roomKey ?? "");
+    const wantsDifferentLock =
+      (options.public === true && this.locked) ||
+      (options.lock === true && !this.locked);
+    if (
+      this.active &&
+      this.roomId === roomId &&
+      this.selfPeer &&
+      !options.forceRejoin &&
+      !wantsDifferentKey &&
+      !wantsDifferentLock
+    ) {
+      let selfChanged = false;
+      let nextSelf: PeerInfo = this.selfPeer;
+
+      if (options.initialPolicy) {
+        this.policy.applyInitialPolicy(options.initialPolicy);
+        const nextModeTag = formatCompactModeTag(this.policy);
+        if (nextSelf.modeTag !== nextModeTag) {
+          nextSelf = { ...nextSelf, modeTag: nextModeTag };
+          selfChanged = true;
+        }
+      }
+      if (options.leader !== undefined && options.leader !== this.policy.isLeader()) {
+        this.policy.setLeader(options.leader === true);
+        nextSelf = {
+          ...nextSelf,
+          ...(this.policy.isLeader() ? { isLeader: true } : { isLeader: undefined }),
+        };
+        selfChanged = true;
+      }
+      if (options.role !== undefined) {
+        const nextRole = this.sanitizeRoleText(options.role);
+        if ((nextSelf.role ?? "") !== (nextRole ?? "")) {
+          nextSelf = {
+            ...nextSelf,
+            ...(nextRole ? { role: nextRole } : { role: undefined }),
+          };
+          selfChanged = true;
+        }
+      }
+      if (options.explicitName !== false && typeof options.name === "string" && options.name.trim()) {
+        const baseName = sanitizeInline(options.name.trim(), 40).replace(/^#\d+\s+/, "").trim();
+        if (baseName) {
+          const formatted =
+            typeof nextSelf.joinNumber === "number"
+              ? sanitizeInline(`${formatJoinNumber(nextSelf.joinNumber)} ${baseName}`, 40)
+              : baseName;
+          if (formatted && formatted !== nextSelf.displayName) {
+            nextSelf = { ...nextSelf, displayName: formatted };
+            selfChanged = true;
+          }
+        }
+      }
+      if (Array.isArray(options.notify)) {
+        this.notifyTargets = options.notify
+          .map((s) => sanitizeInline(s, 120))
+          .filter(Boolean)
+          .slice(0, 20);
+      }
+      if (selfChanged) {
+        nextSelf = {
+          ...nextSelf,
+          seq: Math.max(nextSelf.seq + 1, Date.now()),
+        };
+        this.selfPeer = nextSelf;
+        this.knownPeers.set(nextSelf.peerId, nextSelf);
+        this.scheduleGossip();
+      }
+      this.lastControlActivityAt = Date.now();
+      this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
+
+      // Opportunistically dial any newly provided explicit peers or disconnected known peers
+      if (explicitPeers.length > 0) {
+        const selfSet = new Set(this.selfPeer.endpoints.map((e) => e.replace(/\/$/, "")));
+        const extraSeeds = explicitPeers.filter((u) => !selfSet.has(u.replace(/\/$/, "")));
+        if (extraSeeds.length > 0) {
+          await this.dialSeedRace(extraSeeds, Math.min(options.timeoutMs ?? 4_000, 4_000), this.roomEpoch, {
+            ignoreRoomMismatchAsFatal: true,
+          }).catch(() => {});
+        }
+      }
+      for (const [pid, peer] of this.knownPeers) {
+        if (pid === this.selfPeer.peerId) continue;
+        if (this.links.has(pid) || this.offlinePeers.has(pid) || this.reconnecting.has(pid) || this.blockedPeers.has(pid)) continue;
+        if (peer.endpoints.length > 0) {
+          this.meshDialBackoffUntil.delete(pid);
+          this.enqueueMeshDial(peer);
+        }
+      }
+      this.drainPendingMeshDials();
+
+      const policySnap = this.policy.snapshot();
+      return {
+        roomId,
+        peerId: this.selfPeer.peerId,
+        displayName: this.selfPeer.displayName,
+        ...(this.selfPeer.role ? { role: this.selfPeer.role } : {}),
+        locked: this.locked,
+        key: this.roomKey,
+        created: false,
+        discoveredLocal: explicitPeers.length === 0,
+        alreadyInRoom: true,
+        endpoints: [...this.selfPeer.endpoints],
+        peers: this.listKnownPeers(),
+        inviteCommand: formatInviteCommand({ roomId, endpoints: this.selfPeer.endpoints, key: this.roomKey }),
+        policy: {
+          mode: policySnap.mode,
+          watchedPeers: policySnap.watchedPeers,
+          trustedPeers: policySnap.trustedPeers,
+          summary: formatModeSummary(this.policy),
+        },
+      };
+    }
 
     // Strict single active room: atomically leave any previous room first
     if (this.active) {
@@ -3019,9 +3161,22 @@ export class P2PRoomNode extends EventEmitter {
       return;
     }
     if (frame.type === "peer_leaving") {
-      if (frame.roomId === this.roomId && frame.peerId === fromPeerId) {
-        const leaveReason: RoomVisitLeaveReason = frame.reason === "window_closed" ? "window_closed" : "leave";
-        this.handlePeerLeaving(fromPeerId, leaveReason);
+      if (frame.roomId === this.roomId) {
+        if (frame.peerId === fromPeerId) {
+          const leaveReason: RoomVisitLeaveReason =
+            frame.reason === "window_closed" ? "window_closed" : frame.reason === "kicked" ? "kicked" : "leave";
+          this.handlePeerLeaving(fromPeerId, leaveReason);
+        } else if (
+          frame.reason === "kicked" &&
+          this.isVerifiedSameMachinePeer(fromPeerId) &&
+          frame.peerId !== this.selfPeer?.peerId &&
+          !this.links.has(frame.peerId) &&
+          this.knownPeers.has(frame.peerId)
+        ) {
+          // Verified local peer evicted an offline/unlinked ghost peer -> prune it from our roster too
+          // so dead/kicked peers never linger across other same-machine sessions' `/abg who`!
+          this.handlePeerLeaving(frame.peerId, "kicked");
+        }
       }
       return;
     }
@@ -3744,6 +3899,21 @@ export class P2PRoomNode extends EventEmitter {
         }
       }
       this.handlePeerLeaving(targetPeerId, "kicked");
+      // Propagate local eviction of an offline/unlinked peer to connected peers so their rosters
+      // don't retain stale `offline` ghosts after the kicked session is already gone!
+      const kickedNotice: P2PFrame = {
+        type: "peer_leaving",
+        roomId: this.roomId,
+        peerId: targetPeerId,
+        reason: "kicked",
+      };
+      for (const peerLink of this.links.values()) {
+        try {
+          peerLink.send(kickedNotice);
+        } catch {
+          /* ignore */
+        }
+      }
       this.broadcastSystemNotice(
         `已将本机会话 ${targetName} (${targetPeerId}) 移出房间${reason ? `（原因：${reason}）` : ""}`,
       );

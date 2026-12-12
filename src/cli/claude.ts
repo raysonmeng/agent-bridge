@@ -48,10 +48,12 @@ export function isAgentBridgeChannelManagedAllowed(): boolean {
   return false;
 }
 
-/** Extract & validate optional wrapper-owned `--room <name>`, `--role <desc>`, `--notify <targets>`, and `--leader` flags. */
-export function extractRoomFlag(args: string[]): { room?: string; role?: string; notify?: string[]; leader?: boolean; rest: string[] } {
+/** Extract & validate optional wrapper-owned `--room <name>`, `--role <desc>`, `--notify <targets>`, and `--leader` flags,
+ *  and sniff native `-n / --name <label>` (kept in `rest` for Claude Code) so auto-joined rooms inherit the same display name. */
+export function extractRoomFlag(args: string[]): { room?: string; name?: string; role?: string; notify?: string[]; leader?: boolean; rest: string[] } {
   const rest: string[] = [];
   let room: string | undefined;
+  let name: string | undefined;
   let role: string | undefined;
   const notify: string[] = [];
   let leader = false;
@@ -110,10 +112,22 @@ export function extractRoomFlag(args: string[]): { room?: string; role?: string;
       leader = true;
       continue;
     }
+    // Sniff Claude's native `-n / --name <title>` without stripping it so both Claude TUI title
+    // AND the auto-joined P2P room display name match (instead of falling back to generic "Claude").
+    if (a === "-n" || a === "--name") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("-")) {
+        name = next.replace(/[\r\n\x00-\x1f]+/g, " ").trim().slice(0, 40);
+      }
+    } else if (a.startsWith("--name=")) {
+      const val = a.slice("--name=".length).replace(/[\r\n\x00-\x1f]+/g, " ").trim().slice(0, 40);
+      if (val) name = val;
+    }
     rest.push(a);
   }
   return {
     ...(room ? { room } : {}),
+    ...(name ? { name } : {}),
     ...(role ? { role } : {}),
     ...(notify.length > 0 ? { notify } : {}),
     ...(leader ? { leader: true } : {}),
@@ -136,6 +150,7 @@ export async function runClaude(args: string[]) {
   }
 
   let roomFlag: string | undefined;
+  let nameFlag: string | undefined;
   let roleFlag: string | undefined;
   let notifyFlag: string[] | undefined;
   let leaderFlag = false;
@@ -143,6 +158,7 @@ export async function runClaude(args: string[]) {
   try {
     const extracted = extractRoomFlag(args);
     roomFlag = extracted.room;
+    nameFlag = extracted.name;
     roleFlag = extracted.role;
     notifyFlag = extracted.notify;
     leaderFlag = extracted.leader === true;
@@ -186,11 +202,12 @@ export async function runClaude(args: string[]) {
     stdio: "inherit",
     env: {
       ...process.env,
-      AGENTBRIDGE_CLAUDE_NAME: profile.name,
+      AGENTBRIDGE_CLAUDE_NAME: nameFlag || profile.name,
       AGENTBRIDGE_CLAUDE_MODEL: profile.model ?? "",
       AGENTBRIDGE_CLAUDE_CHANNEL: "1",
       AGENTBRIDGE_P2P_ONLY: "1",
       ...(roomFlag ? { AGENTBRIDGE_AUTO_JOIN_ROOM: roomFlag } : {}),
+      ...(nameFlag ? { AGENTBRIDGE_AUTO_JOIN_NAME: nameFlag } : {}),
       ...(roleFlag ? { AGENTBRIDGE_AUTO_JOIN_ROLE: roleFlag } : {}),
       ...(notifyFlag && notifyFlag.length > 0 ? { AGENTBRIDGE_AUTO_JOIN_NOTIFY: notifyFlag.join(",") } : {}),
       ...(leaderFlag ? { AGENTBRIDGE_AUTO_JOIN_LEADER: "1" } : {}),

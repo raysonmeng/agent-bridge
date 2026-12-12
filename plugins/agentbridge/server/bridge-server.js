@@ -15773,10 +15773,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.2", "0.0.0-source"),
-  commit: defineString("bfd5233", "source"),
+  commit: defineString("a170906", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("8d585eb9f9c9", "source")
+  codeHash: defineString("acfad153b07c", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -16642,9 +16642,19 @@ class P2PRoomNode extends EventEmitter2 {
     const clean = key.trim();
     if (!clean)
       return;
+    const changed = this.opts.snapshotKey !== clean;
     this.opts.snapshotKey = clean;
     if (this.active) {
       this.persistSnapshotNow();
+      if (changed && this.roomId && this.selfPeer) {
+        recordRoomJoin({
+          roomId: this.roomId,
+          peerId: this.selfPeer.peerId,
+          displayName: this.selfPeer.displayName,
+          agentType: this.opts.agentType,
+          sessionKey: clean
+        }, this.opts.historyDir);
+      }
     }
   }
   isWindowOpen() {
@@ -17393,6 +17403,103 @@ class P2PRoomNode extends EventEmitter2 {
     const roomId = normalizeRoomName(options.room);
     const explicitPeers = parsePeerUrls(options.peer);
     const customName = options.name ?? this.opts.displayName;
+    const wantsDifferentKey = typeof options.key === "string" && options.key.trim().length > 0 && options.key.trim() !== (this.roomKey ?? "");
+    const wantsDifferentLock = options.public === true && this.locked || options.lock === true && !this.locked;
+    if (this.active && this.roomId === roomId && this.selfPeer && !options.forceRejoin && !wantsDifferentKey && !wantsDifferentLock) {
+      let selfChanged = false;
+      let nextSelf = this.selfPeer;
+      if (options.initialPolicy) {
+        this.policy.applyInitialPolicy(options.initialPolicy);
+        const nextModeTag = formatCompactModeTag(this.policy);
+        if (nextSelf.modeTag !== nextModeTag) {
+          nextSelf = { ...nextSelf, modeTag: nextModeTag };
+          selfChanged = true;
+        }
+      }
+      if (options.leader !== undefined && options.leader !== this.policy.isLeader()) {
+        this.policy.setLeader(options.leader === true);
+        nextSelf = {
+          ...nextSelf,
+          ...this.policy.isLeader() ? { isLeader: true } : { isLeader: undefined }
+        };
+        selfChanged = true;
+      }
+      if (options.role !== undefined) {
+        const nextRole = this.sanitizeRoleText(options.role);
+        if ((nextSelf.role ?? "") !== (nextRole ?? "")) {
+          nextSelf = {
+            ...nextSelf,
+            ...nextRole ? { role: nextRole } : { role: undefined }
+          };
+          selfChanged = true;
+        }
+      }
+      if (options.explicitName !== false && typeof options.name === "string" && options.name.trim()) {
+        const baseName = sanitizeInline(options.name.trim(), 40).replace(/^#\d+\s+/, "").trim();
+        if (baseName) {
+          const formatted = typeof nextSelf.joinNumber === "number" ? sanitizeInline(`${formatJoinNumber(nextSelf.joinNumber)} ${baseName}`, 40) : baseName;
+          if (formatted && formatted !== nextSelf.displayName) {
+            nextSelf = { ...nextSelf, displayName: formatted };
+            selfChanged = true;
+          }
+        }
+      }
+      if (Array.isArray(options.notify)) {
+        this.notifyTargets = options.notify.map((s) => sanitizeInline(s, 120)).filter(Boolean).slice(0, 20);
+      }
+      if (selfChanged) {
+        nextSelf = {
+          ...nextSelf,
+          seq: Math.max(nextSelf.seq + 1, Date.now())
+        };
+        this.selfPeer = nextSelf;
+        this.knownPeers.set(nextSelf.peerId, nextSelf);
+        this.scheduleGossip();
+      }
+      this.lastControlActivityAt = Date.now();
+      this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
+      if (explicitPeers.length > 0) {
+        const selfSet = new Set(this.selfPeer.endpoints.map((e) => e.replace(/\/$/, "")));
+        const extraSeeds = explicitPeers.filter((u) => !selfSet.has(u.replace(/\/$/, "")));
+        if (extraSeeds.length > 0) {
+          await this.dialSeedRace(extraSeeds, Math.min(options.timeoutMs ?? 4000, 4000), this.roomEpoch, {
+            ignoreRoomMismatchAsFatal: true
+          }).catch(() => {});
+        }
+      }
+      for (const [pid, peer] of this.knownPeers) {
+        if (pid === this.selfPeer.peerId)
+          continue;
+        if (this.links.has(pid) || this.offlinePeers.has(pid) || this.reconnecting.has(pid) || this.blockedPeers.has(pid))
+          continue;
+        if (peer.endpoints.length > 0) {
+          this.meshDialBackoffUntil.delete(pid);
+          this.enqueueMeshDial(peer);
+        }
+      }
+      this.drainPendingMeshDials();
+      const policySnap = this.policy.snapshot();
+      return {
+        roomId,
+        peerId: this.selfPeer.peerId,
+        displayName: this.selfPeer.displayName,
+        ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
+        locked: this.locked,
+        key: this.roomKey,
+        created: false,
+        discoveredLocal: explicitPeers.length === 0,
+        alreadyInRoom: true,
+        endpoints: [...this.selfPeer.endpoints],
+        peers: this.listKnownPeers(),
+        inviteCommand: formatInviteCommand({ roomId, endpoints: this.selfPeer.endpoints, key: this.roomKey }),
+        policy: {
+          mode: policySnap.mode,
+          watchedPeers: policySnap.watchedPeers,
+          trustedPeers: policySnap.trustedPeers,
+          summary: formatModeSummary(this.policy)
+        }
+      };
+    }
     if (this.active) {
       await this.leaveInternal({ explicit: true });
     }
@@ -18698,9 +18805,13 @@ class P2PRoomNode extends EventEmitter2 {
       return;
     }
     if (frame.type === "peer_leaving") {
-      if (frame.roomId === this.roomId && frame.peerId === fromPeerId) {
-        const leaveReason = frame.reason === "window_closed" ? "window_closed" : "leave";
-        this.handlePeerLeaving(fromPeerId, leaveReason);
+      if (frame.roomId === this.roomId) {
+        if (frame.peerId === fromPeerId) {
+          const leaveReason = frame.reason === "window_closed" ? "window_closed" : frame.reason === "kicked" ? "kicked" : "leave";
+          this.handlePeerLeaving(fromPeerId, leaveReason);
+        } else if (frame.reason === "kicked" && this.isVerifiedSameMachinePeer(fromPeerId) && frame.peerId !== this.selfPeer?.peerId && !this.links.has(frame.peerId) && this.knownPeers.has(frame.peerId)) {
+          this.handlePeerLeaving(frame.peerId, "kicked");
+        }
       }
       return;
     }
@@ -19243,6 +19354,17 @@ class P2PRoomNode extends EventEmitter2 {
         } catch {}
       }
       this.handlePeerLeaving(targetPeerId, "kicked");
+      const kickedNotice = {
+        type: "peer_leaving",
+        roomId: this.roomId,
+        peerId: targetPeerId,
+        reason: "kicked"
+      };
+      for (const peerLink of this.links.values()) {
+        try {
+          peerLink.send(kickedNotice);
+        } catch {}
+      }
       this.broadcastSystemNotice(`\u5DF2\u5C06\u672C\u673A\u4F1A\u8BDD ${targetName} (${targetPeerId}) \u79FB\u51FA\u623F\u95F4${reason ? `\uFF08\u539F\u56E0\uFF1A${reason}\uFF09` : ""}`);
       return {
         ok: true,
@@ -20357,9 +20479,9 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
       }
       rawOptions.initialPolicy = consumed.grant.policy;
     }
-    const options = rawOptions.name ? rawOptions : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
+    const options = rawOptions.name ? { ...rawOptions, explicitName: true } : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }), explicitName: false };
     const res = await p2pNode.join(options);
-    const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
+    const how = res.alreadyInRoom ? "\u5DF2\u5728\u5F53\u524D\u623F\u95F4\u5185\uFF08\u4FDD\u6301\u539F\u8282\u70B9\u8EAB\u4EFD\u3001\u7F16\u53F7\u4E0E\u72B6\u6001\u8FDE\u7EED\uFF0C\u672A\u9000\u623F\u91CD\u8FDB\uFF09" : res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
     const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
     const peerLines = res.peers && res.peers.length > 0 ? [
       `\u5728\u7EBF\u6210\u5458\uFF08${res.peers.length}\uFF09\uFF1A`,
@@ -20682,7 +20804,7 @@ claude.setP2PRoomHandler({
     const consumed = consumeHumanJoinPolicyGrant(process.cwd(), options.room, {
       sessionId: boundClaudeSessionId || undefined
     });
-    const baseOptions = options.name ? options : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }) };
+    const baseOptions = options.name ? { ...options, explicitName: true } : { ...options, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }), explicitName: false };
     const mergedOptions = consumed.grant ? { ...baseOptions, initialPolicy: consumed.grant.policy } : baseOptions;
     const res = await p2pNode.join(mergedOptions);
     let monitorHint = "";

@@ -466,6 +466,7 @@ async function executeJoinSubcommand(params: {
         public: parsed.isPublic,
         peer: parsed.peer,
         name: autoName,
+        explicitName: Boolean(parsed.name),
         ...(parsed.role ? { role: parsed.role } : {}),
         ...(parsed.notify ? { notify: parsed.notify } : {}),
         ...(parsed.leader ? { leader: true } : {}),
@@ -485,11 +486,13 @@ async function executeJoinSubcommand(params: {
     return;
   }
   const r = resp.data as JoinRoomResult;
-  const how = r.created
-    ? "已声明并创建房间（等待其他人加入）"
-    : r.discoveredLocal
-      ? "已通过本机唯一房间名自动发现并加入"
-      : "已加入房间";
+  const how = r.alreadyInRoom
+    ? "已在当前房间内（保持原节点身份、编号与状态连续，未退房重进）"
+    : r.created
+      ? "已声明并创建房间（等待其他人加入）"
+      : r.discoveredLocal
+        ? "已通过本机唯一房间名自动发现并加入"
+        : "已加入房间";
   console.log(`✅ ${how}：「${r.roomId}」`);
   console.log(`本会话：${r.displayName} (${r.peerId})${r.role ? ` · 职责：${r.role}` : ""}`);
   const modeSummary =

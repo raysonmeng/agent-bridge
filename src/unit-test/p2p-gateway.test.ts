@@ -3845,4 +3845,102 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFB.peerId)?.local).toBe(false);
     expect(legacyHeldA.getStatus().peers.find((p) => p.peerId === rFB.peerId)?.trusted).toBe(false);
   });
+
+  test("idempotent same-room join preserves peerId/#NN/identity/inbox/name, propagates local kick of offline ghosts, and extractRoomFlag preserves -n name", async () => {
+    const { extractRoomFlag } = await import("../cli/claude");
+    const idxDir = mkTemp("abg-idem-idx-");
+    const snapDir = mkTemp("abg-idem-snap-");
+    const histDir = mkTemp("abg-idem-hist-");
+    const machDir = mkTemp("abg-idem-mach-");
+
+    // 1. `extractRoomFlag` sniffs `-n` / `--name` while keeping it in `rest` for Claude Code TUI
+    const parsedFlag = extractRoomFlag(["--room", "tsdlc-issue", "-n", "TSDLC 中枢", "--role", "执行中枢", "--permission-mode", "auto"]);
+    expect(parsedFlag.room).toBe("tsdlc-issue");
+    expect(parsedFlag.name).toBe("TSDLC 中枢");
+    expect(parsedFlag.role).toBe("执行中枢");
+    expect(parsedFlag.rest).toEqual(["-n", "TSDLC 中枢", "--permission-mode", "auto"]);
+
+    // 2. Idempotent same-room join keeps peerId, #NN, Ed25519 identity, inbox, and custom displayName intact!
+    const host = new P2PRoomNode({
+      agentType: "claude",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      machineDir: machDir,
+      snapshotKey: "test:idem-host",
+      log: () => {},
+    });
+    const peerB = new P2PRoomNode({
+      agentType: "agy",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      machineDir: machDir,
+      snapshotKey: "test:idem-peerB",
+      reconnectGraceMs: 250,
+      log: () => {},
+    });
+    const ghostC = new P2PRoomNode({
+      agentType: "codex",
+      bindHost: "127.0.0.1",
+      localIndexDir: idxDir,
+      snapshotDir: snapDir,
+      historyDir: histDir,
+      machineDir: machDir,
+      snapshotKey: "test:idem-ghostC",
+      log: () => {},
+    });
+    nodes.push(host, peerB, ghostC);
+
+    const rHost = await host.join({ room: "idem-room", name: "总控" });
+    const rB1 = await peerB.join({ room: "idem-room", name: "UX", role: "UX审查", peer: rHost.endpoints[0]!, key: rHost.key! });
+    const rGhost = await ghostC.join({ room: "idem-room", name: "GhostWorker", peer: rHost.endpoints[0]!, key: rHost.key! });
+    await waitFor(() => host.getStatus().peers.length === 3 && peerB.getStatus().peers.length === 3);
+
+    // Send a message into peerB's inbox so we verify inbox continuity across repeated join
+    host.send({ text: "important context in inbox", mentions: [rB1.peerId] });
+    await waitFor(() => peerB.getInbox(10).length === 1);
+    const idPubBefore = peerB.currentIdentityPublicKey;
+
+    const hostLeftEvents: any[] = [];
+    host.on("peerLeft", (ev) => hostLeftEvents.push(ev));
+
+    // Repeated same-room join with auto-derived fallback name (`explicitName: false`) MUST NOT leave,
+    // MUST NOT change peerId / #NN / custom name / identity, and MUST NOT clear inbox!
+    const rB2 = await peerB.join({
+      room: "idem-room",
+      name: "Agy·auto-derived",
+      explicitName: false,
+      role: "TSDLC控制台UX审查",
+    });
+    expect(rB2.alreadyInRoom).toBe(true);
+    expect(rB2.peerId).toBe(rB1.peerId);
+    expect(rB2.displayName).toBe(rB1.displayName);
+    expect(rB2.role).toBe("TSDLC控制台UX审查");
+    expect(peerB.currentIdentityPublicKey).toBe(idPubBefore);
+    expect(peerB.getInbox(10).length).toBe(1);
+    expect(peerB.getInbox(10)[0]!.text).toBe("important context in inbox");
+    await new Promise((r) => setTimeout(r, 120));
+    // Host MUST NOT see peerB leave or churn!
+    expect(hostLeftEvents.some((e) => e.peer.peerId === rB1.peerId)).toBe(false);
+    // Role update propagates cleanly via gossip
+    await waitFor(() => host.getStatus().peers.find((p) => p.peerId === rB1.peerId)?.role === "TSDLC控制台UX审查");
+
+    // Explicit rename via same-room join (`explicitName: true`) updates displayName in-place keeping same `#NN` & `peerId`
+    const rB3 = await peerB.join({ room: "idem-room", name: "UX主审", explicitName: true });
+    expect(rB3.alreadyInRoom).toBe(true);
+    expect(rB3.peerId).toBe(rB1.peerId);
+    expect(rB3.displayName).toBe("#02 UX主审");
+
+    // 3. Kicking an OFFLINE local peer propagates `peer_leaving (kicked)` to other connected peers
+    //    so `peerB` does not keep `ghostC` stuck as a stale offline ghost!
+    await ghostC.suspend();
+    await waitFor(() => peerB.getStatus().peers.find((p) => p.peerId === rGhost.peerId)?.offline === true);
+    const kickRes = host.kickPeer(rGhost.peerId, { reason: "清理离线僵尸" });
+    expect(kickRes.ok).toBe(true);
+    expect(kickRes.action).toBe("local_kicked");
+    await waitFor(() => !peerB.getStatus().peers.some((p) => p.peerId === rGhost.peerId));
+  });
 });
