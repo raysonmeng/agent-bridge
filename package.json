@@ -1,6 +1,6 @@
 {
   "name": "@raysonmeng/agentbridge",
-  "version": "0.2.0-alpha.2",
+  "version": "0.2.0-alpha.3",
   "description": "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
   "type": "module",
   "packageManager": "bun@1.4.3",
