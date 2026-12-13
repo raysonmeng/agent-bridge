@@ -1079,6 +1079,80 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(detectEligibleCodexQueueThread({ CODEX_THREAD_ID: validTid }, () => false)).toBeNull();
   });
 
+  test("sendCodexQueueMessage triggers silent codex://threads/wake/<id> deep link for desktop threads (never steals focus, tolerates wake errors, respects opt-out)", async () => {
+    const { buildCodexDesktopWakeCommand, sendCodexQueueMessage, wakeCodexDesktopThread } = await import(
+      "../p2p/codex-queue-transport"
+    );
+    const tid = "01a259d1-69d8-7bd0-972f-e8e9312a8ee6";
+
+    // 1. Platform wake command formatting
+    expect(buildCodexDesktopWakeCommand(tid, "darwin")).toEqual({
+      file: "open",
+      args: ["-g", `codex://threads/wake/${tid}`],
+      url: `codex://threads/wake/${tid}`,
+    });
+    expect(buildCodexDesktopWakeCommand(tid, "win32")).toEqual({
+      file: "cmd.exe",
+      args: ["/c", "start", "", `codex://threads/wake/${tid}`],
+      url: `codex://threads/wake/${tid}`,
+    });
+    expect(buildCodexDesktopWakeCommand("not-a-uuid", "darwin")).toBeNull();
+
+    // 2. Opt-out via AGENTBRIDGE_CODEX_DESKTOP_WAKE=0 skips spawning `open`
+    let wakeRan = false;
+    const optedOut = await wakeCodexDesktopThread(tid, {
+      platform: "darwin",
+      env: { AGENTBRIDGE_CODEX_DESKTOP_WAKE: "0" },
+      run: (async () => {
+        wakeRan = true;
+        return { stdout: "", stderr: "" };
+      }) as any,
+    });
+    expect(optedOut).toBe(false);
+    expect(wakeRan).toBe(false);
+
+    // 3. Desktop send omits `--resume` AND triggers silent `codex://threads/wake/<tid>` after enqueue
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const fakeRun = (async (file: string, args: string[]) => {
+      calls.push({ file, args });
+      if (args[0] === "queue") return { stdout: `Queued message for thread ${tid}\n`, stderr: "" };
+      return { stdout: "", stderr: "" };
+    }) as any;
+
+    const deskRes = await sendCodexQueueMessage({ threadId: tid, text: "hello idle desktop", desktop: true }, fakeRun);
+    expect(deskRes.queued).toBe(true);
+    expect(deskRes.desktopWoken).toBe(true);
+    expect(calls.length).toBe(2);
+    expect(calls[0]!.args).toEqual(["queue", "--thread", tid, "--message", "hello idle desktop"]);
+    expect(calls[0]!.args).not.toContain("--resume");
+    expect(calls[1]!.args.join(" ")).toContain(`codex://threads/wake/${tid}`);
+
+    // 4. Wake failure degrades gracefully without failing message queueing
+    const deskWakeFail = await sendCodexQueueMessage(
+      { threadId: tid, text: "hello when wake fails", desktop: true },
+      (async (_file: string, args: string[]) => {
+        if (args[0] === "queue") return { stdout: `Queued message for thread ${tid}\n`, stderr: "" };
+        throw new Error("no GUI session");
+      }) as any,
+    );
+    expect(deskWakeFail.queued).toBe(true);
+    expect(deskWakeFail.desktopWoken).toBe(false);
+
+    // 5. CLI terminal (`desktop=false`) uses `--resume` and does NOT invoke desktop deep link
+    const cliCalls: Array<{ file: string; args: string[] }> = [];
+    const cliRes = await sendCodexQueueMessage(
+      { threadId: tid, text: "hello cli", desktop: false },
+      (async (file: string, args: string[]) => {
+        cliCalls.push({ file, args });
+        return { stdout: `Queued message for thread ${tid}\n`, stderr: "" };
+      }) as any,
+    );
+    expect(cliRes.queued).toBe(true);
+    expect(cliRes.desktopWoken).toBeUndefined();
+    expect(cliCalls.length).toBe(1);
+    expect(cliCalls[0]!.args).toEqual(["queue", "--thread", tid, "--resume", "--message", "hello cli"]);
+  });
+
   test("codex-queue session wakes via codexQueueSender, respects silent policy, persists across restart, and circuit-breaks after 3 failures", async () => {
     const runtimeRoot = mkTemp("abg-cq-rt-");
     const snapshotDir = mkTemp("abg-cq-snap-");

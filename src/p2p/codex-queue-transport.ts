@@ -9,6 +9,72 @@ const execFileAsync = promisify(execFile);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
+ * Build the official Codex Desktop (`ChatGPT.app`) silent background wake deep-link
+ * (`codex://threads/wake/<threadId>`).
+ *
+ * Why this is needed:
+ * ChatGPT.app's embedded `app-server` unloads idle threads that have no active UI subscribers
+ * (`thread <id> has no subscribers and is idle; shutting down`). Once unloaded, writing to
+ * `~/.codex/queue_1.sqlite` via `codex queue --thread <id>` succeeds, but nothing drains the
+ * queue until the thread is resumed inside ChatGPT.app. Passing `--resume` to `codex queue`
+ * targets the standalone CLI daemon (not ChatGPT.app's stdio app-server).
+ *
+ * ChatGPT.app natively handles `codex://threads/wake/<threadId>` via its `wakeQueuedThread`
+ * route, which:
+ *  - does NOT steal window focus or switch the visible conversation (`isWakeOnlyLaunch` / no navigation),
+ *  - checks `thread/queue/list` and calls `resumeThread(threadId)` on its embedded app-server,
+ *    causing `QueuedItemService` (`on_thread_resume`) to immediately drain the queued turn.
+ */
+export function buildCodexDesktopWakeCommand(
+  threadId: string,
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[]; url: string } | null {
+  if (!UUID_RE.test(threadId)) return null;
+  const url = `codex://threads/wake/${threadId}`;
+  if (platform === "darwin") {
+    // `-g` keeps ChatGPT.app strictly in the background (never steals focus)
+    return { file: "open", args: ["-g", url], url };
+  }
+  if (platform === "win32") {
+    return { file: "cmd.exe", args: ["/c", "start", "", url], url };
+  }
+  if (platform === "linux") {
+    return { file: "xdg-open", args: [url], url };
+  }
+  return null;
+}
+
+/**
+ * Best-effort silent wake of an idle/unloaded Codex Desktop thread after enqueueing a message.
+ * Disabled when `AGENTBRIDGE_CODEX_DESKTOP_WAKE=0`. Never throws so queueing remains reliable.
+ */
+export async function wakeCodexDesktopThread(
+  threadId: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    run?: typeof execFileAsync;
+  } = {},
+): Promise<boolean> {
+  const env = opts.env ?? process.env;
+  if (env.AGENTBRIDGE_CODEX_DESKTOP_WAKE === "0") return false;
+  const cmd = buildCodexDesktopWakeCommand(threadId, opts.platform ?? process.platform);
+  if (!cmd) return false;
+  const run = opts.run ?? execFileAsync;
+  try {
+    await run(cmd.file, cmd.args, {
+      env,
+      timeout: 5_000,
+      maxBuffer: 16384,
+      encoding: "utf-8",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Determine whether the current shell belongs to a Codex session eligible for
  * real-time wake via `codex queue`:
  *  - Standalone Codex CLI terminal (`codex`): uses `codex queue --thread <id> --resume`
@@ -82,13 +148,16 @@ export function isCodexLocalDaemonRunning(env: NodeJS.ProcessEnv = process.env):
  * Push a room message into an active Codex CLI or Codex Desktop thread via the official
  * `codex queue --thread <threadId> [--resume] --message <text>` command.
  *  - Terminal CLI (`desktop=false`): passes `--resume` so local daemon wakes immediately (68ms).
- *  - Codex Desktop (`desktop=true`): omits `--resume` so ChatGPT.app's native queue poller
- *    drains `~/.codex/queue_1.sqlite` cleanly without triggering `already has an active writer` warning.
+ *  - Codex Desktop (`desktop=true`): omits `--resume` (avoids fighting CLI daemon writer lock),
+ *    then dispatches the silent `codex://threads/wake/<threadId>` deep link (`open -g` on macOS)
+ *    so even long-idle threads that ChatGPT.app unloaded (`has no subscribers and is idle`)
+ *    resume automatically in the background and drain the queue without manual clicking!
  */
 export async function sendCodexQueueMessage(
   params: { threadId: string; text: string; codexBin?: string; pathEnv?: string; desktop?: boolean },
   run: typeof execFileAsync = execFileAsync,
-): Promise<{ queued: true }> {
+  opts: { wakeDesktop?: (threadId: string) => Promise<boolean> } = {},
+): Promise<{ queued: true; desktopWoken?: boolean }> {
   if (!UUID_RE.test(params.threadId)) {
     throw new Error(`invalid codex threadId: ${params.threadId}`);
   }
@@ -141,6 +210,12 @@ export async function sendCodexQueueMessage(
   });
   if (!String(stdout ?? "").includes("Queued message")) {
     throw new Error(`unexpected codex queue output: ${String(stdout ?? "").slice(0, 160)}`);
+  }
+
+  if (params.desktop) {
+    const wakeFn = opts.wakeDesktop ?? ((tid) => wakeCodexDesktopThread(tid, { env, run }));
+    const desktopWoken = await wakeFn(params.threadId).catch(() => false);
+    return { queued: true, desktopWoken };
   }
   return { queued: true };
 }

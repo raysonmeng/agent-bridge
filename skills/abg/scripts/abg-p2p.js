@@ -3811,10 +3811,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.3", "0.0.0-source"),
-    commit: defineString("3a3cea9", "source"),
+    commit: defineString("0992de7", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("143d9113cabd", "source")
+    codeHash: defineString("4088d6bb44fa", "source")
   });
 });
 
@@ -4707,6 +4707,41 @@ import { execFile as execFile2, execFileSync as execFileSync6 } from "child_proc
 import { chmodSync as chmodSync6, mkdirSync as mkdirSync10, writeFileSync as writeFileSync4 } from "fs";
 import { join as join16 } from "path";
 import { promisify as promisify2 } from "util";
+function buildCodexDesktopWakeCommand(threadId, platform = process.platform) {
+  if (!UUID_RE.test(threadId))
+    return null;
+  const url = `codex://threads/wake/${threadId}`;
+  if (platform === "darwin") {
+    return { file: "open", args: ["-g", url], url };
+  }
+  if (platform === "win32") {
+    return { file: "cmd.exe", args: ["/c", "start", "", url], url };
+  }
+  if (platform === "linux") {
+    return { file: "xdg-open", args: [url], url };
+  }
+  return null;
+}
+async function wakeCodexDesktopThread(threadId, opts = {}) {
+  const env = opts.env ?? process.env;
+  if (env.AGENTBRIDGE_CODEX_DESKTOP_WAKE === "0")
+    return false;
+  const cmd = buildCodexDesktopWakeCommand(threadId, opts.platform ?? process.platform);
+  if (!cmd)
+    return false;
+  const run = opts.run ?? execFileAsync;
+  try {
+    await run(cmd.file, cmd.args, {
+      env,
+      timeout: 5000,
+      maxBuffer: 16384,
+      encoding: "utf-8"
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 function isCodexDesktopHost(env = process.env) {
   const orig = env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE?.trim().toLowerCase() ?? "";
   return Boolean(orig.includes("codex desktop") || env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_APP_TOOLS_PIPE_PATH);
@@ -4753,7 +4788,7 @@ function isCodexLocalDaemonRunning(env = process.env) {
     return false;
   }
 }
-async function sendCodexQueueMessage(params, run = execFileAsync) {
+async function sendCodexQueueMessage(params, run = execFileAsync, opts = {}) {
   if (!UUID_RE.test(params.threadId)) {
     throw new Error(`invalid codex threadId: ${params.threadId}`);
   }
@@ -4793,6 +4828,11 @@ async function sendCodexQueueMessage(params, run = execFileAsync) {
   });
   if (!String(stdout ?? "").includes("Queued message")) {
     throw new Error(`unexpected codex queue output: ${String(stdout ?? "").slice(0, 160)}`);
+  }
+  if (params.desktop) {
+    const wakeFn = opts.wakeDesktop ?? ((tid) => wakeCodexDesktopThread(tid, { env, run }));
+    const desktopWoken = await wakeFn(params.threadId).catch(() => false);
+    return { queued: true, desktopWoken };
   }
   return { queued: true };
 }
