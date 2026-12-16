@@ -573,7 +573,11 @@ export function formatJoinNumber(num?: number): string {
   return num < 10 ? `#0${num}` : `#${num}`;
 }
 
-export function formatPeerActivityTag(activity?: PeerActivity, now = Date.now()): string {
+export function formatPeerActivityTag(
+  activity?: PeerActivity,
+  now = Date.now(),
+  opts: { windowOpen?: boolean } = {},
+): string {
   if (!activity) return "";
   const elapsedSec = Math.max(0, Math.floor((now - activity.updatedAt) / 1000));
   const dur =
@@ -585,6 +589,9 @@ export function formatPeerActivityTag(activity?: PeerActivity, now = Date.now())
           ? `${elapsedSec}s`
           : "";
   const durStr = dur ? `(${dur})` : "";
+  if (opts.windowOpen === false) {
+    return activity.summary ? `⏸️待恢复${durStr}·上次: ${activity.summary}` : `⏸️待恢复${durStr}`;
+  }
   if (activity.state === "busy") {
     return activity.summary ? `🟡忙碌${durStr}: ${activity.summary}` : `🟡忙碌${durStr}`;
   }

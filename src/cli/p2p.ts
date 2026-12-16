@@ -266,6 +266,9 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     if (p.reconnecting) tags.push("重连中");
     else if (p.offline) tags.push("离线");
     else if (!p.connected) tags.push("经中继");
+    if (p.windowOpen === false && !p.offline && !p.reconnecting) {
+      tags.push("🔕推送未连·暂无法自动唤醒");
+    }
     if (p.trusted) {
       const ttl = formatTrustRemaining(p.trustRemainingMs);
       tags.push(ttl ? `协作✅(临时提级·${ttl})` : "协作✅");
@@ -276,7 +279,7 @@ function formatStatusText(s: RoomStatusSnapshot): string {
     }
     if (p.modeTag) tags.push(`模式:${p.modeTag}`);
     if (p.role) tags.push(`职责:${p.role}`);
-    const actTag = formatPeerActivityTag(p.activity);
+    const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
     if (actTag) tags.push(actTag);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
   }
@@ -519,7 +522,8 @@ async function executeJoinSubcommand(params: {
       if (p.isLeader) tags.push("👑leader");
       if (p.peerId === r.peerId) tags.push("你");
       if (p.role) tags.push(`职责:${p.role}`);
-      const actTag = formatPeerActivityTag(p.activity);
+      if (p.windowOpen === false) tags.push("🔕推送未连·暂无法自动唤醒");
+      const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
       if (actTag) tags.push(actTag);
       console.log(`  - ${p.displayName} (${p.peerId}) [${tags.join(" · ")}]`);
     }

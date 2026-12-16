@@ -4017,4 +4017,149 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(kickRes.action).toBe("local_kicked");
     await waitFor(() => !peerB.getStatus().peers.some((p) => p.peerId === rGhost.peerId));
   });
+
+  test("AGY Hub LS restart resilience: sibling session auto-heals idle AGY session, failed push preserves backlog, and unwakeable peers warn loudly in who & send receipts", async () => {
+    const { formatPeerActivityTag } = await import("../p2p/protocol");
+    const runtimeRoot = mkTemp("abg-agyheal-rt-");
+    const snapshotDir = mkTemp("abg-agyheal-snap-");
+    const indexDir = mkTemp("abg-agyheal-idx-");
+
+    const idleCid = "c9ab9d6a-14a5-4ee6-96f2-1a471ecd6371";
+    const activeCid = "a1111111-2222-3333-4444-555555555555";
+    const deletedCid = "d9999999-2222-3333-4444-555555555555";
+
+    let liveLsAddress = "127.0.0.1:51001";
+    let liveCsrfToken = "csrf-gen-1";
+    const pushed: Array<{ cid: string; lsAddress: string; text: string }> = [];
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      agyConversationProber: async ({ conversationId, lsAddress, csrfToken }) => {
+        if (lsAddress !== liveLsAddress || csrfToken !== liveCsrfToken) {
+          return { ok: false, authOrConnError: true };
+        }
+        if (conversationId === deletedCid) {
+          return { ok: false, authOrConnError: true };
+        }
+        return { ok: true, state: "idle", summary: `conv-${conversationId.slice(0, 8)}` };
+      },
+      agySender: async (ctx, text) => {
+        if (ctx.env.ANTIGRAVITY_LS_ADDRESS !== liveLsAddress || ctx.env.ANTIGRAVITY_CSRF_TOKEN !== liveCsrfToken) {
+          throw new Error("stale LS endpoint after Antigravity restart");
+        }
+        pushed.push({ cid: ctx.conversationId, lsAddress: ctx.env.ANTIGRAVITY_LS_ADDRESS!, text });
+        return { accepted: true };
+      },
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    // 1. Idle AGY (#75 UX) & Deleted AGY & Active AGY (#90) join the same room on LS gen-1
+    const jIdle = await gwControl(
+      gw,
+      `agy:${idleCid}`,
+      { action: "join", options: { room: "agy-heal-room", public: true, name: "UX" } },
+      { agentType: "agy", agyContext: { conversationId: idleCid, lsAddress: liveLsAddress, csrfToken: liveCsrfToken } },
+    );
+    const jActive = await gwControl(
+      gw,
+      `agy:${activeCid}`,
+      { action: "join", options: { room: "agy-heal-room", name: "ActiveCoord" } },
+      { agentType: "agy", agyContext: { conversationId: activeCid, lsAddress: liveLsAddress, csrfToken: liveCsrfToken } },
+    );
+    const jDeleted = await gwControl(
+      gw,
+      `agy:${deletedCid}`,
+      { action: "join", options: { room: "agy-heal-room", name: "ClosedAgy" } },
+      { agentType: "agy" }, // no agyContext -> windowOpen remains false once detached
+    );
+    expect(jIdle.ok && jActive.ok && jDeleted.ok).toBe(true);
+    const idlePeerId = (jIdle.data as any).peerId as string;
+    const deletedPeerId = (jDeleted.data as any).peerId as string;
+    await waitFor(async () => ((await gwControl(gw, `agy:${activeCid}`, { action: "who" }, { agentType: "agy" })).data as any).peers.length === 3);
+
+    // Wait for initial probe so `agyProbeEverSucceeded` becomes true for `idleCid`
+    await (gw as any).pollHostedSessionsActivity();
+
+    // 2. Simulate Antigravity Hub LS restart (new port + new CSRF token)!
+    //    `idleCid` still holds stale gen-1 endpoint while NO session has reported gen-2 yet.
+    liveLsAddress = "127.0.0.1:52002";
+    liveCsrfToken = "csrf-gen-2";
+
+    // Two probe polls detect dead LS -> proactively detach stale agyContext & mark `windowOpen = false`!
+    await (gw as any).pollHostedSessionsActivity();
+    await (gw as any).pollHostedSessionsActivity();
+    await waitFor(async () => {
+      const st = (await gwControl(gw, `agy:${activeCid}`, { action: "who" }, { agentType: "agy" })).data as any;
+      return st.peers.find((p: any) => p.peerId === idlePeerId)?.windowOpen === false;
+    });
+
+    // 3. Phenomenon 2 check:
+    //    - `formatPeerActivityTag` downgrades `🟢空闲` to `⏸️待恢复` when `windowOpen === false`
+    //    - `@mention` to an unwakeable peer (`windowOpen === false`) includes explicit warning in `send()` receipt!
+    const unwakeTag = formatPeerActivityTag({ state: "idle", summary: "UX review", updatedAt: Date.now() - 3 * 3600_000 }, Date.now(), {
+      windowOpen: false,
+    });
+    expect(unwakeTag).toContain("⏸️待恢复(3h)");
+    expect(unwakeTag).not.toContain("🟢空闲");
+
+    const sayWhileDown = await gwControl(
+      gw,
+      `agy:${activeCid}`,
+      { action: "say", text: `@${idlePeerId} 紧急探活，能收到吗？` },
+      { agentType: "agy" }, // intentionally NOT passing new agyContext yet!
+    );
+    expect(sayWhileDown.ok).toBe(true);
+    const sayData = sayWhileDown.data as any;
+    expect(sayData.unwakeableTargets?.length).toBe(1);
+    expect(sayData.info).toContain("推送通道未连接");
+    expect(sayData.info).toContain(idlePeerId);
+
+    // Confirm message was safely buffered in idleCid's pendingBacklog (never dropped!)
+    await waitFor(() => ((gw as any).sessions.get(`agy:${idleCid}`).pendingBacklog?.length ?? 0) === 1);
+
+    // 4. Phenomenon 1 check:
+    //    Active sibling (`activeCid`) runs ANY `abg` command carrying the new gen-2 LS credentials!
+    //    -> Gateway MUST auto-heal `idleCid` (same machine Hub LS + GetConversation verified for `idleCid` ONLY),
+    //       flip `windowOpen` back to `true`, flush its pending backlog, AND leave `deletedCid` unhealed!
+    await gwControl(
+      gw,
+      `agy:${activeCid}`,
+      { action: "status" },
+      { agentType: "agy", agyContext: { conversationId: activeCid, lsAddress: liveLsAddress, csrfToken: liveCsrfToken } },
+    );
+
+    await waitFor(() => pushed.some((p) => p.cid === idleCid && p.text.includes("离线积压") && p.text.includes("紧急探活")));
+    expect(pushed.find((p) => p.cid === idleCid)?.lsAddress).toBe("127.0.0.1:52002");
+    expect(pushed.some((p) => p.cid === deletedCid)).toBe(false);
+
+    await waitFor(async () => {
+      const st = (await gwControl(gw, `agy:${activeCid}`, { action: "who" }, { agentType: "agy" })).data as any;
+      return st.peers.find((p: any) => p.peerId === idlePeerId)?.windowOpen === true;
+    });
+
+    // 5. Subsequent `@idlePeerId` wakes `idleCid` live with NO unwakeable warning!
+    const sayAfterHeal = await gwControl(
+      gw,
+      `agy:${activeCid}`,
+      { action: "say", text: `@${idlePeerId} 恢复后派活测试` },
+      { agentType: "agy", agyContext: { conversationId: activeCid, lsAddress: liveLsAddress, csrfToken: liveCsrfToken } },
+    );
+    expect(sayAfterHeal.ok).toBe(true);
+    expect((sayAfterHeal.data as any).unwakeableTargets).toBeUndefined();
+    expect((sayAfterHeal.data as any).info).not.toContain("推送通道未连接");
+    await waitFor(() => pushed.some((p) => p.cid === idleCid && p.text.includes("恢复后派活测试")));
+
+    // 6. Deleted/closed conversation stays unwakeable and never steals another session's conversationId
+    const deletedSess = (gw as any).sessions.get(`agy:${deletedCid}`);
+    expect(deletedSess.agyContext).toBeNull();
+    expect(deletedPeerId).toBeTruthy();
+  });
 });

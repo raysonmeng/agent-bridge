@@ -196,6 +196,8 @@ export interface SendMessageResult {
   messageId?: string;
   deliveredPeers: number;
   queued: boolean;
+  /** Online targeted peer display names/IDs whose push wake channel is currently detached (`windowOpen === false`). */
+  unwakeableTargets?: string[];
   info: string;
 }
 
@@ -3737,6 +3739,24 @@ export class P2PRoomNode extends EventEmitter {
       };
     }
 
+    // Detect explicitly targeted online peers whose push/wake channel is currently detached (`windowOpen === false`),
+    // e.g. an Antigravity session after server restart before its LS/CSRF context refreshes, or a parked mailbox.
+    // Surface an explicit warning in the receipt so the sender never blindly waits for an auto-wake that won't happen!
+    const unwakeableTargets: string[] = [];
+    const directTargetIds: string[] = dmTo
+      ? [dmTo]
+      : mentions && mentions.length > 0 && !mentions.includes("*")
+        ? mentions
+        : [];
+    for (const pid of directTargetIds) {
+      if (pid === this.selfPeer.peerId) continue;
+      if (this.reconnecting.has(pid) || this.offlinePeers.has(pid)) continue;
+      const peer = this.knownPeers.get(pid);
+      if (peer && peer.windowOpen === false) {
+        unwakeableTargets.push(`${peer.displayName} (${peer.peerId})`);
+      }
+    }
+
     const tag = dmTo
       ? `（私信 ${dmTo}）`
       : mentions?.includes("*")
@@ -3749,6 +3769,10 @@ export class P2PRoomNode extends EventEmitter {
             : `（@${mentions.join(", ")}）`
           : "（无@广播）";
     const offlineNote = queuedForPeers.length > 0 ? `；另为离线成员 [${queuedForPeers.join("、")}] 暂存待上线补发` : "";
+    const unwakeableNote =
+      unwakeableTargets.length > 0
+        ? `；⚠️ 以下目标当前推送通道未连接（消息已入盒但暂无法自动唤醒，需对方窗口恢复连接或执行任意 abg 命令）：[${unwakeableTargets.join("、")}]`
+        : "";
     const missingNote =
       missingMentionQueries.length > 0
         ? `；⚠️ 以下 @ 目标已不在房间、未送达：${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("；")}`
@@ -3762,7 +3786,8 @@ export class P2PRoomNode extends EventEmitter {
       messageId: payload.messageId,
       deliveredPeers: delivered,
       queued: queuedForPeers.length > 0,
-      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}${missingNote}）${broadcastNudge}`,
+      ...(unwakeableTargets.length > 0 ? { unwakeableTargets } : {}),
+      info: `已发送到房间「${this.roomId}」${tag}（投递至 ${delivered} 个在线节点${offlineNote}${unwakeableNote}${missingNote}）${broadcastNudge}`,
     };
   }
 

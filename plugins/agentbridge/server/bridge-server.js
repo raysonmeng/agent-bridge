@@ -13870,12 +13870,15 @@ function formatJoinNumber(num) {
     return "";
   return num < 10 ? `#0${num}` : `#${num}`;
 }
-function formatPeerActivityTag(activity, now = Date.now()) {
+function formatPeerActivityTag(activity, now = Date.now(), opts = {}) {
   if (!activity)
     return "";
   const elapsedSec = Math.max(0, Math.floor((now - activity.updatedAt) / 1000));
   const dur = elapsedSec >= 3600 ? `${Math.floor(elapsedSec / 3600)}h` : elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m` : elapsedSec >= 5 ? `${elapsedSec}s` : "";
   const durStr = dur ? `(${dur})` : "";
+  if (opts.windowOpen === false) {
+    return activity.summary ? `\u23F8\uFE0F\u5F85\u6062\u590D${durStr}\xB7\u4E0A\u6B21: ${activity.summary}` : `\u23F8\uFE0F\u5F85\u6062\u590D${durStr}`;
+  }
   if (activity.state === "busy") {
     return activity.summary ? `\uD83D\uDFE1\u5FD9\u788C${durStr}: ${activity.summary}` : `\uD83D\uDFE1\u5FD9\u788C${durStr}`;
   }
@@ -15442,7 +15445,9 @@ class ClaudeAdapter extends EventEmitter {
             tags.push("\u4F60");
           if (p.role)
             tags.push(`\u804C\u8D23:${p.role}`);
-          const actTag = formatPeerActivityTag(p.activity);
+          if (p.windowOpen === false)
+            tags.push("\uD83D\uDD15\u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192");
+          const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
           if (actTag)
             tags.push(actTag);
           return `  - ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`;
@@ -15547,6 +15552,9 @@ class ClaudeAdapter extends EventEmitter {
           tags.push("\u79BB\u7EBF");
         else if (!p.connected)
           tags.push("\u7ECF\u4E2D\u7EE7");
+        if (p.windowOpen === false && !p.offline && !p.reconnecting) {
+          tags.push("\uD83D\uDD15\u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192");
+        }
         if (p.trusted)
           tags.push("\u534F\u4F5C\u2705");
         else if (p.watched)
@@ -15557,7 +15565,7 @@ class ClaudeAdapter extends EventEmitter {
           tags.push(`\u6A21\u5F0F:${p.modeTag}`);
         if (p.role)
           tags.push(`\u804C\u8D23:${p.role}`);
-        const actTag = formatPeerActivityTag(p.activity);
+        const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
         if (actTag)
           tags.push(actTag);
         return `- ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`;
@@ -15773,10 +15781,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.4", "0.0.0-source"),
-  commit: defineString("b258b52", "source"),
+  commit: defineString("84b28fc", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("e3ae2c6098de", "source")
+  codeHash: defineString("86e945df67ca", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -19235,8 +19243,21 @@ class P2PRoomNode extends EventEmitter2 {
         info: `\u5F53\u524D\u623F\u95F4\u300C${this.roomId}\u300D\u6682\u65E0\u5176\u4ED6\u5728\u7EBF\u6210\u5458\uFF08\u53EF\u7528 /abg invite \u9080\u8BF7\u522B\u4EBA\u52A0\u5165\uFF09`
       };
     }
+    const unwakeableTargets = [];
+    const directTargetIds = dmTo ? [dmTo] : mentions && mentions.length > 0 && !mentions.includes("*") ? mentions : [];
+    for (const pid of directTargetIds) {
+      if (pid === this.selfPeer.peerId)
+        continue;
+      if (this.reconnecting.has(pid) || this.offlinePeers.has(pid))
+        continue;
+      const peer = this.knownPeers.get(pid);
+      if (peer && peer.windowOpen === false) {
+        unwakeableTargets.push(`${peer.displayName} (${peer.peerId})`);
+      }
+    }
     const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? autoExtractedMentions ? "\uFF08\u81EA\u52A8\u8BC6\u522B @\u6240\u6709\u4EBA\uFF09" : "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? autoExtractedMentions ? `\uFF08\u81EA\u52A8\u8BC6\u522B @${mentions.join(", ")}\uFF09` : `\uFF08@${mentions.join(", ")}\uFF09` : "\uFF08\u65E0@\u5E7F\u64AD\uFF09";
     const offlineNote = queuedForPeers.length > 0 ? `\uFF1B\u53E6\u4E3A\u79BB\u7EBF\u6210\u5458 [${queuedForPeers.join("\u3001")}] \u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1` : "";
+    const unwakeableNote = unwakeableTargets.length > 0 ? `\uFF1B\u26A0\uFE0F \u4EE5\u4E0B\u76EE\u6807\u5F53\u524D\u63A8\u9001\u901A\u9053\u672A\u8FDE\u63A5\uFF08\u6D88\u606F\u5DF2\u5165\u76D2\u4F46\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192\uFF0C\u9700\u5BF9\u65B9\u7A97\u53E3\u6062\u590D\u8FDE\u63A5\u6216\u6267\u884C\u4EFB\u610F abg \u547D\u4EE4\uFF09\uFF1A[${unwakeableTargets.join("\u3001")}]` : "";
     const missingNote = missingMentionQueries.length > 0 ? `\uFF1B\u26A0\uFE0F \u4EE5\u4E0B @ \u76EE\u6807\u5DF2\u4E0D\u5728\u623F\u95F4\u3001\u672A\u9001\u8FBE\uFF1A${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("\uFF1B")}` : "";
     const broadcastNudge = !dmTo && (!mentions || mentions.length === 0) ? "\u3002\uD83D\uDCA1\u63D0\u793A\uFF1A\u672C\u6761\u672A @ \u4EFB\u4F55\u6210\u5458\uFF08\u9ED8\u8BA4\u4EC5@\u6A21\u5F0F\u4E0B\u7684\u6210\u5458\u4E0D\u4F1A\u81EA\u52A8\u5524\u9192\uFF09\uFF1B\u9762\u5411\u7279\u5B9A\u6210\u5458\u8BF7\u5C3D\u91CF\u4F20 mentions/--mention \u6216\u6B63\u6587\u5199 @\u5BF9\u65B9\uFF0C\u4EC5\u9700\u5168\u623F\u516C\u544A\u65F6\u518D\u4F7F\u7528\u5E7F\u64AD\u6216 --all" : "";
     return {
@@ -19244,7 +19265,8 @@ class P2PRoomNode extends EventEmitter2 {
       messageId: payload.messageId,
       deliveredPeers: delivered,
       queued: queuedForPeers.length > 0,
-      info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}${missingNote}\uFF09${broadcastNudge}`
+      ...unwakeableTargets.length > 0 ? { unwakeableTargets } : {},
+      info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}${unwakeableNote}${missingNote}\uFF09${broadcastNudge}`
     };
   }
   enqueuePeerOfflineOutbox(peerId, payload) {
@@ -20288,6 +20310,9 @@ function formatQuickStatusText() {
         tags.push("\u79BB\u7EBF");
       else if (!p.connected)
         tags.push("\u7ECF\u4E2D\u7EE7");
+      if (p.windowOpen === false && !p.offline && !p.reconnecting) {
+        tags.push("\uD83D\uDD15\u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192");
+      }
       if (p.trusted)
         tags.push("\u534F\u4F5C\u2705");
       else if (p.watched)
@@ -20298,7 +20323,7 @@ function formatQuickStatusText() {
         tags.push(`\u6A21\u5F0F:${p.modeTag}`);
       if (p.role)
         tags.push(`\u804C\u8D23:${p.role}`);
-      const actTag = formatPeerActivityTag(p.activity);
+      const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
       if (actTag)
         tags.push(actTag);
       return `- ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`;
@@ -20493,7 +20518,9 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
           tags.push("\u4F60");
         if (p.role)
           tags.push(`\u804C\u8D23:${p.role}`);
-        const actTag = formatPeerActivityTag(p.activity);
+        if (p.windowOpen === false)
+          tags.push("\uD83D\uDD15\u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192");
+        const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
         if (actTag)
           tags.push(actTag);
         return `  - ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`;

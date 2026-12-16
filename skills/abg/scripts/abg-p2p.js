@@ -740,12 +740,15 @@ function formatJoinNumber(num) {
     return "";
   return num < 10 ? `#0${num}` : `#${num}`;
 }
-function formatPeerActivityTag(activity, now = Date.now()) {
+function formatPeerActivityTag(activity, now = Date.now(), opts = {}) {
   if (!activity)
     return "";
   const elapsedSec = Math.max(0, Math.floor((now - activity.updatedAt) / 1000));
   const dur = elapsedSec >= 3600 ? `${Math.floor(elapsedSec / 3600)}h` : elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m` : elapsedSec >= 5 ? `${elapsedSec}s` : "";
   const durStr = dur ? `(${dur})` : "";
+  if (opts.windowOpen === false) {
+    return activity.summary ? `\u23F8\uFE0F\u5F85\u6062\u590D${durStr}\xB7\u4E0A\u6B21: ${activity.summary}` : `\u23F8\uFE0F\u5F85\u6062\u590D${durStr}`;
+  }
   if (activity.state === "busy") {
     return activity.summary ? `\uD83D\uDFE1\u5FD9\u788C${durStr}: ${activity.summary}` : `\uD83D\uDFE1\u5FD9\u788C${durStr}`;
   }
@@ -3811,10 +3814,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.4", "0.0.0-source"),
-    commit: defineString("b258b52", "source"),
+    commit: defineString("84b28fc", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("e3ae2c6098de", "source")
+    codeHash: defineString("86e945df67ca", "source")
   });
 });
 
@@ -7797,8 +7800,21 @@ var init_p2p_room_node = __esm(() => {
           info: `\u5F53\u524D\u623F\u95F4\u300C${this.roomId}\u300D\u6682\u65E0\u5176\u4ED6\u5728\u7EBF\u6210\u5458\uFF08\u53EF\u7528 /abg invite \u9080\u8BF7\u522B\u4EBA\u52A0\u5165\uFF09`
         };
       }
+      const unwakeableTargets = [];
+      const directTargetIds = dmTo ? [dmTo] : mentions && mentions.length > 0 && !mentions.includes("*") ? mentions : [];
+      for (const pid of directTargetIds) {
+        if (pid === this.selfPeer.peerId)
+          continue;
+        if (this.reconnecting.has(pid) || this.offlinePeers.has(pid))
+          continue;
+        const peer = this.knownPeers.get(pid);
+        if (peer && peer.windowOpen === false) {
+          unwakeableTargets.push(`${peer.displayName} (${peer.peerId})`);
+        }
+      }
       const tag = dmTo ? `\uFF08\u79C1\u4FE1 ${dmTo}\uFF09` : mentions?.includes("*") ? autoExtractedMentions ? "\uFF08\u81EA\u52A8\u8BC6\u522B @\u6240\u6709\u4EBA\uFF09" : "\uFF08@\u6240\u6709\u4EBA\uFF09" : mentions ? autoExtractedMentions ? `\uFF08\u81EA\u52A8\u8BC6\u522B @${mentions.join(", ")}\uFF09` : `\uFF08@${mentions.join(", ")}\uFF09` : "\uFF08\u65E0@\u5E7F\u64AD\uFF09";
       const offlineNote = queuedForPeers.length > 0 ? `\uFF1B\u53E6\u4E3A\u79BB\u7EBF\u6210\u5458 [${queuedForPeers.join("\u3001")}] \u6682\u5B58\u5F85\u4E0A\u7EBF\u8865\u53D1` : "";
+      const unwakeableNote = unwakeableTargets.length > 0 ? `\uFF1B\u26A0\uFE0F \u4EE5\u4E0B\u76EE\u6807\u5F53\u524D\u63A8\u9001\u901A\u9053\u672A\u8FDE\u63A5\uFF08\u6D88\u606F\u5DF2\u5165\u76D2\u4F46\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192\uFF0C\u9700\u5BF9\u65B9\u7A97\u53E3\u6062\u590D\u8FDE\u63A5\u6216\u6267\u884C\u4EFB\u610F abg \u547D\u4EE4\uFF09\uFF1A[${unwakeableTargets.join("\u3001")}]` : "";
       const missingNote = missingMentionQueries.length > 0 ? `\uFF1B\u26A0\uFE0F \u4EE5\u4E0B @ \u76EE\u6807\u5DF2\u4E0D\u5728\u623F\u95F4\u3001\u672A\u9001\u8FBE\uFF1A${missingMentionQueries.map((q) => this.describeMissingTarget(q)).join("\uFF1B")}` : "";
       const broadcastNudge = !dmTo && (!mentions || mentions.length === 0) ? "\u3002\uD83D\uDCA1\u63D0\u793A\uFF1A\u672C\u6761\u672A @ \u4EFB\u4F55\u6210\u5458\uFF08\u9ED8\u8BA4\u4EC5@\u6A21\u5F0F\u4E0B\u7684\u6210\u5458\u4E0D\u4F1A\u81EA\u52A8\u5524\u9192\uFF09\uFF1B\u9762\u5411\u7279\u5B9A\u6210\u5458\u8BF7\u5C3D\u91CF\u4F20 mentions/--mention \u6216\u6B63\u6587\u5199 @\u5BF9\u65B9\uFF0C\u4EC5\u9700\u5168\u623F\u516C\u544A\u65F6\u518D\u4F7F\u7528\u5E7F\u64AD\u6216 --all" : "";
       return {
@@ -7806,7 +7822,8 @@ var init_p2p_room_node = __esm(() => {
         messageId: payload.messageId,
         deliveredPeers: delivered,
         queued: queuedForPeers.length > 0,
-        info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}${missingNote}\uFF09${broadcastNudge}`
+        ...unwakeableTargets.length > 0 ? { unwakeableTargets } : {},
+        info: `\u5DF2\u53D1\u9001\u5230\u623F\u95F4\u300C${this.roomId}\u300D${tag}\uFF08\u6295\u9012\u81F3 ${delivered} \u4E2A\u5728\u7EBF\u8282\u70B9${offlineNote}${unwakeableNote}${missingNote}\uFF09${broadcastNudge}`
       };
     }
     enqueuePeerOfflineOutbox(peerId, payload) {
@@ -8504,6 +8521,8 @@ class P2PGatewayServer {
   shuttingDown = false;
   agyReplyRunner;
   agySender;
+  agyConversationProber;
+  latestAgyLsEndpoint = null;
   codexQueueSender;
   sessionIdleTtlMs;
   reapIntervalMs;
@@ -8514,6 +8533,7 @@ class P2PGatewayServer {
     this.snapshotDir = opts.snapshotDir ?? defaultSnapshotDir();
     this.controlSecret = generateGatewaySecret();
     this.agySender = opts.agySender ?? ((ctx, text) => sendAntigravityMessage(ctx, text));
+    this.agyConversationProber = opts.agyConversationProber ?? ((p) => this.defaultProbeAgyConversation(p));
     this.codexQueueSender = opts.codexQueueSender ?? ((p) => sendCodexQueueMessage(p));
     this.sessionIdleTtlMs = opts.sessionIdleTtlMs ?? resolveSessionIdleTtlMs();
     this.reapIntervalMs = opts.reapIntervalMs ?? 30000;
@@ -8779,6 +8799,8 @@ class P2PGatewayServer {
       agyFlushTimer: null,
       agySending: false,
       agyDeliveryFailures: 0,
+      agyProbeFailures: 0,
+      agyProbeEverSucceeded: false,
       codexQueueContext: initialCodexQueue,
       codexQueuePending: [],
       codexQueueFlushTimer: null,
@@ -8834,15 +8856,15 @@ class P2PGatewayServer {
           trusted: ev.trusted,
           externalAsk: ev.externalAsk,
           ...ev.overheardTargets ? { overheardTargets: ev.overheardTargets } : {},
-          originPeerId: ev.item.originPeerId
+          originPeerId: ev.item.originPeerId,
+          item: ev.item
         });
         this.scheduleAgyFlush(hosted);
       } else {
-        if (hosted.pendingBacklog.length >= MAX_PENDING_BACKLOG) {
-          hosted.pendingBacklog.shift();
-          hosted.droppedBacklogCount++;
+        this.pushAgyBacklogItem(hosted, ev.item);
+        if (this.latestAgyLsEndpoint) {
+          this.tryAutoHealAgySession(hosted, this.latestAgyLsEndpoint);
         }
-        hosted.pendingBacklog.push(ev.item);
       }
     });
     node.on("systemNotice", (ev) => {
@@ -8885,6 +8907,54 @@ class P2PGatewayServer {
     this.sessions.set(sessionKey, hosted);
     return hosted;
   }
+  pushAgyBacklogItem(sess, item) {
+    if (sess.pendingBacklog.length >= MAX_PENDING_BACKLOG) {
+      sess.pendingBacklog.shift();
+      sess.droppedBacklogCount++;
+    }
+    sess.pendingBacklog.push(item);
+  }
+  flushPendingAgyBacklog(sess) {
+    if (sess.pendingBacklog.length === 0 || !sess.node.active || !sess.agyContext)
+      return;
+    const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
+    const dropped = sess.droppedBacklogCount;
+    sess.droppedBacklogCount = 0;
+    const dropNote = dropped > 0 ? `\uFF08\u53E6\u4E22\u5F03 ${dropped} \u6761\uFF0C\u89C1 abg inbox\uFF09` : "";
+    const selfId = sess.node.currentPeerId;
+    const summary = [
+      `\uD83D\uDCEC[\u79BB\u7EBF\u79EF\u538B \xB7 \u5171 ${missed.length} \u6761${dropNote}]`,
+      ...missed.map((item) => formatBacklogItemLine(item, selfId))
+    ].join(`
+`);
+    sess.agyQueue.push({ text: summary, trusted: false, backlog: true });
+    this.scheduleAgyFlush(sess);
+  }
+  applyValidatedAgyContext(sess, reg, opts = {}) {
+    try {
+      const ctx = antigravityContext({
+        ANTIGRAVITY_CONVERSATION_ID: reg.conversationId,
+        ANTIGRAVITY_LS_ADDRESS: reg.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: reg.csrfToken,
+        ...reg.pathEnv ? { PATH: reg.pathEnv } : { PATH: process.env.PATH }
+      });
+      sess.agyContext = ctx;
+      sess.agyDeliveryFailures = 0;
+      sess.agyProbeFailures = 0;
+      if (opts.probeVerified) {
+        sess.agyProbeEverSucceeded = true;
+      }
+      sess.node.setWindowOpen(true);
+      if (opts.probeActivity !== false) {
+        this.probeAgySessionActivity(sess);
+      }
+      this.flushPendingAgyBacklog(sess);
+      return true;
+    } catch (err) {
+      this.log(`[${sess.sessionKey}] ignored invalid agyContext refresh: ${String(err)}`);
+      return false;
+    }
+  }
   refreshAgyContext(sess, reg) {
     if (!reg || !reg.conversationId || !reg.lsAddress || !reg.csrfToken)
       return;
@@ -8895,33 +8965,85 @@ class P2PGatewayServer {
         return;
       }
     }
-    try {
-      const ctx = antigravityContext({
-        ANTIGRAVITY_CONVERSATION_ID: reg.conversationId,
-        ANTIGRAVITY_LS_ADDRESS: reg.lsAddress,
-        ANTIGRAVITY_CSRF_TOKEN: reg.csrfToken,
-        ...reg.pathEnv ? { PATH: reg.pathEnv } : { PATH: process.env.PATH }
-      });
-      sess.agyContext = ctx;
-      sess.agyDeliveryFailures = 0;
-      sess.node.setWindowOpen(true);
-      this.probeAgySessionActivity(sess);
-      if (sess.pendingBacklog.length > 0 && sess.node.active) {
-        const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
-        const dropped = sess.droppedBacklogCount;
-        sess.droppedBacklogCount = 0;
-        const dropNote = dropped > 0 ? `\uFF08\u53E6\u4E22\u5F03 ${dropped} \u6761\uFF0C\u89C1 abg inbox\uFF09` : "";
-        const selfId = sess.node.currentPeerId;
-        const summary = [
-          `\uD83D\uDCEC[\u79BB\u7EBF\u79EF\u538B \xB7 \u5171 ${missed.length} \u6761${dropNote}]`,
-          ...missed.map((item) => formatBacklogItemLine(item, selfId))
-        ].join(`
-`);
-        sess.agyQueue.push({ text: summary, trusted: false, backlog: true });
-        this.scheduleAgyFlush(sess);
+    const ok = this.applyValidatedAgyContext(sess, reg, { probeActivity: true });
+    if (!ok)
+      return;
+    const endpoint = {
+      lsAddress: reg.lsAddress,
+      csrfToken: reg.csrfToken,
+      ...reg.pathEnv ? { pathEnv: reg.pathEnv } : {}
+    };
+    const endpointChanged = !this.latestAgyLsEndpoint || this.latestAgyLsEndpoint.lsAddress !== endpoint.lsAddress || this.latestAgyLsEndpoint.csrfToken !== endpoint.csrfToken;
+    this.latestAgyLsEndpoint = endpoint;
+    for (const sibling of [...this.sessions.values()]) {
+      if (sibling === sess || sibling.agentType !== "agy" || !sibling.node.active)
+        continue;
+      if (!sibling.sessionKey.startsWith("agy:"))
+        continue;
+      const curAddr = sibling.agyContext?.env.ANTIGRAVITY_LS_ADDRESS;
+      const curCsrf = sibling.agyContext?.env.ANTIGRAVITY_CSRF_TOKEN;
+      const needsHeal = !sibling.agyContext || endpointChanged && (curAddr !== endpoint.lsAddress || curCsrf !== endpoint.csrfToken);
+      if (needsHeal) {
+        this.tryAutoHealAgySession(sibling, endpoint);
       }
-    } catch (err) {
-      this.log(`[${sess.sessionKey}] ignored invalid agyContext refresh: ${String(err)}`);
+    }
+  }
+  async tryAutoHealAgySession(sess, endpoint) {
+    if (this.shuttingDown || sess.agentType !== "agy" || !sess.node.active)
+      return false;
+    if (!sess.sessionKey.startsWith("agy:"))
+      return false;
+    const conversationId = sess.sessionKey.slice("agy:".length);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId)) {
+      return false;
+    }
+    const probe = await this.agyConversationProber({
+      conversationId,
+      lsAddress: endpoint.lsAddress,
+      csrfToken: endpoint.csrfToken
+    }).catch(() => ({ ok: false }));
+    if (!probe.ok || !sess.node.active || this.shuttingDown)
+      return false;
+    const wasDetached = sess.agyContext === null;
+    const applied = this.applyValidatedAgyContext(sess, {
+      conversationId,
+      lsAddress: endpoint.lsAddress,
+      csrfToken: endpoint.csrfToken,
+      pathEnv: endpoint.pathEnv
+    }, { probeActivity: false, probeVerified: true });
+    if (applied) {
+      if (probe.state) {
+        sess.node.setActivity(probe.state, probe.summary);
+      }
+      if (wasDetached) {
+        this.log(`[${sess.sessionKey}] auto-healed Antigravity delivery context via live local Hub LS`);
+      }
+    }
+    return applied;
+  }
+  async defaultProbeAgyConversation(params) {
+    try {
+      const res = await fetch(`http://${params.lsAddress}/product.v1.ConversationService/GetConversation`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": params.csrfToken
+        },
+        body: JSON.stringify({ conversationId: params.conversationId }),
+        signal: AbortSignal.timeout(1200)
+      });
+      if (!res.ok) {
+        const authOrConnError = res.status === 401 || res.status === 403 || res.status === 404;
+        return { ok: false, authOrConnError };
+      }
+      const data = await res.json();
+      const runState = data.state?.runState ?? "";
+      const state = runState === "RUN_STATE_RUNNING" ? "busy" : "idle";
+      const summary = (data.state?.summary || data.annotations?.title || "").trim() || undefined;
+      return { ok: true, state, summary };
+    } catch {
+      return { ok: false, authOrConnError: true };
     }
   }
   async pollHostedSessionsActivity() {
@@ -8932,8 +9054,12 @@ class P2PGatewayServer {
       for (const sess of [...this.sessions.values()]) {
         if (!sess.node.active)
           continue;
-        if (sess.agentType === "agy" && sess.agyContext) {
-          await this.probeAgySessionActivity(sess);
+        if (sess.agentType === "agy") {
+          if (sess.agyContext) {
+            await this.probeAgySessionActivity(sess);
+          } else if (this.latestAgyLsEndpoint) {
+            await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
+          }
         } else if (sess.codexQueueContext?.threadId) {
           this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
         }
@@ -8950,25 +9076,35 @@ class P2PGatewayServer {
     const csrf = ctx.env.ANTIGRAVITY_CSRF_TOKEN;
     if (!lsAddr || !csrf)
       return;
-    try {
-      const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/GetConversation`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Connect-Protocol-Version": "1",
-          "x-antigravity-csrf-token": csrf
-        },
-        body: JSON.stringify({ conversationId: ctx.conversationId }),
-        signal: AbortSignal.timeout(1200)
-      });
-      if (!res.ok)
-        return;
-      const data = await res.json();
-      const runState = data.state?.runState ?? "";
-      const state = runState === "RUN_STATE_RUNNING" ? "busy" : "idle";
-      const summary = (data.state?.summary || data.annotations?.title || "").trim() || undefined;
-      sess.node.setActivity(state, summary);
-    } catch {}
+    const probe = await this.agyConversationProber({
+      conversationId: ctx.conversationId,
+      lsAddress: lsAddr,
+      csrfToken: csrf
+    }).catch(() => ({ ok: false, authOrConnError: true }));
+    if (probe.ok) {
+      sess.agyProbeEverSucceeded = true;
+      sess.agyProbeFailures = 0;
+      if (probe.state) {
+        sess.node.setActivity(probe.state, probe.summary);
+      }
+      return;
+    }
+    if (probe.authOrConnError) {
+      if (this.latestAgyLsEndpoint && (this.latestAgyLsEndpoint.lsAddress !== lsAddr || this.latestAgyLsEndpoint.csrfToken !== csrf)) {
+        const healed = await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
+        if (healed)
+          return;
+      }
+      if (sess.agyProbeEverSucceeded) {
+        sess.agyProbeFailures++;
+        if (sess.agyProbeFailures >= 2 && sess.agyContext === ctx) {
+          this.log(`[${sess.sessionKey}] Antigravity LS probe failed ${sess.agyProbeFailures}x (LS restarted/closed); detaching stale agyContext and marking window closed`);
+          sess.agyContext = null;
+          sess.agyProbeFailures = 0;
+          sess.node.setWindowOpen(false);
+        }
+      }
+    }
   }
   probeCodexSessionActivity(sess, threadId) {
     if (!sess.node.active || !threadId)
@@ -9117,6 +9253,7 @@ ${replyHint}` : batch.join(`
     try {
       while (sess.agyQueue.length > 0 && !this.shuttingDown && sess.agyContext) {
         const first = sess.agyQueue.shift();
+        const batchEntries = [first];
         const batch = [first.text];
         let totalLen = first.text.length;
         const firstIsSystem = first.system === true;
@@ -9127,6 +9264,7 @@ ${replyHint}` : batch.join(`
           if (totalLen + next.text.length + 2 > AGY_MAX_BATCH_CHARS)
             break;
           sess.agyQueue.shift();
+          batchEntries.push(next);
           batch.push(next.text);
           totalLen += next.text.length + 2;
         }
@@ -9140,12 +9278,40 @@ ${replyHint}` : batch.join(`
         if (payload.length > AGY_MAX_BATCH_CHARS) {
           payload = `${payload.slice(0, AGY_MAX_BATCH_CHARS - 20)}\u2026\uFF08\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u89C1 abg inbox\uFF09`;
         }
+        const currentCtx = sess.agyContext;
         try {
-          await this.agySender(sess.agyContext, payload);
+          await this.agySender(currentCtx, payload);
           sess.agyDeliveryFailures = 0;
         } catch {
+          const curAddr = currentCtx.env.ANTIGRAVITY_LS_ADDRESS;
+          const curCsrf = currentCtx.env.ANTIGRAVITY_CSRF_TOKEN;
+          let recovered = false;
+          if (this.latestAgyLsEndpoint && (this.latestAgyLsEndpoint.lsAddress !== curAddr || this.latestAgyLsEndpoint.csrfToken !== curCsrf)) {
+            const healed = await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
+            if (healed && sess.agyContext) {
+              try {
+                await this.agySender(sess.agyContext, payload);
+                sess.agyDeliveryFailures = 0;
+                recovered = true;
+              } catch {
+                recovered = false;
+              }
+            }
+          }
+          if (recovered)
+            continue;
+          for (const entry of batchEntries) {
+            if (entry.item && !entry.system && !entry.backlog) {
+              this.pushAgyBacklogItem(sess, entry.item);
+            }
+          }
           sess.agyDeliveryFailures++;
           if (sess.agyDeliveryFailures >= 3) {
+            for (const rem of sess.agyQueue) {
+              if (rem.item && !rem.system && !rem.backlog) {
+                this.pushAgyBacklogItem(sess, rem.item);
+              }
+            }
             this.log(`[${sess.sessionKey}] agy delivery failed 3x (window restarted/closed); detaching stale agyContext and keeping room alive`);
             sess.agyContext = null;
             sess.agyQueue.length = 0;
@@ -10336,6 +10502,9 @@ function formatStatusText(s) {
       tags.push("\u79BB\u7EBF");
     else if (!p.connected)
       tags.push("\u7ECF\u4E2D\u7EE7");
+    if (p.windowOpen === false && !p.offline && !p.reconnecting) {
+      tags.push("\uD83D\uDD15\u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192");
+    }
     if (p.trusted) {
       const ttl = formatTrustRemaining(p.trustRemainingMs);
       tags.push(ttl ? `\u534F\u4F5C\u2705(\u4E34\u65F6\u63D0\u7EA7\xB7${ttl})` : "\u534F\u4F5C\u2705");
@@ -10348,7 +10517,7 @@ function formatStatusText(s) {
       tags.push(`\u6A21\u5F0F:${p.modeTag}`);
     if (p.role)
       tags.push(`\u804C\u8D23:${p.role}`);
-    const actTag = formatPeerActivityTag(p.activity);
+    const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
     if (actTag)
       tags.push(actTag);
     lines.push(`  - ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`);
@@ -10558,7 +10727,9 @@ async function executeJoinSubcommand(params) {
         tags.push("\u4F60");
       if (p.role)
         tags.push(`\u804C\u8D23:${p.role}`);
-      const actTag = formatPeerActivityTag(p.activity);
+      if (p.windowOpen === false)
+        tags.push("\uD83D\uDD15\u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192");
+      const actTag = formatPeerActivityTag(p.activity, undefined, { windowOpen: p.windowOpen });
       if (actTag)
         tags.push(actTag);
       console.log(`  - ${p.displayName} (${p.peerId}) [${tags.join(" \xB7 ")}]`);

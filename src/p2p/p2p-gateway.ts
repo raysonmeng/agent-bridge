@@ -46,10 +46,14 @@ interface HostedSession {
   sessionToken: string;
   /** In-memory only Antigravity delivery context — NEVER persisted to disk. */
   agyContext: ReturnType<typeof antigravityContext> | null;
-  agyQueue: Array<{ text: string; trusted: boolean; externalAsk?: boolean; overheardTargets?: string; originPeerId?: string; backlog?: boolean; system?: boolean }>;
+  agyQueue: Array<{ text: string; trusted: boolean; externalAsk?: boolean; overheardTargets?: string; originPeerId?: string; backlog?: boolean; system?: boolean; item?: InboxItem }>;
   agyFlushTimer: ReturnType<typeof setTimeout> | null;
   agySending: boolean;
   agyDeliveryFailures: number;
+  /** Consecutive GetConversation probe failures against `agyContext` (detects Antigravity LS restarts proactively). */
+  agyProbeFailures: number;
+  /** True once this `agyContext` has been observed reachable via GetConversation (avoids detaching synthetic test stubs). */
+  agyProbeEverSucceeded: boolean;
   /** Native standalone Codex CLI `codex queue` wake channel (persisted implicitly via sessionKey `codex-queue:<threadId>`). */
   codexQueueContext: CodexQueueRegistration | null;
   codexQueuePending: Array<{ text: string; trusted: boolean; externalAsk?: boolean; overheardTargets?: string; originPeerId?: string; system?: boolean }>;
@@ -147,6 +151,12 @@ export interface GatewayOptions {
   throttleLoopback?: boolean;
   /** Optional custom Antigravity sender (for unit testing backlog flush). */
   agySender?: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
+  /** Optional custom Antigravity conversation probe (for unit testing LS auto-heal & restart detection). */
+  agyConversationProber?: (params: {
+    conversationId: string;
+    lsAddress: string;
+    csrfToken: string;
+  }) => Promise<{ ok: boolean; state?: "busy" | "idle"; summary?: string; authOrConnError?: boolean }>;
   /** Optional custom Codex queue sender (for unit testing standalone/desktop codex queue wake). */
   codexQueueSender?: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string; desktop?: boolean }) => Promise<unknown>;
   log?: (msg: string) => void;
@@ -172,6 +182,13 @@ export class P2PGatewayServer {
   private shuttingDown = false;
   private agyReplyRunner: string;
   private readonly agySender: (ctx: ReturnType<typeof antigravityContext>, text: string) => Promise<unknown>;
+  private readonly agyConversationProber: (params: {
+    conversationId: string;
+    lsAddress: string;
+    csrfToken: string;
+  }) => Promise<{ ok: boolean; state?: "busy" | "idle"; summary?: string; authOrConnError?: boolean }>;
+  /** In-memory only latest validated local Antigravity Hub LS endpoint (never persisted to disk; used strictly to heal sibling `agy:<cid>` sessions on THIS machine after LS/gateway restarts). */
+  private latestAgyLsEndpoint: { lsAddress: string; csrfToken: string; pathEnv?: string } | null = null;
   private readonly codexQueueSender: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string; desktop?: boolean }) => Promise<unknown>;
   private readonly sessionIdleTtlMs: number;
   private readonly reapIntervalMs: number;
@@ -183,6 +200,7 @@ export class P2PGatewayServer {
     this.snapshotDir = opts.snapshotDir ?? defaultSnapshotDir();
     this.controlSecret = generateGatewaySecret();
     this.agySender = opts.agySender ?? ((ctx, text) => sendAntigravityMessage(ctx, text));
+    this.agyConversationProber = opts.agyConversationProber ?? ((p) => this.defaultProbeAgyConversation(p));
     this.codexQueueSender = opts.codexQueueSender ?? ((p) => sendCodexQueueMessage(p));
     this.sessionIdleTtlMs = opts.sessionIdleTtlMs ?? resolveSessionIdleTtlMs();
     this.reapIntervalMs = opts.reapIntervalMs ?? 30_000;
@@ -540,6 +558,8 @@ export class P2PGatewayServer {
       agyFlushTimer: null,
       agySending: false,
       agyDeliveryFailures: 0,
+      agyProbeFailures: 0,
+      agyProbeEverSucceeded: false,
       codexQueueContext: initialCodexQueue,
       codexQueuePending: [],
       codexQueueFlushTimer: null,
@@ -604,17 +624,18 @@ export class P2PGatewayServer {
           externalAsk: ev.externalAsk,
           ...(ev.overheardTargets ? { overheardTargets: ev.overheardTargets } : {}),
           originPeerId: ev.item.originPeerId,
+          item: ev.item,
         });
         this.scheduleAgyFlush(hosted);
       } else {
-        // Antigravity window restarted and hasn't refreshed its in-memory CSRF/LS context yet:
+        // Antigravity window/LS restarted and hasn't refreshed its in-memory CSRF/LS context yet:
         // store raw InboxItem (NEVER renderedText with trusted instruction marker) so backlog
-        // is flushed strictly as read-only confirmation summary.
-        if (hosted.pendingBacklog.length >= MAX_PENDING_BACKLOG) {
-          hosted.pendingBacklog.shift();
-          hosted.droppedBacklogCount++;
+        // is flushed strictly as read-only confirmation summary, AND try healing immediately if
+        // another active local AGY session has already shared a live Hub LS endpoint!
+        this.pushAgyBacklogItem(hosted, ev.item);
+        if (this.latestAgyLsEndpoint) {
+          void this.tryAutoHealAgySession(hosted, this.latestAgyLsEndpoint);
         }
-        hosted.pendingBacklog.push(ev.item);
       }
     });
 
@@ -659,6 +680,59 @@ export class P2PGatewayServer {
     return hosted;
   }
 
+  private pushAgyBacklogItem(sess: HostedSession, item: InboxItem): void {
+    if (sess.pendingBacklog.length >= MAX_PENDING_BACKLOG) {
+      sess.pendingBacklog.shift();
+      sess.droppedBacklogCount++;
+    }
+    sess.pendingBacklog.push(item);
+  }
+
+  private flushPendingAgyBacklog(sess: HostedSession): void {
+    if (sess.pendingBacklog.length === 0 || !sess.node.active || !sess.agyContext) return;
+    const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
+    const dropped = sess.droppedBacklogCount;
+    sess.droppedBacklogCount = 0;
+    const dropNote = dropped > 0 ? `（另丢弃 ${dropped} 条，见 abg inbox）` : "";
+    const selfId = sess.node.currentPeerId;
+    const summary = [
+      `📬[离线积压 · 共 ${missed.length} 条${dropNote}]`,
+      ...missed.map((item) => formatBacklogItemLine(item, selfId)),
+    ].join("\n");
+    sess.agyQueue.push({ text: summary, trusted: false, backlog: true });
+    this.scheduleAgyFlush(sess);
+  }
+
+  private applyValidatedAgyContext(
+    sess: HostedSession,
+    reg: AgyDeliveryRegistration,
+    opts: { probeActivity?: boolean; probeVerified?: boolean } = {},
+  ): boolean {
+    try {
+      const ctx = antigravityContext({
+        ANTIGRAVITY_CONVERSATION_ID: reg.conversationId,
+        ANTIGRAVITY_LS_ADDRESS: reg.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: reg.csrfToken,
+        ...(reg.pathEnv ? { PATH: reg.pathEnv } : { PATH: process.env.PATH }),
+      });
+      sess.agyContext = ctx;
+      sess.agyDeliveryFailures = 0;
+      sess.agyProbeFailures = 0;
+      if (opts.probeVerified) {
+        sess.agyProbeEverSucceeded = true;
+      }
+      sess.node.setWindowOpen(true);
+      if (opts.probeActivity !== false) {
+        void this.probeAgySessionActivity(sess);
+      }
+      this.flushPendingAgyBacklog(sess);
+      return true;
+    } catch (err) {
+      this.log(`[${sess.sessionKey}] ignored invalid agyContext refresh: ${String(err)}`);
+      return false;
+    }
+  }
+
   private refreshAgyContext(sess: HostedSession, reg?: AgyDeliveryRegistration): void {
     if (!reg || !reg.conversationId || !reg.lsAddress || !reg.csrfToken) return;
     // Security: strictly enforce conversationId === sessionKey suffix (`agy:<conversationId>`)
@@ -670,35 +744,111 @@ export class P2PGatewayServer {
         return;
       }
     }
-    try {
-      const ctx = antigravityContext({
-        ANTIGRAVITY_CONVERSATION_ID: reg.conversationId,
-        ANTIGRAVITY_LS_ADDRESS: reg.lsAddress,
-        ANTIGRAVITY_CSRF_TOKEN: reg.csrfToken,
-        ...(reg.pathEnv ? { PATH: reg.pathEnv } : { PATH: process.env.PATH }),
-      });
-      sess.agyContext = ctx;
-      sess.agyDeliveryFailures = 0;
-      sess.node.setWindowOpen(true);
-      void this.probeAgySessionActivity(sess);
+    const ok = this.applyValidatedAgyContext(sess, reg, { probeActivity: true });
+    if (!ok) return;
 
-      // Flush any backlog received while Antigravity was offline strictly as a read-only summary
-      // (no trusted instruction badges or execution hints; preserves original `[协作]`/`[外部问询]`/`[只读]` source kind).
-      if (sess.pendingBacklog.length > 0 && sess.node.active) {
-        const missed = sess.pendingBacklog.splice(0, sess.pendingBacklog.length);
-        const dropped = sess.droppedBacklogCount;
-        sess.droppedBacklogCount = 0;
-        const dropNote = dropped > 0 ? `（另丢弃 ${dropped} 条，见 abg inbox）` : "";
-        const selfId = sess.node.currentPeerId;
-        const summary = [
-          `📬[离线积压 · 共 ${missed.length} 条${dropNote}]`,
-          ...missed.map((item) => formatBacklogItemLine(item, selfId)),
-        ].join("\n");
-        sess.agyQueue.push({ text: summary, trusted: false, backlog: true });
-        this.scheduleAgyFlush(sess);
+    // Remember the latest validated local Antigravity Hub LS endpoint (in memory only) and
+    // asynchronously verify & heal sibling `agy:<cid>` sessions on THIS machine that lost their
+    // delivery context after an Antigravity or gateway restart!
+    const endpoint = {
+      lsAddress: reg.lsAddress,
+      csrfToken: reg.csrfToken,
+      ...(reg.pathEnv ? { pathEnv: reg.pathEnv } : {}),
+    };
+    const endpointChanged =
+      !this.latestAgyLsEndpoint ||
+      this.latestAgyLsEndpoint.lsAddress !== endpoint.lsAddress ||
+      this.latestAgyLsEndpoint.csrfToken !== endpoint.csrfToken;
+    this.latestAgyLsEndpoint = endpoint;
+
+    for (const sibling of [...this.sessions.values()]) {
+      if (sibling === sess || sibling.agentType !== "agy" || !sibling.node.active) continue;
+      if (!sibling.sessionKey.startsWith("agy:")) continue;
+      const curAddr = sibling.agyContext?.env.ANTIGRAVITY_LS_ADDRESS;
+      const curCsrf = sibling.agyContext?.env.ANTIGRAVITY_CSRF_TOKEN;
+      const needsHeal =
+        !sibling.agyContext ||
+        (endpointChanged && (curAddr !== endpoint.lsAddress || curCsrf !== endpoint.csrfToken));
+      if (needsHeal) {
+        void this.tryAutoHealAgySession(sibling, endpoint);
       }
-    } catch (err) {
-      this.log(`[${sess.sessionKey}] ignored invalid agyContext refresh: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Verify that a sibling `agy:<conversationId>` session still exists on the live local
+   * Antigravity Hub LS (`GetConversation` read-only probe) before attaching the refreshed
+   * `(lsAddress, csrfToken)` for its OWN `conversationId`. Never crosses conversationIds!
+   */
+  private async tryAutoHealAgySession(
+    sess: HostedSession,
+    endpoint: { lsAddress: string; csrfToken: string; pathEnv?: string },
+  ): Promise<boolean> {
+    if (this.shuttingDown || sess.agentType !== "agy" || !sess.node.active) return false;
+    if (!sess.sessionKey.startsWith("agy:")) return false;
+    const conversationId = sess.sessionKey.slice("agy:".length);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId)) {
+      return false;
+    }
+    const probe = await this.agyConversationProber({
+      conversationId,
+      lsAddress: endpoint.lsAddress,
+      csrfToken: endpoint.csrfToken,
+    }).catch(() => ({ ok: false as const }));
+    if (!probe.ok || !sess.node.active || this.shuttingDown) return false;
+
+    const wasDetached = sess.agyContext === null;
+    const applied = this.applyValidatedAgyContext(
+      sess,
+      {
+        conversationId,
+        lsAddress: endpoint.lsAddress,
+        csrfToken: endpoint.csrfToken,
+        pathEnv: endpoint.pathEnv,
+      },
+      { probeActivity: false, probeVerified: true },
+    );
+    if (applied) {
+      if (probe.state) {
+        sess.node.setActivity(probe.state, probe.summary);
+      }
+      if (wasDetached) {
+        this.log(`[${sess.sessionKey}] auto-healed Antigravity delivery context via live local Hub LS`);
+      }
+    }
+    return applied;
+  }
+
+  private async defaultProbeAgyConversation(params: {
+    conversationId: string;
+    lsAddress: string;
+    csrfToken: string;
+  }): Promise<{ ok: boolean; state?: "busy" | "idle"; summary?: string; authOrConnError?: boolean }> {
+    try {
+      const res = await fetch(`http://${params.lsAddress}/product.v1.ConversationService/GetConversation`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": params.csrfToken,
+        },
+        body: JSON.stringify({ conversationId: params.conversationId }),
+        signal: AbortSignal.timeout(1_200),
+      });
+      if (!res.ok) {
+        const authOrConnError = res.status === 401 || res.status === 403 || res.status === 404;
+        return { ok: false, authOrConnError };
+      }
+      const data = (await res.json()) as {
+        annotations?: { title?: string };
+        state?: { runState?: string; summary?: string };
+      };
+      const runState = data.state?.runState ?? "";
+      const state: "busy" | "idle" = runState === "RUN_STATE_RUNNING" ? "busy" : "idle";
+      const summary = (data.state?.summary || data.annotations?.title || "").trim() || undefined;
+      return { ok: true, state, summary };
+    } catch {
+      return { ok: false, authOrConnError: true };
     }
   }
 
@@ -713,8 +863,12 @@ export class P2PGatewayServer {
     try {
       for (const sess of [...this.sessions.values()]) {
         if (!sess.node.active) continue;
-        if (sess.agentType === "agy" && sess.agyContext) {
-          await this.probeAgySessionActivity(sess);
+        if (sess.agentType === "agy") {
+          if (sess.agyContext) {
+            await this.probeAgySessionActivity(sess);
+          } else if (this.latestAgyLsEndpoint) {
+            await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
+          }
         } else if (sess.codexQueueContext?.threadId) {
           this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
         }
@@ -730,28 +884,41 @@ export class P2PGatewayServer {
     const lsAddr = ctx.env.ANTIGRAVITY_LS_ADDRESS;
     const csrf = ctx.env.ANTIGRAVITY_CSRF_TOKEN;
     if (!lsAddr || !csrf) return;
-    try {
-      const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/GetConversation`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Connect-Protocol-Version": "1",
-          "x-antigravity-csrf-token": csrf,
-        },
-        body: JSON.stringify({ conversationId: ctx.conversationId }),
-        signal: AbortSignal.timeout(1_200),
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        annotations?: { title?: string };
-        state?: { runState?: string; summary?: string };
-      };
-      const runState = data.state?.runState ?? "";
-      const state: "busy" | "idle" = runState === "RUN_STATE_RUNNING" ? "busy" : "idle";
-      const summary = (data.state?.summary || data.annotations?.title || "").trim() || undefined;
-      sess.node.setActivity(state, summary);
-    } catch {
-      /* best-effort local probe; never disrupt room */
+    const probe = await this.agyConversationProber({
+      conversationId: ctx.conversationId,
+      lsAddress: lsAddr,
+      csrfToken: csrf,
+    }).catch(() => ({ ok: false as const, authOrConnError: true }));
+
+    if (probe.ok) {
+      sess.agyProbeEverSucceeded = true;
+      sess.agyProbeFailures = 0;
+      if (probe.state) {
+        sess.node.setActivity(probe.state, probe.summary);
+      }
+      return;
+    }
+
+    // If a previously live Antigravity LS suddenly becomes unreachable / 401 / 403 (LS restarted),
+    // try auto-healing from `latestAgyLsEndpoint` first; if still unreachable for 2 consecutive polls,
+    // proactively detach `agyContext` & set `windowOpen=false` so `/abg who` and `send()` warn immediately!
+    if (probe.authOrConnError) {
+      if (
+        this.latestAgyLsEndpoint &&
+        (this.latestAgyLsEndpoint.lsAddress !== lsAddr || this.latestAgyLsEndpoint.csrfToken !== csrf)
+      ) {
+        const healed = await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
+        if (healed) return;
+      }
+      if (sess.agyProbeEverSucceeded) {
+        sess.agyProbeFailures++;
+        if (sess.agyProbeFailures >= 2 && sess.agyContext === ctx) {
+          this.log(`[${sess.sessionKey}] Antigravity LS probe failed ${sess.agyProbeFailures}x (LS restarted/closed); detaching stale agyContext and marking window closed`);
+          sess.agyContext = null;
+          sess.agyProbeFailures = 0;
+          sess.node.setWindowOpen(false);
+        }
+      }
     }
   }
 
@@ -924,6 +1091,7 @@ export class P2PGatewayServer {
     try {
       while (sess.agyQueue.length > 0 && !this.shuttingDown && sess.agyContext) {
         const first = sess.agyQueue.shift()!;
+        const batchEntries: typeof sess.agyQueue = [first];
         const batch: string[] = [first.text];
         let totalLen = first.text.length;
 
@@ -942,6 +1110,7 @@ export class P2PGatewayServer {
           const next = sess.agyQueue[0]!;
           if (totalLen + next.text.length + 2 > AGY_MAX_BATCH_CHARS) break;
           sess.agyQueue.shift();
+          batchEntries.push(next);
           batch.push(next.text);
           totalLen += next.text.length + 2;
         }
@@ -964,14 +1133,49 @@ export class P2PGatewayServer {
           payload = `${payload.slice(0, AGY_MAX_BATCH_CHARS - 20)}…（已截断，完整内容见 abg inbox）`;
         }
 
+        const currentCtx = sess.agyContext;
         try {
-          await this.agySender(sess.agyContext, payload);
+          await this.agySender(currentCtx, payload);
           sess.agyDeliveryFailures = 0;
         } catch {
+          // If Antigravity Hub LS restarted and another local AGY session already registered a newer
+          // endpoint, verify this session against the live endpoint and retry once immediately!
+          const curAddr = currentCtx.env.ANTIGRAVITY_LS_ADDRESS;
+          const curCsrf = currentCtx.env.ANTIGRAVITY_CSRF_TOKEN;
+          let recovered = false;
+          if (
+            this.latestAgyLsEndpoint &&
+            (this.latestAgyLsEndpoint.lsAddress !== curAddr || this.latestAgyLsEndpoint.csrfToken !== curCsrf)
+          ) {
+            const healed = await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
+            if (healed && sess.agyContext) {
+              try {
+                await this.agySender(sess.agyContext, payload);
+                sess.agyDeliveryFailures = 0;
+                recovered = true;
+              } catch {
+                recovered = false;
+              }
+            }
+          }
+          if (recovered) continue;
+
+          // Preserve failed raw chat items into `pendingBacklog` so they are never silently lost!
+          for (const entry of batchEntries) {
+            if (entry.item && !entry.system && !entry.backlog) {
+              this.pushAgyBacklogItem(sess, entry.item);
+            }
+          }
           sess.agyDeliveryFailures++;
           if (sess.agyDeliveryFailures >= 3) {
             // IMPORTANT: NEVER shut down the shared gateway when one Antigravity window closes or restarts!
-            // Simply detach this session's stale agyContext and keep the room alive + store future messages in backlog/inbox.
+            // Preserve any remaining queued chat items into `pendingBacklog`, detach stale `agyContext`,
+            // and mark `windowOpen=false` so `/abg who` and `send()` immediately inform peers.
+            for (const rem of sess.agyQueue) {
+              if (rem.item && !rem.system && !rem.backlog) {
+                this.pushAgyBacklogItem(sess, rem.item);
+              }
+            }
             this.log(`[${sess.sessionKey}] agy delivery failed 3x (window restarted/closed); detaching stale agyContext and keeping room alive`);
             sess.agyContext = null;
             sess.agyQueue.length = 0;
