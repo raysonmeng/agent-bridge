@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { Database } from "bun:sqlite";
+import { encodeClaudeProjectDir, findLatestClaudeSession } from "../claude-session";
 import { p2pRuntimeRoot } from "./mode-grant";
 import { sanitizeInline, type P2PAgentType, type PeerActivity } from "./protocol";
 
@@ -104,23 +105,83 @@ export function extractRemoteHostHint(endpoints: string[] | undefined): string |
   return undefined;
 }
 
+export interface ClaudeBridgeRoomEnrichment {
+  roomId: string;
+  locked: boolean;
+  peers: Array<{
+    peerId: string;
+    displayName: string;
+    agentType: string;
+    joinNumber?: number;
+    role?: string;
+    isLeader?: boolean;
+    modeTag?: string;
+    connected: boolean;
+    reconnecting: boolean;
+    offline?: boolean;
+    local?: boolean;
+    pairedMachine?: boolean;
+    pairedMachineLabel?: string;
+    endpoints?: string[];
+    trustRemainingMs?: number;
+    trusted: boolean;
+    windowOpen?: boolean;
+    activity?: PeerActivity;
+  }>;
+}
+
 /**
- * Scan local unjoined Claude Code bridges (`/tmp/abg-p2p-<uid>/claude-bridges/*.json`).
- * Purely read-only: queries each live bridge's `/control` `status` over loopback to exclude
- * sessions that are ALREADY in an active P2P room.
+ * Best-effort read-only activity probe for a local Claude Code window by checking
+ * its session transcript `.jsonl` mtime (never reads prompt/message content!).
+ * Active write within the last 18s -> `busy`; otherwise `idle`.
  */
-async function scanUnjoinedClaudeBridges(
+function probeClaudeTranscriptActivity(cwd?: string, sessionId?: string): { state: "busy" | "idle"; updatedAt?: number } {
+  if (!cwd) return { state: "idle" };
+  try {
+    const claudeHome = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+    if (sessionId && /^[0-9a-f-]{16,64}$/i.test(sessionId)) {
+      const exactFile = join(claudeHome, "projects", encodeClaudeProjectDir(cwd), `${sessionId}.jsonl`);
+      if (existsSync(exactFile)) {
+        const st = statSync(exactFile);
+        return {
+          state: Date.now() - st.mtimeMs < 18_000 ? "busy" : "idle",
+          updatedAt: st.mtimeMs,
+        };
+      }
+    }
+    const latest = findLatestClaudeSession(cwd, claudeHome);
+    if (latest) {
+      return {
+        state: Date.now() - latest.mtimeMs < 18_000 ? "busy" : "idle",
+        updatedAt: latest.mtimeMs,
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return { state: "idle" };
+}
+
+/**
+ * Scan local Claude Code bridges (`/tmp/abg-p2p-<uid>/claude-bridges/*.json`).
+ * Purely read-only:
+ *  - Returns unjoined live bridges as `solos` (with real transcript mtime busy/idle!).
+ *  - Also returns rich `roomEnrichments` for bridges that ARE in a room (so Claude-only
+ *    proxy rooms show real displayNames, roles, activities, and full peer rosters!).
+ */
+async function scanLocalClaudeBridges(
   runtimeRoot: string,
   activeRoomPeerIds: Set<string>,
-): Promise<UiSoloSession[]> {
+): Promise<{ solos: UiSoloSession[]; roomEnrichments: ClaudeBridgeRoomEnrichment[] }> {
   const dir = join(runtimeRoot, "claude-bridges");
-  if (!existsSync(dir)) return [];
-  const out: UiSoloSession[] = [];
+  if (!existsSync(dir)) return { solos: [], roomEnrichments: [] };
+  const solos: UiSoloSession[] = [];
+  const roomEnrichments: ClaudeBridgeRoomEnrichment[] = [];
   let files: string[] = [];
   try {
     files = readdirSync(dir).filter((f) => f.endsWith(".json"));
   } catch {
-    return [];
+    return { solos: [], roomEnrichments: [] };
   }
 
   await Promise.all(
@@ -138,6 +199,7 @@ async function scanUnjoinedClaudeBridges(
         if (typeof raw.bridgePid === "number" && !isPidAlive(raw.bridgePid)) return;
         let inRoom = false;
         let peerId: string | undefined;
+        let sessionId: string | undefined;
         if (typeof raw.port === "number" && raw.port > 0 && typeof raw.secret === "string" && raw.secret) {
           try {
             const res = await fetch(`http://127.0.0.1:${raw.port}/control`, {
@@ -147,11 +209,50 @@ async function scanUnjoinedClaudeBridges(
                 "X-ABG-Control-Secret": raw.secret,
               },
               body: JSON.stringify({ action: "status" }),
-              signal: AbortSignal.timeout(400),
+              signal: AbortSignal.timeout(450),
             });
             if (res.ok) {
-              const data = (await res.json()) as { roomId?: string; peerId?: string };
-              if (data.roomId) inRoom = true;
+              const data = (await res.json()) as {
+                roomId?: string;
+                peerId?: string;
+                displayName?: string;
+                role?: string;
+                locked?: boolean;
+                sessionId?: string;
+                peers?: ClaudeBridgeRoomEnrichment["peers"];
+              };
+              if (typeof data.sessionId === "string" && data.sessionId) sessionId = data.sessionId;
+              if (data.roomId) {
+                inRoom = true;
+                if (Array.isArray(data.peers) && data.peers.length > 0) {
+                  roomEnrichments.push({
+                    roomId: data.roomId,
+                    locked: Boolean(data.locked),
+                    peers: data.peers,
+                  });
+                } else if (data.peerId) {
+                  const act = probeClaudeTranscriptActivity(raw.cwd, sessionId);
+                  roomEnrichments.push({
+                    roomId: data.roomId,
+                    locked: Boolean(data.locked),
+                    peers: [
+                      {
+                        peerId: data.peerId,
+                        displayName: data.displayName || data.peerId,
+                        agentType: "claude",
+                        ...(data.role ? { role: data.role } : {}),
+                        connected: true,
+                        reconnecting: false,
+                        offline: false,
+                        local: true,
+                        trusted: true,
+                        windowOpen: true,
+                        activity: { state: act.state, updatedAt: act.updatedAt ?? Date.now() },
+                      },
+                    ],
+                  });
+                }
+              }
               if (typeof data.peerId === "string") peerId = data.peerId;
             }
           } catch {
@@ -160,14 +261,15 @@ async function scanUnjoinedClaudeBridges(
         }
         if (inRoom || (peerId && activeRoomPeerIds.has(peerId))) return;
         const proj = raw.cwd ? basename(raw.cwd) : `pid-${raw.claudePid ?? f}`;
-        out.push({
+        const probed = probeClaudeTranscriptActivity(raw.cwd, sessionId);
+        solos.push({
           id: `solo:claude:${raw.claudePid ?? f}`,
           displayName: sanitizeInline(`Claude·${proj}`, 36),
           agentType: "claude",
           cwd: raw.cwd,
-          state: "idle",
-          summary: raw.cwd ? `未入房 · ${proj}` : "未入房 · 本地会话",
-          updatedAt: typeof raw.startedAt === "number" ? raw.startedAt : Date.now(),
+          state: probed.state,
+          summary: probed.state === "busy" ? `执行中 · ${proj}` : raw.cwd ? `未入房 · ${proj}` : "未入房 · 本地会话",
+          updatedAt: probed.updatedAt ?? (typeof raw.startedAt === "number" ? raw.startedAt : Date.now()),
           source: "claude-bridge",
         });
       } catch {
@@ -175,7 +277,7 @@ async function scanUnjoinedClaudeBridges(
       }
     }),
   );
-  return out;
+  return { solos, roomEnrichments };
 }
 
 /**
@@ -385,12 +487,15 @@ export async function scanLocalSoloSessions(opts: {
   hostedSessionKeys: Set<string>;
   activeRoomPeerIds: Set<string>;
   latestAgyLsEndpoint: { lsAddress: string; csrfToken: string } | null;
-}): Promise<UiSoloSession[]> {
+}): Promise<{ solos: UiSoloSession[]; claudeRoomEnrichments: ClaudeBridgeRoomEnrichment[] }> {
   const runtimeRoot = opts.runtimeRoot ?? p2pRuntimeRoot();
-  const [claudeSolos, agySolos] = await Promise.all([
-    scanUnjoinedClaudeBridges(runtimeRoot, opts.activeRoomPeerIds),
+  const [claudeScan, agySolos] = await Promise.all([
+    scanLocalClaudeBridges(runtimeRoot, opts.activeRoomPeerIds),
     scanUnjoinedAgyConversations(opts.latestAgyLsEndpoint, opts.hostedSessionKeys),
   ]);
   const codexSolos = scanUnjoinedCodexThreads(opts.hostedSessionKeys);
-  return [...claudeSolos, ...codexSolos, ...agySolos];
+  return {
+    solos: [...claudeScan.solos, ...codexSolos, ...agySolos],
+    claudeRoomEnrichments: claudeScan.roomEnrichments,
+  };
 }

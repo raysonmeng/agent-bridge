@@ -27,6 +27,7 @@ import {
   extractRemoteHostHint,
   isLoopbackRemoteIp,
   scanLocalSoloSessions,
+  type ClaudeBridgeRoomEnrichment,
   type UiPeerSnapshot,
   type UiRoomSnapshot,
   type UiSoloSession,
@@ -213,6 +214,7 @@ export class P2PGatewayServer {
   private readonly peerMsgTimestamps = new Map<string, number[]>();
   private uiSnapshotPushTimer: ReturnType<typeof setInterval> | null = null;
   private cachedSoloSessions: UiSoloSession[] = [];
+  private cachedClaudeRoomEnrichments: ClaudeBridgeRoomEnrichment[] = [];
   private lastSoloScanAt = 0;
 
   constructor(opts: GatewayOptions = {}) {
@@ -1444,15 +1446,71 @@ export class P2PGatewayServer {
       }
     }
 
-    // Refresh unjoined local solo sessions at most every 5s (read-only metadata scan)
+    // Refresh unjoined local solo sessions + live Claude bridge room enrichments at most every 5s (read-only)
     if (forceSoloScan || now - this.lastSoloScanAt >= 5_000) {
       this.lastSoloScanAt = now;
-      this.cachedSoloSessions = await scanLocalSoloSessions({
+      const scanned = await scanLocalSoloSessions({
         runtimeRoot: this.runtimeRoot,
         hostedSessionKeys,
         activeRoomPeerIds,
         latestAgyLsEndpoint: this.latestAgyLsEndpoint,
-      }).catch(() => this.cachedSoloSessions);
+      }).catch(() => null);
+      if (scanned) {
+        this.cachedSoloSessions = scanned.solos;
+        this.cachedClaudeRoomEnrichments = scanned.claudeRoomEnrichments;
+      }
+    }
+
+    // Merge rich Claude bridge room rosters (upgrades proxy-only Claude rooms from bare peerId to real names/roles/activity!)
+    for (const enriched of this.cachedClaudeRoomEnrichments) {
+      let bucket = roomMap.get(enriched.roomId);
+      if (!bucket) {
+        bucket = { locked: enriched.locked, peers: new Map() };
+        roomMap.set(enriched.roomId, bucket);
+      }
+      for (const p of enriched.peers) {
+        const existing = bucket.peers.get(p.peerId);
+        const remoteHost = p.local ? undefined : extractRemoteHostHint(p.endpoints);
+        const candidate: UiPeerSnapshot = {
+          peerId: p.peerId,
+          displayName: p.displayName || p.peerId,
+          agentType: p.agentType || "claude",
+          ...(typeof p.joinNumber === "number" ? { joinNumber: p.joinNumber } : {}),
+          ...(p.role ? { role: p.role } : {}),
+          ...(p.isLeader ? { isLeader: true } : {}),
+          ...(p.modeTag ? { modeTag: p.modeTag } : {}),
+          connected: Boolean(p.connected),
+          reconnecting: Boolean(p.reconnecting),
+          offline: Boolean(p.offline),
+          local: p.local !== false,
+          ...(p.pairedMachine ? { pairedMachine: true } : {}),
+          ...(p.pairedMachineLabel ? { pairedMachineLabel: p.pairedMachineLabel } : {}),
+          ...(remoteHost ? { remoteHost } : {}),
+          ...(typeof p.trustRemainingMs === "number" ? { trustRemainingMs: p.trustRemainingMs } : {}),
+          trusted: Boolean(p.trusted),
+          ...(p.windowOpen !== undefined ? { windowOpen: p.windowOpen } : {}),
+          ...(p.activity ? { activity: p.activity } : {}),
+          recentMsgCount: this.getPeerRecentMsgCount(p.peerId, now),
+        };
+        if (!existing) {
+          bucket.peers.set(p.peerId, candidate);
+        } else {
+          const existingIsBareProxy = existing.displayName === existing.peerId && !existing.role && !existing.activity;
+          bucket.peers.set(p.peerId, {
+            ...existing,
+            ...(existingIsBareProxy ? candidate : {}),
+            displayName: existingIsBareProxy && candidate.displayName ? candidate.displayName : existing.displayName,
+            role: existing.role || candidate.role,
+            joinNumber: existing.joinNumber ?? candidate.joinNumber,
+            activity:
+              candidate.activity && existing.activity
+                ? candidate.activity.updatedAt >= existing.activity.updatedAt
+                  ? candidate.activity
+                  : existing.activity
+                : existing.activity ?? candidate.activity,
+          });
+        }
+      }
     }
 
     const rooms: UiRoomSnapshot[] = [...roomMap.entries()].map(([roomId, b]) => {

@@ -77,6 +77,7 @@ export function renderGatewayUiHtml(): string {
         <div id="roomTabs" class="room-tabs"></div>
         <button id="btnFocusAll">🗺️ 全景</button>
         <button id="btnFocusPlaza">🌿 未入房广场</button>
+        <button id="btnHideStale" title="隐藏超过 24 小时无活动的旧房间快照">🧹 隐藏旧房(&gt;24h)</button>
         <button id="btnMode" class="active">📡 实时本机</button>
         <button id="btnDemoThrow" style="display:none">✈️ 试扔消息</button>
         <button id="btnTheme">🌓 主题</button>
@@ -102,7 +103,7 @@ export function renderGatewayUiHtml(): string {
             <span>🟢 休息闲逛</span>
             <span>🟡 忙碌敲码</span>
             <span>🔥 超级忙</span>
-            <span>💤 推送未连</span>
+            <span>💤 待恢复(推送未连)</span>
             <span>📡 经中继全息</span>
             <span>🔗 跨机绑定</span>
           </div>
@@ -157,8 +158,13 @@ export function renderGatewayUiHtml(): string {
 
     let mapTheme = 'dark';
     let demoMode = false;
+    let hideStaleRooms = false;
+    let lastSnapshot = null;
     let selectedKey = null;
     let followSelected = false;
+    const portalFlashes = new Map(); // roomId -> flash intensity (0..1)
+    const HAIR_PALETTES = ['#3b1f0e', '#1e293b', '#7c2d12', '#4c1d95', '#0f4c5c', '#57534e', '#854d0e', '#1f2937'];
+    const ACCENT_PALETTES = ['#fde047', '#38bdf8', '#fb7185', '#4ade80', '#c084fc', '#fb923c'];
 
     const PALETTES = {
       warm: {
@@ -236,15 +242,30 @@ export function renderGatewayUiHtml(): string {
     }
 
     function layoutWorld(snapshot) {
+      lastSnapshot = snapshot;
       const now = snapshot.ts || Date.now();
       const nextZones = [];
       const nextSats = [];
       const activeKeys = new Set();
 
-      // Layout rooms horizontally with elastic sizing based on peer count
-      const rooms = [...(snapshot.rooms || [])].sort((a, b) => b.peerCount - a.peerCount || a.roomId.localeCompare(b.roomId));
-      let cursorX = -460;
-      let maxRoomH = 380;
+      // Sort rooms by activity/size; optionally hide >24h dormant rooms
+      const isRoomStale = (room) => {
+        if (!room.peers || room.peers.length === 0) return true;
+        return room.peers.every((p) => {
+          if (p.activity && p.activity.state === 'busy') return false;
+          const t = p.activity && p.activity.updatedAt ? p.activity.updatedAt : 0;
+          return t > 0 && now - t > 24 * 60 * 60 * 1000;
+        });
+      };
+      const allRooms = [...(snapshot.rooms || [])].sort((a, b) => b.peerCount - a.peerCount || a.roomId.localeCompare(b.roomId));
+      const rooms = hideStaleRooms ? allRooms.filter((r) => !isRoomStale(r)) : allRooms;
+
+      // 2D Campus Grid Layout (wrap rooms into clean 2-3 column rows instead of 1 ultra-long horizontal strip!)
+      const maxRowWidth = 1750;
+      const startX = -520;
+      let cursorX = startX;
+      let cursorY = -280;
+      let currentRowH = 0;
 
       for (const room of rooms) {
         const corePeers = [];
@@ -267,13 +288,20 @@ export function renderGatewayUiHtml(): string {
           }
         }
 
-        const cols = Math.max(3, Math.min(5, Math.ceil(Math.sqrt(Math.max(corePeers.length, 4)))));
+        const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(Math.max(corePeers.length, 3)))));
         const rows = Math.max(2, Math.ceil(corePeers.length / cols));
         const colPitch = 165;
-        const rowPitch = 128;
-        const w = Math.max(540, cols * colPitch + 110);
-        const h = Math.max(410, rows * rowPitch + 205);
-        maxRoomH = Math.max(maxRoomH, h);
+        const rowPitch = 132;
+        const w = Math.max(460, cols * colPitch + 110);
+        const h = Math.max(390, rows * rowPitch + 205);
+
+        // Wrap to next campus row if this room would overflow horizontal budget
+        if (cursorX > startX && (cursorX - startX) + w > maxRowWidth) {
+          cursorX = startX;
+          cursorY += currentRowH + 125;
+          currentRowH = 0;
+        }
+        currentRowH = Math.max(currentRowH, h);
 
         const desks = [];
         for (let r = 0; r < rows; r++) {
@@ -283,21 +311,23 @@ export function renderGatewayUiHtml(): string {
         }
 
         const hasVisitorZone = visitorPeers.length > 0 || remoteBuckets.size > 0;
+        const staleTag = isRoomStale(room) ? ' · 休眠>24h' : '';
         const zone = {
           id: room.roomId,
           kind: 'room',
           locked: room.locked,
           peerCount: room.peerCount,
-          title: '🏠 ' + room.roomId + '（' + (room.locked ? '🔒 加密' : '🔓 公开') + ' · ' + room.peerCount + ' 人）',
+          stale: isRoomStale(room),
+          title: '🏠 ' + room.roomId + '（' + (room.locked ? '🔒 加密' : '🔓 公开') + ' · ' + room.peerCount + ' 人' + staleTag + '）',
           x: cursorX,
-          y: -260,
+          y: cursorY,
           w,
           h,
           desks,
-          // Exact world-space AABB desk colliders (matches visual desk footprint: x-36..+36, y-14..+16)
-          deskBoxes: desks.map(d => ({ x: cursorX + d.x - 38, y: -260 + d.y - 16, w: 76, h: 34 })),
+          // Exact world-space AABB desk colliders (matches visual desk footprint: x-38..+38, y-16..+18)
+          deskBoxes: desks.map(d => ({ x: cursorX + d.x - 38, y: cursorY + d.y - 16, w: 76, h: 34 })),
           visitorArea: hasVisitorZone ? { x: 36, y: h - 125, w: Math.min(240, w * 0.42), h: 105 } : null,
-          loungeArea: { x: Math.max(290, w - 215), y: h - 125, w: Math.min(190, w * 0.36), h: 105 },
+          loungeArea: { x: Math.max(250, w - 215), y: h - 125, w: Math.min(190, w * 0.38), h: 105 },
           portal: { x: 18, y: h - 75 },
         };
         nextZones.push(zone);
@@ -380,27 +410,27 @@ export function renderGatewayUiHtml(): string {
         cursorX += w + 80;
       }
 
-      // Outdoor unjoined plaza for local solo sessions
+      // Outdoor unjoined plaza positioned cleanly below the bottom campus row
       const solos = snapshot.solos || [];
       const plazaCols = Math.max(4, Math.min(6, solos.length || 4));
       const plazaRows = Math.max(1, Math.ceil(solos.length / plazaCols));
-      const plazaW = Math.max(660, plazaCols * 175 + 80);
-      const plazaH = Math.max(210, plazaRows * 110 + 115);
+      const plazaW = Math.max(680, plazaCols * 175 + 80);
+      const plazaH = Math.max(210, plazaRows * 115 + 115);
       const plazaDesks = Array.from({ length: Math.max(4, solos.length) }, (_, i) => ({
         x: 105 + (i % plazaCols) * 175,
         y: 112 + Math.floor(i / plazaCols) * 115,
       }));
-      const plazaY = -260 + maxRoomH + 75;
+      const plazaY = rooms.length > 0 ? cursorY + currentRowH + 85 : -120;
       const plazaZone = {
         id: 'plaza',
         kind: 'plaza',
         title: '🌿 本机未入房会话广场（只读自动发现 · ' + solos.length + ' 个独行会话）',
-        x: -460,
+        x: startX,
         y: plazaY,
         w: plazaW,
         h: plazaH,
         desks: plazaDesks,
-        deskBoxes: plazaDesks.map(d => ({ x: -460 + d.x - 38, y: plazaY + d.y - 16, w: 76, h: 34 })),
+        deskBoxes: plazaDesks.map(d => ({ x: startX + d.x - 38, y: plazaY + d.y - 16, w: 76, h: 34 })),
         visitorArea: null,
         loungeArea: { x: 35, y: 55, w: plazaW - 70, h: plazaH - 75 },
         portal: null,
@@ -521,6 +551,11 @@ export function renderGatewayUiHtml(): string {
       addFeed(ev.kind, ev.fromName || ev.fromPeerId, toLabel, ev.summary || '');
       if (replayOnly || !from) return;
 
+      // Flash cross-machine portal when a remote peer enters or throws a message
+      if (from && from.trust !== 'local' && from.trust !== 'solo') {
+        portalFlashes.set(ev.roomId, 1.0);
+      }
+
       if (ev.kind === 'broadcast') {
         const z = from.zone;
         from.bubble = { text: '📣 ' + (chkPrivacy.checked ? '@所有人' : (ev.summary || '').slice(0, 18)), ttl: 3.0, kind: 'broadcast' };
@@ -533,17 +568,23 @@ export function renderGatewayUiHtml(): string {
         text: ev.kind === 'dm' ? '🔒 密信' : (chkPrivacy.checked ? '✉️ 已发出' : (ev.summary || '').slice(0, 18)),
         ttl: 2.6, kind: ev.kind
       };
-      for (const to of targets) {
+      // Stagger concurrent throws slightly in arc height so multi-target throws fan out clearly!
+      const inFlightSamePair = projectiles.filter(p => p.from === from).length;
+      targets.forEach((to, idx) => {
+        if (to.trust !== 'local' && to.trust !== 'solo') {
+          portalFlashes.set(ev.roomId, 1.0);
+        }
         from.facing = to.x >= from.x ? 1 : -1;
         const dist = Math.hypot(to.x - from.x, to.y - from.y);
+        const arcOffset = ((idx + inFlightSamePair) % 4) * 18;
         projectiles.push({
           from, to, kind: ev.kind, text: ev.summary || '',
           sx: from.x, sy: from.y - 24, ex: to.x, ey: to.y - 24,
-          t: 0, duration: Math.max(0.55, Math.min(1.4, dist / 330)),
-          arc: Math.min(130, 40 + dist * 0.16),
+          t: -idx * 0.08, duration: Math.max(0.55, Math.min(1.4, dist / 330)),
+          arc: Math.min(165, 42 + dist * 0.16 + arcOffset),
           trail: [],
         });
-      }
+      });
     }
 
     function addFeed(kind, fromName, toName, text) {
@@ -928,9 +969,16 @@ export function renderGatewayUiHtml(): string {
         for (const a of actors) resolveActorStaticCollisions(a);
       }
 
+      for (const [rid, fl] of [...portalFlashes.entries()]) {
+        const next = fl - dt * 1.4;
+        if (next <= 0) portalFlashes.delete(rid);
+        else portalFlashes.set(rid, next);
+      }
+
       for (let i = projectiles.length - 1; i >= 0; i--) {
         const p = projectiles[i];
         p.t += dt / p.duration;
+        if (p.t < 0) continue; // staggered launch delay
         p.ex = p.to.x; p.ey = p.to.y - 24;
         const u = Math.min(1, p.t);
         const px = p.sx + (p.ex - p.sx) * u;
@@ -1047,14 +1095,25 @@ export function renderGatewayUiHtml(): string {
         rr(ctx, z.x + la.x, z.y + la.y, la.w, la.h, 8); ctx.fill();
         ctx.fillStyle = '#10b981'; ctx.font = 'bold 11px system-ui';
         ctx.fillText('☕ 休息茶水区', z.x + la.x + 10, z.y + la.y + 18);
+        // Pixel coffee machine & potted plant
+        const cmx = z.x + la.x + la.w - 30, cmy = z.y + la.y + 18;
+        ctx.fillStyle = '#78350f'; ctx.fillRect(cmx, cmy, 18, 22);
+        ctx.fillStyle = '#f8fafc'; ctx.fillRect(cmx + 3, cmy + 4, 12, 6);
+        ctx.fillStyle = '#ef4444'; ctx.fillRect(cmx + 12, cmy + 13, 3, 3);
+        const plx = z.x + la.x + 12, ply = z.y + la.y + la.h - 26;
+        ctx.fillStyle = '#b45309'; ctx.fillRect(plx, ply + 10, 12, 10);
+        ctx.fillStyle = '#16a34a'; ctx.fillRect(plx - 2, ply + 2, 16, 9);
+        ctx.fillStyle = '#22c55e'; ctx.fillRect(plx + 2, ply - 3, 8, 7);
       }
 
       if (z.portal) {
         const px = z.x + z.portal.x, py = z.y + z.portal.y;
+        const flash = portalFlashes.get(z.id) || 0;
         const pulse = 0.65 + Math.sin(now * 0.004) * 0.35;
-        ctx.fillStyle = 'rgba(56,189,248,' + (0.24 * pulse) + ')';
-        ctx.beginPath(); ctx.ellipse(px, py, 11, 24, 0, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = 'rgba(56,189,248,' + Math.min(0.85, 0.24 * pulse + flash * 0.6) + ')';
+        ctx.beginPath(); ctx.ellipse(px, py, 11 + flash * 5, 24 + flash * 6, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = flash > 0.1 ? '#facc15' : '#38bdf8';
+        ctx.lineWidth = 2 + flash * 2; ctx.stroke();
       }
 
       z.desks.forEach((d, idx) => {
@@ -1065,6 +1124,9 @@ export function renderGatewayUiHtml(): string {
             occupant = a; break;
           }
         }
+        // Subtle chair tucked in front of each desk
+        ctx.fillStyle = mapTheme === 'dark' ? '#25324a' : '#a88c68';
+        rr(ctx, dx + 26, dy + 30, 20, 12, 4); ctx.fill();
         ctx.fillStyle = pal.deskTop; ctx.fillRect(dx, dy, 72, 22);
         ctx.fillStyle = pal.deskSide; ctx.fillRect(dx, dy + 22, 72, 8);
         ctx.fillStyle = '#0f172a'; ctx.fillRect(dx + 20, dy - 10, 32, 20);
@@ -1134,12 +1196,17 @@ export function renderGatewayUiHtml(): string {
       ctx.fillRect(x + 2, y - 2 - legSwing * 0.5, 4, 8);
 
       const by = Math.round(y - 18 - bob);
+      const personalAccent = ACCENT_PALETTES[a.hash % ACCENT_PALETTES.length];
+      const personalHair = HAIR_PALETTES[(a.hash >> 2) % HAIR_PALETTES.length];
+      const hairStyle = (a.hash >> 5) % 3;
       if (a.trust === 'external') {
         ctx.fillStyle = '#334155'; ctx.fillRect(x - 10, by, 20, 17);
         ctx.fillStyle = '#38bdf8'; ctx.fillRect(x - 6, by + 4, 12, 5);
       } else {
         ctx.fillStyle = col.body; ctx.fillRect(x - 9, by, 18, 16);
         ctx.fillStyle = col.trim; ctx.fillRect(x - 5, by + 2, 10, 4);
+        // Subtle per-peer collar / scarf accent so same-engine peers stay visually distinct
+        ctx.fillStyle = personalAccent; ctx.fillRect(x - 3, by + 6, 6, 2);
       }
 
       const armShift = a.state === 'super' ? Math.sin(a.walkPhase * 1.6) * 4 : a.state === 'busy' ? Math.sin(a.walkPhase) * 2 : a.moving ? Math.sin(a.walkPhase) * 3 : 0;
@@ -1164,9 +1231,17 @@ export function renderGatewayUiHtml(): string {
         ctx.fillText('?', x, hy + 12); ctx.textAlign = 'left';
       } else {
         ctx.fillStyle = '#fde6c4'; ctx.fillRect(x - 8, hy, 16, 14);
-        ctx.fillStyle = a.trust === 'external' ? '#1e293b' : col.hair;
+        ctx.fillStyle = a.trust === 'external' ? '#1e293b' : personalHair;
         ctx.fillRect(x - 9, hy - 2, 18, 5);
-        if (a.trust === 'external') { ctx.fillRect(x - 10, hy, 3, 12); ctx.fillRect(x + 7, hy, 3, 12); }
+        if (a.trust === 'external') {
+          ctx.fillRect(x - 10, hy, 3, 12); ctx.fillRect(x + 7, hy, 3, 12);
+        } else if (hairStyle === 1) {
+          // Side-swept bangs
+          ctx.fillRect(x - 9, hy + 2, 4, 4);
+        } else if (hairStyle === 2) {
+          // Spiky top tuft
+          ctx.fillRect(x - 4, hy - 5, 3, 3); ctx.fillRect(x + 1, hy - 4, 3, 2);
+        }
         ctx.fillStyle = '#0f172a';
         const ex = a.facing > 0 ? 1 : -1;
         if (a.state === 'sleep' || a.state === 'offline') {
@@ -1204,34 +1279,76 @@ export function renderGatewayUiHtml(): string {
       }
 
       ctx.restore();
+      a._hy = hy;
+    }
 
-      // Crisp Nameplate (always full alpha)
-      const dot = a.state === 'super' ? '🔥' : a.state === 'busy' ? '🟡' : a.state === 'sleep' ? '💤' : a.state === 'offline' ? '⚫' : '🟢';
-      const label = dot + ' ' + a.name + (a.trust === 'paired' && a.machine ? ' 🔗' : '');
-      ctx.font = 'bold 11px system-ui';
-      const pw = Math.min(180, ctx.measureText(label).width + 12);
-      ctx.fillStyle = pal.pillBg;
-      rr(ctx, x - pw / 2, y + 11, pw, 18, 6); ctx.fill();
-      ctx.strokeStyle = isSelected ? '#facc15' : (a.state === 'super' ? '#f97316' : a.state === 'sleep' ? '#f43f5e' : pal.pillBorder);
-      ctx.lineWidth = isSelected ? 1.5 : 1; ctx.stroke();
-      ctx.fillStyle = pal.text; ctx.textAlign = 'center';
-      ctx.fillText(label, x, y + 24, pw - 8); ctx.textAlign = 'left';
+    // Separate top overlay pass: non-overlapping LOD nameplates & speech bubbles!
+    function drawNameplatesAndBubbles(actors, pal) {
+      const placedBoxes = [];
+      const compactLod = cam.zoom < 0.72;
+      const detailedLod = cam.zoom >= 1.15;
 
-      if (a.bubble) {
-        ctx.font = '11px system-ui';
-        const bw = Math.min(200, ctx.measureText(a.bubble.text).width + 16);
-        const bx = x - bw / 2, bby = hy - 38;
-        ctx.fillStyle = mapTheme === 'dark' ? 'rgba(15,23,42,0.95)' : 'rgba(255,255,255,0.96)';
-        rr(ctx, bx, bby, bw, 22, 7); ctx.fill();
-        ctx.strokeStyle = a.bubble.kind === 'ask' ? '#38bdf8' : a.bubble.kind === 'dm' ? '#a855f7' : a.bubble.kind === 'sleep' ? '#f43f5e' : '#f59e0b';
-        ctx.lineWidth = 1.5; ctx.stroke();
+      // Prioritize selected actor first so its label is never bumped
+      const ordered = [...actors].sort((a, b) => (a.key === selectedKey ? -1 : b.key === selectedKey ? 1 : a.y - b.y));
+      for (const a of ordered) {
+        const x = Math.round(a.x), y = Math.round(a.y);
+        const hy = a._hy ?? (y - 32);
+        const isSelected = a.key === selectedKey;
+        const dot = a.state === 'super' ? '🔥' : a.state === 'busy' ? '🟡' : a.state === 'sleep' ? '💤' : a.state === 'offline' ? '⚫' : '🟢';
+        const shortName = compactLod && !isSelected
+          ? (a.name.length > 10 ? a.name.slice(0, 9) + '…' : a.name)
+          : a.name;
+        const label = dot + ' ' + shortName + (a.trust === 'paired' && a.machine ? ' 🔗' : '');
+        ctx.font = 'bold 11px system-ui';
+        const pw = Math.min(compactLod && !isSelected ? 105 : 175, ctx.measureText(label).width + 12);
+        const ph = 18;
+        let lx = x - pw / 2;
+        let ly = y + 11;
+
+        // Avoid overlapping any already-placed nameplate pill (shift vertically up to 2 steps)
+        for (let bump = 0; bump < 3; bump++) {
+          const hit = placedBoxes.some(b => !(lx + pw + 3 < b.x || lx - 3 > b.x + b.w || ly + ph + 2 < b.y || ly - 2 > b.y + b.h));
+          if (!hit) break;
+          ly += ph + 3;
+        }
+        placedBoxes.push({ x: lx, y: ly, w: pw, h: ph });
+
+        ctx.fillStyle = pal.pillBg;
+        rr(ctx, lx, ly, pw, ph, 6); ctx.fill();
+        ctx.strokeStyle = isSelected ? '#facc15' : (a.state === 'super' ? '#f97316' : a.state === 'sleep' ? '#f43f5e' : pal.pillBorder);
+        ctx.lineWidth = isSelected ? 1.5 : 1; ctx.stroke();
         ctx.fillStyle = pal.text; ctx.textAlign = 'center';
-        ctx.fillText(a.bubble.text, x, bby + 15, bw - 10); ctx.textAlign = 'left';
+        ctx.fillText(label, lx + pw / 2, ly + 13, pw - 8);
+
+        // Zoomed-in LOD (>=115%): show subtle role / live task sub-tag underneath
+        if (detailedLod && (a.state === 'busy' || a.state === 'super' || isSelected) && a.task) {
+          const sub = a.task.slice(0, 22);
+          ctx.font = '10px system-ui';
+          const sw = Math.min(170, ctx.measureText(sub).width + 10);
+          ctx.fillStyle = mapTheme === 'dark' ? 'rgba(15,23,42,0.75)' : 'rgba(255,255,255,0.82)';
+          rr(ctx, x - sw / 2, ly + ph + 2, sw, 15, 4); ctx.fill();
+          ctx.fillStyle = mapTheme === 'dark' ? '#94a3b8' : '#475569';
+          ctx.fillText(sub, x, ly + ph + 13, sw - 6);
+        }
+        ctx.textAlign = 'left';
+
+        if (a.bubble) {
+          ctx.font = '11px system-ui';
+          const bw = Math.min(200, ctx.measureText(a.bubble.text).width + 16);
+          const bx = x - bw / 2, bby = hy - 38;
+          ctx.fillStyle = mapTheme === 'dark' ? 'rgba(15,23,42,0.95)' : 'rgba(255,255,255,0.96)';
+          rr(ctx, bx, bby, bw, 22, 7); ctx.fill();
+          ctx.strokeStyle = a.bubble.kind === 'ask' ? '#38bdf8' : a.bubble.kind === 'dm' ? '#a855f7' : a.bubble.kind === 'sleep' ? '#f43f5e' : '#f59e0b';
+          ctx.lineWidth = 1.5; ctx.stroke();
+          ctx.fillStyle = pal.text; ctx.textAlign = 'center';
+          ctx.fillText(a.bubble.text, x, bby + 15, bw - 10); ctx.textAlign = 'left';
+        }
       }
     }
 
     function drawProjectiles() {
       for (const p of projectiles) {
+        if (p.t < 0) continue;
         const color = p.kind === 'ask' ? '#38bdf8' : p.kind === 'dm' ? '#a855f7' : '#f59e0b';
         if (p.trail.length > 1) {
           ctx.beginPath(); ctx.moveTo(p.trail[0].x, p.trail[0].y);
@@ -1314,9 +1431,24 @@ export function renderGatewayUiHtml(): string {
         ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2); ctx.stroke();
       }
 
+      // Subtle dashed relay link from any 1-hop relayed peer to an online local peer in the same room
       const sorted = [...actorMap.values()].sort((a, b) => a.y - b.y);
+      for (const a of sorted) {
+        if (!a.relayed) continue;
+        const relayHost = sorted.find(b => b.roomId === a.roomId && b !== a && b.connected && b.local);
+        if (relayHost) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 4]);
+          ctx.lineDashOffset = -(now * 0.025);
+          ctx.beginPath(); ctx.moveTo(relayHost.x, relayHost.y - 12); ctx.lineTo(a.x, a.y - 12); ctx.stroke();
+          ctx.restore();
+        }
+      }
       for (const a of sorted) drawAgent(a, pal, now);
       drawProjectiles();
+      drawNameplatesAndBubbles(sorted, pal);
       for (const pt of particles) {
         ctx.globalAlpha = Math.max(0, pt.life / 0.85);
         ctx.fillStyle = pt.color; ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
@@ -1391,6 +1523,14 @@ export function renderGatewayUiHtml(): string {
 
     document.getElementById('btnFocusAll').onclick = focusAll;
     document.getElementById('btnFocusPlaza').onclick = () => focusZone('plaza', 0.95);
+    document.getElementById('btnHideStale').onclick = (e) => {
+      hideStaleRooms = !hideStaleRooms;
+      e.target.classList.toggle('active', hideStaleRooms);
+      if (lastSnapshot) {
+        initialFramed = false;
+        layoutWorld(lastSnapshot);
+      }
+    };
     document.getElementById('btnZoomIn').onclick = () => { cam.targetZoom = Math.min(2.2, cam.targetZoom * 1.18); };
     document.getElementById('btnZoomOut').onclick = () => { cam.targetZoom = Math.max(0.35, cam.targetZoom * 0.85); };
     document.getElementById('btnTheme').onclick = () => {

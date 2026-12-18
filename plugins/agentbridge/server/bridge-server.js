@@ -15781,10 +15781,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.5", "0.0.0-source"),
-  commit: defineString("bb8e862", "source"),
+  commit: defineString("9f3383f", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("1f4a9fb07f47", "source")
+  codeHash: defineString("3179a4f96dea", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -20362,7 +20362,15 @@ async function handleHookControlAction(body) {
     return {
       ok: true,
       text: formatQuickStatusText(),
-      ...s.active && s.roomId ? { roomId: s.roomId, peerId: s.peerId, displayName: s.displayName } : {}
+      ...s.active && s.roomId ? {
+        roomId: s.roomId,
+        peerId: s.peerId,
+        displayName: s.displayName,
+        ...s.role ? { role: s.role } : {},
+        locked: s.locked,
+        peers: s.peers
+      } : {},
+      ...boundClaudeSessionId ? { sessionId: boundClaudeSessionId } : {}
     };
   }
   if (action === "rooms") {

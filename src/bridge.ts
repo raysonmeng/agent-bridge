@@ -315,7 +315,17 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
     return {
       ok: true,
       text: formatQuickStatusText(),
-      ...(s.active && s.roomId ? { roomId: s.roomId, peerId: s.peerId, displayName: s.displayName } : {}),
+      ...(s.active && s.roomId
+        ? {
+            roomId: s.roomId,
+            peerId: s.peerId,
+            displayName: s.displayName,
+            ...(s.role ? { role: s.role } : {}),
+            locked: s.locked,
+            peers: s.peers,
+          }
+        : {}),
+      ...(boundClaudeSessionId ? { sessionId: boundClaudeSessionId } : {}),
     };
   }
   if (action === "rooms") {
