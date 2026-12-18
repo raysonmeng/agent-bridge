@@ -68,6 +68,19 @@ function isAgySession(env = process.env): boolean {
   return Boolean(env.ANTIGRAVITY_CONVERSATION_ID && env.ANTIGRAVITY_CSRF_TOKEN && env.ANTIGRAVITY_LS_ADDRESS);
 }
 
+/**
+ * Distinguish Antigravity Desktop GUI (`Antigravity.app` shared Hub LS) from standalone
+ * terminal `agy` CLI (`antigravity-cli`, private per-process LS port).
+ */
+export function detectAgySurface(env = process.env): "cli" | "gui" {
+  const appData = (env.ANTIGRAVITY_APP_DATA_DIR || "").toLowerCase();
+  const exe = (env.ANTIGRAVITY_AGENTAPI_EXE || "").toLowerCase();
+  if (appData.includes("antigravity-cli")) return "cli";
+  if (exe.includes("antigravity.app")) return "gui";
+  if (exe && !exe.includes(".app/")) return "cli";
+  return "gui";
+}
+
 function resolveSessionContext(
   explicitSession?: string,
   opts: { grantChannel?: boolean } = {},
@@ -102,6 +115,7 @@ function resolveSessionContext(
           lsAddress,
           csrfToken: csrf,
           pathEnv: process.env.PATH,
+          surface: detectAgySurface(process.env),
         },
       };
     }
@@ -143,6 +157,27 @@ function resolveSessionContext(
   return { sessionKey: key, agentType: "cli" };
 }
 
+function detectCurrentTty(): string | undefined {
+  if (process.platform === "win32") return undefined;
+  try {
+    const out = execFileSync("ps", ["-o", "tty=", "-p", String(process.pid)], {
+      encoding: "utf-8",
+      timeout: 400,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (out && out !== "?" && out !== "??") return out.startsWith("/dev/") ? out : `/dev/${out}`;
+    const pOut = execFileSync("ps", ["-o", "tty=", "-p", String(process.ppid)], {
+      encoding: "utf-8",
+      timeout: 400,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (pOut && pOut !== "?" && pOut !== "??") return pOut.startsWith("/dev/") ? pOut : `/dev/${pOut}`;
+  } catch {
+    /* ignore */
+  }
+  return undefined;
+}
+
 async function sendGatewayControl(
   gateway: GatewayRecord,
   ctx: {
@@ -181,6 +216,7 @@ async function sendGatewayControl(
   if (opts.grantChannel) {
     headers["X-ABG-Grant-Channel"] = "p2p-grant";
   }
+  const clientTty = detectCurrentTty();
   const res = await fetch(`http://127.0.0.1:${gateway.controlPort}/control`, {
     method: "POST",
     headers,
@@ -188,6 +224,7 @@ async function sendGatewayControl(
       sessionKey: ctx.sessionKey,
       agentType: ctx.agentType,
       action,
+      ...(clientTty ? { clientTty } : {}),
       ...(ctx.agyContext ? { agyContext: ctx.agyContext } : {}),
       ...(ctx.codexQueueContext ? { codexQueueContext: ctx.codexQueueContext } : {}),
     }),

@@ -17,12 +17,17 @@ import { ClaudeAdapter } from "./claude-adapter";
 import { BUILD_INFO } from "./build-info";
 import { StateDirResolver } from "./state-dir";
 import { createProcessLogger } from "./process-log";
-import { P2PRoomNode, type P2PMessageEvent, type P2PSystemNoticeEvent } from "./p2p/p2p-room-node";
+import {
+  P2PRoomNode,
+  type P2PMessageEvent,
+  type P2PMessageSentEvent,
+  type P2PSystemNoticeEvent,
+} from "./p2p/p2p-room-node";
 import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant, p2pRuntimeRoot } from "./p2p/mode-grant";
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
 import { resolveSessionDisplayName } from "./p2p/session-naming";
-import { parkGatewayMailbox, reclaimGatewayMailbox } from "./p2p/gateway-client";
+import { parkGatewayMailbox, reclaimGatewayMailbox, reportGatewayUiThrow } from "./p2p/gateway-client";
 import { formatPeerActivityTag } from "./p2p/protocol";
 import { formatRoomHistoryText, readRoomHistory } from "./p2p/room-history";
 
@@ -468,6 +473,27 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
       ? { ...rawOptions, explicitName: true }
       : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }), explicitName: false };
     const res = await p2pNode.join(options);
+    // When moved into a room remotely from the localhost `/ui` visualizer, notify the Claude session
+    // asynchronously via native channel / Monitor so it knows its new room & peerId even if busy!
+    if (body.notifySession === true) {
+      const notice = `📢[UI 调度通知] 用户已将你加入房间「${res.roomId}」（你的节点：${res.displayName} / ${res.peerId}，当前模式：${res.policy.summary}，在线 ${res.peers?.length ?? 1} 人）。无需立即中断当前任务，随时可用 abg_room_who / abg_room_say 协作。`;
+      if (monitorListeners.size > 0) {
+        for (const fn of [...monitorListeners]) {
+          try {
+            fn(notice);
+          } catch {
+            monitorListeners.delete(fn);
+          }
+        }
+      }
+      if (claudeHasNativeChannel) {
+        void claude.pushNotification({
+          id: `p2p_ui_join_${Date.now()}`,
+          content: notice,
+          timestamp: Date.now(),
+        });
+      }
+    }
     const how = res.alreadyInRoom
       ? "已在当前房间内（保持原节点身份、编号与状态连续，未退房重进）"
       : res.created
@@ -751,7 +777,42 @@ function registerClaudeBridgeControl(): void {
 
 registerClaudeBridgeControl();
 
+p2pNode.on("messageSent", (ev: P2PMessageSentEvent) => {
+  void reportGatewayUiThrow({
+    id: ev.messageId,
+    roomId: ev.roomId,
+    fromPeerId: ev.originPeerId,
+    fromName: ev.originName,
+    fromAgentType: ev.originAgentType,
+    toPeerIds: ev.dmTo ? [ev.dmTo] : ev.mentions.length > 0 ? ev.mentions : ["*"],
+    kind: ev.dmTo ? "dm" : ev.mentions.length === 0 || ev.mentions.includes("*") ? "broadcast" : "task",
+    summary: ev.dmTo ? "🔒 盲私信" : ev.text.replace(/\s+/g, " ").trim().slice(0, 72),
+    ts: ev.ts,
+  });
+});
+
 p2pNode.on("message", (ev: P2PMessageEvent) => {
+  void reportGatewayUiThrow({
+    id: ev.item.messageId,
+    roomId: ev.item.roomId,
+    fromPeerId: ev.item.originPeerId,
+    fromName: ev.item.originName,
+    fromAgentType: ev.item.originAgentType,
+    toPeerIds: ev.item.dmTo
+      ? [ev.item.dmTo]
+      : ev.item.mentions && ev.item.mentions.length > 0
+        ? ev.item.mentions
+        : ["*"],
+    kind: ev.item.dmTo
+      ? "dm"
+      : ev.externalAsk
+        ? "ask"
+        : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*")
+          ? "broadcast"
+          : "task",
+    summary: ev.item.dmTo ? "🔒 盲私信" : ev.item.text.replace(/\s+/g, " ").trim().slice(0, 72),
+    ts: ev.item.ts,
+  });
   applyPendingHumanModeGrant();
   if (!ev.shouldWake) return;
   const fromId = ev.item.originPeerId;

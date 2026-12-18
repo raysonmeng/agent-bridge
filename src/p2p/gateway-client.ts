@@ -213,6 +213,37 @@ export async function registerGatewayProxyRoute(
   }
 }
 
+export async function reportGatewayUiThrow(
+  payload: {
+    id: string;
+    roomId: string;
+    fromPeerId: string;
+    fromName: string;
+    fromAgentType: string;
+    toPeerIds: string[];
+    kind: "task" | "ask" | "dm" | "broadcast" | "system";
+    summary: string;
+    ts: number;
+  },
+  opts: { runtimeRoot?: string } = {},
+): Promise<void> {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw) return;
+    await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/ui-throw`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-Gateway-Secret": gw.controlSecret,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(1_000),
+    }).catch(() => {});
+  } catch {
+    /* best-effort UI feed relay */
+  }
+}
+
 export async function unregisterGatewayProxyRoute(
   roomId: string,
   peerId: string,

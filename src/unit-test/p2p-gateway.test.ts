@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P2PGatewayServer, readSessionToken, type CodexQueueRegistration } from "../p2p/p2p-gateway";
@@ -4201,12 +4201,15 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(html).toContain("AgentBridge World");
     expect(html).toContain("/ui/events");
 
-    // 3. Join two sessions in the same room and send an @mention + blind DM -> verify `/ui/state` & `/ui/events`!
+    // 3. Join three sessions (AGY GUI, Codex CLI, Codex Desktop GUI) -> verify `surface`, `/ui/state`, `/ui/events`, and `/gateway/ui-throw`!
     const jA = await gwControl(gw, "agy:ui-a", { action: "join", options: { room: "ui-vis-room", public: true, name: "LeadA" } }, { agentType: "agy" });
-    const jB = await gwControl(gw, "agy:ui-b", { action: "join", options: { room: "ui-vis-room", name: "WorkerB" } }, { agentType: "agy" });
-    expect(jA.ok && jB.ok).toBe(true);
+    const jB = await gwControl(gw, "codex-queue:ui-b", { action: "join", options: { room: "ui-vis-room", name: "WorkerCli" } }, { agentType: "codex" });
+    const jC = await gwControl(gw, "codex-desktop:ui-c", { action: "join", options: { room: "ui-vis-room", name: "WorkerGui" } }, { agentType: "codex" });
+    expect(jA.ok && jB.ok && jC.ok).toBe(true);
+    const peerA = (jA.data as any).peerId as string;
     const peerB = (jB.data as any).peerId as string;
-    await waitFor(async () => ((await gwControl(gw, "agy:ui-a", { action: "who" }, { agentType: "agy" })).data as any).peers.length === 2);
+    const peerC = (jC.data as any).peerId as string;
+    await waitFor(async () => ((await gwControl(gw, "agy:ui-a", { action: "who" }, { agentType: "agy" })).data as any).peers.length === 3);
 
     // Open SSE stream before sending messages
     const sseAbort = new AbortController();
@@ -4223,13 +4226,35 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(sseBuf).toContain("event: snapshot");
     expect(sseBuf).toContain("ui-vis-room");
 
-    // Send a directed @mention and a blind DM (DM text MUST be masked as `🔒 盲私信` in UI feed!)
+    // Send a directed @mention, a blind DM (DM text MUST be masked), and an external Claude bridge `/gateway/ui-throw`!
     await gwControl(gw, "agy:ui-a", { action: "say", text: `@${peerB} 帮看一下渲染帧率` }, { agentType: "agy" });
     await gwControl(gw, "agy:ui-a", { action: "say", text: "super-secret-dm-body", dmTo: peerB }, { agentType: "agy" });
+    const extThrowRes = await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/ui-throw`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-Gateway-Secret": gw.secret,
+      },
+      body: JSON.stringify({
+        id: "ext-claude-msg-1",
+        roomId: "ui-vis-room",
+        fromPeerId: "claude:ext-1",
+        fromName: "Claude·Bridge",
+        fromAgentType: "claude",
+        toPeerIds: [peerC],
+        kind: "task",
+        summary: "外部 Claude 节点投递测试",
+        ts: Date.now(),
+      }),
+    });
+    expect(extThrowRes.status).toBe(200);
 
     // Read live `event: throw` frames from SSE
     const deadline = Date.now() + 3_000;
-    while (Date.now() < deadline && (!sseBuf.includes("帮看一下渲染帧率") || !sseBuf.includes("🔒 盲私信"))) {
+    while (
+      Date.now() < deadline &&
+      (!sseBuf.includes("帮看一下渲染帧率") || !sseBuf.includes("🔒 盲私信") || !sseBuf.includes("外部 Claude 节点投递测试"))
+    ) {
       const next = await Promise.race([
         reader.read(),
         new Promise<{ done: true; value: undefined }>((r) => setTimeout(() => r({ done: true, value: undefined }), 500)),
@@ -4241,9 +4266,10 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(sseBuf).toContain("event: throw");
     expect(sseBuf).toContain("帮看一下渲染帧率");
     expect(sseBuf).toContain("🔒 盲私信");
+    expect(sseBuf).toContain("外部 Claude 节点投递测试");
     expect(sseBuf).not.toContain("super-secret-dm-body");
 
-    // Verify /ui/state JSON structure (never leaks roomKey or controlSecret)
+    // Verify /ui/state JSON structure (surface CLI vs GUI, never leaks roomKey or controlSecret)
     const stateRes = await fetch(`http://127.0.0.1:${lanPort}/ui/state`);
     expect(stateRes.status).toBe(200);
     const stateBody = await stateRes.text();
@@ -4251,7 +4277,507 @@ describe("Restart persistence with exact authorization restoration", () => {
     const parsedState = JSON.parse(stateBody);
     const uiRoom = parsedState.rooms.find((r: any) => r.roomId === "ui-vis-room");
     expect(uiRoom).toBeTruthy();
-    expect(uiRoom.peers.length).toBe(2);
-    expect(parsedState.recentThrows.length).toBeGreaterThanOrEqual(2);
+    expect(uiRoom.peers.length).toBe(3);
+    expect(uiRoom.peers.find((p: any) => p.peerId === peerA)?.surface).toBe("gui");
+    expect(uiRoom.peers.find((p: any) => p.peerId === peerB)?.surface).toBe("cli");
+    expect(uiRoom.peers.find((p: any) => p.peerId === peerC)?.surface).toBe("gui");
+    expect(parsedState.recentThrows.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test("graceful gateway restart hands off live agy CLI & GUI contexts one-shot (unlinked immediately), preserves CLI surface, and keeps dead windows asleep", async () => {
+    const { detectAgySurface } = await import("../cli/p2p");
+    expect(detectAgySurface({ ANTIGRAVITY_APP_DATA_DIR: "/Users/a/.gemini/antigravity-cli" })).toBe("cli");
+    expect(
+      detectAgySurface({
+        ANTIGRAVITY_APP_DATA_DIR: "/Users/a/.gemini/antigravity",
+        ANTIGRAVITY_AGENTAPI_EXE: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+      }),
+    ).toBe("gui");
+
+    const runtimeRoot = mkTemp("abg-handoff-rt-");
+    const snapshotDir = mkTemp("abg-handoff-snap-");
+    const indexDir = mkTemp("abg-handoff-idx-");
+
+    const guiCid = "11111111-aaaa-4aaa-8aaa-111111111111";
+    const cliCid = "22222222-bbbb-4bbb-8bbb-222222222222";
+    const deadCid = "33333333-cccc-4ccc-8ccc-333333333333";
+
+    const liveProber = async ({ conversationId, lsAddress, csrfToken }: { conversationId: string; lsAddress: string; csrfToken: string }) => {
+      if (conversationId === guiCid && lsAddress === "127.0.0.1:58112" && csrfToken === "hub-csrf") {
+        return { ok: true, state: "idle" as const, summary: "Hub GUI alive" };
+      }
+      if (conversationId === cliCid && lsAddress === "127.0.0.1:61654" && csrfToken === "cli-csrf") {
+        return { ok: true, state: "busy" as const, summary: "CLI private port alive" };
+      }
+      return { ok: false, authOrConnError: true };
+    };
+
+    const gw1 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      agyConversationProber: liveProber,
+      log: () => {},
+    });
+    gateways.push(gw1);
+    const { lanPort } = await gw1.start();
+
+    const jGui = await gwControl(
+      gw1,
+      `agy:${guiCid}`,
+      { action: "join", options: { room: "handoff-room", public: true, name: "AgyGui" } },
+      { agentType: "agy", agyContext: { conversationId: guiCid, lsAddress: "127.0.0.1:58112", csrfToken: "hub-csrf", surface: "gui" } as any },
+    );
+    const jCli = await gwControl(
+      gw1,
+      `agy:${cliCid}`,
+      { action: "join", options: { room: "handoff-room", name: "AgyCli" } },
+      { agentType: "agy", agyContext: { conversationId: cliCid, lsAddress: "127.0.0.1:61654", csrfToken: "cli-csrf", surface: "cli" } as any },
+    );
+    const jDead = await gwControl(
+      gw1,
+      `agy:${deadCid}`,
+      { action: "join", options: { room: "handoff-room", name: "AgyDead" } },
+      { agentType: "agy", agyContext: { conversationId: deadCid, lsAddress: "127.0.0.1:59999", csrfToken: "dead-csrf", surface: "cli" } as any },
+    );
+    expect(jGui.ok && jCli.ok && jDead.ok).toBe(true);
+    const guiPeerId = (jGui.data as any).peerId as string;
+    const cliPeerId = (jCli.data as any).peerId as string;
+    const deadPeerId = (jDead.data as any).peerId as string;
+
+    // CLI registration MUST NOT overwrite `latestAgyLsEndpoint` (shared Hub LS stays intact)
+    expect((gw1 as any).latestAgyLsEndpoint?.lsAddress).toBe("127.0.0.1:58112");
+
+    // Graceful shutdown writes short-lived one-shot handoff file
+    await gw1.shutdown("restart_handoff_test");
+    gateways.pop();
+    const handoffFile = join(runtimeRoot, "agy-restart-handoff.json");
+    expect(existsSync(handoffFile)).toBe(true);
+
+    // Restart gateway on same runtimeRoot: handoff is consumed & immediately unlinked!
+    const gw2 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      agyConversationProber: liveProber,
+      log: () => {},
+    });
+    gateways.push(gw2);
+    await gw2.start();
+    expect(existsSync(handoffFile)).toBe(false);
+
+    // Wait for async probe validation to wake BOTH live GUI and live CLI (private port), while keeping dead window asleep
+    await waitFor(async () => {
+      const snap = await gw2.buildUiWorldSnapshot(false);
+      const room = snap.rooms.find((r) => r.roomId === "handoff-room");
+      const pGui = room?.peers.find((p) => p.peerId === guiPeerId);
+      const pCli = room?.peers.find((p) => p.peerId === cliPeerId);
+      return pGui?.windowOpen === true && pCli?.windowOpen === true;
+    });
+
+    const snap = await gw2.buildUiWorldSnapshot(false);
+    const room = snap.rooms.find((r) => r.roomId === "handoff-room")!;
+    const pGui = room.peers.find((p) => p.peerId === guiPeerId)!;
+    const pCli = room.peers.find((p) => p.peerId === cliPeerId)!;
+    const pDead = room.peers.find((p) => p.peerId === deadPeerId)!;
+    expect(pGui.surface).toBe("gui");
+    expect(pGui.windowOpen).toBe(true);
+    expect(pCli.surface).toBe("cli");
+    expect(pCli.windowOpen).toBe(true);
+    expect(pCli.activity?.state).toBe("busy");
+    expect(pDead.windowOpen).toBe(false);
+  });
+
+  test("POST /ui/action enforces loopback + CSRF token + origin checks, moves peers across locked rooms, leaves to courtyard, and closes rooms cleanly", async () => {
+    const runtimeRoot = mkTemp("abg-uiact-rt-");
+    const snapshotDir = mkTemp("abg-uiact-snap-");
+    const indexDir = mkTemp("abg-uiact-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    // Extract embedded per-instance UI action token from loopback `/ui` HTML
+    const html = await (await fetch(`http://127.0.0.1:${lanPort}/ui`)).text();
+    const tokenMatch = /const UI_ACTION_TOKEN = '([a-zA-Z0-9_-]+)'/.exec(html);
+    expect(tokenMatch?.[1]).toBeTruthy();
+    const uiToken = tokenMatch![1]!;
+    expect(uiToken).not.toBe(gw.secret);
+
+    // Join 2 peers in room-alpha (locked) and 1 peer in room-beta (locked)
+    const jA1 = await gwControl(gw, "agy:act-1", { action: "join", options: { room: "room-alpha", name: "MoverA" } }, { agentType: "agy" });
+    const jA2 = await gwControl(gw, "agy:act-2", { action: "join", options: { room: "room-alpha", name: "StayA" } }, { agentType: "agy" });
+    const jB1 = await gwControl(gw, "agy:act-3", { action: "join", options: { room: "room-beta", name: "HostB" } }, { agentType: "agy" });
+    expect(jA1.ok && jA2.ok && jB1.ok).toBe(true);
+    const peerA1 = (jA1.data as any).peerId as string;
+
+    // 1. Security guards: missing token, bad origin, remote IP MUST all be 403
+    const noTok = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "close_room", roomId: "room-alpha" }),
+    });
+    expect(noTok.status).toBe(403);
+
+    const badOrigin = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-UI-Token": uiToken,
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ action: "close_room", roomId: "room-alpha" }),
+    });
+    expect(badOrigin.status).toBe(403);
+
+    const remoteAct = await (gw as any).handlePublicHttpRequest(
+      new Request(`http://10.0.0.9:${lanPort}/ui/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+        body: JSON.stringify({ action: "close_room", roomId: "room-alpha" }),
+      }),
+      "10.0.0.9",
+    );
+    expect(remoteAct?.status).toBe(403);
+
+    // 2. Drag/move `MoverA` from `room-alpha` into locked `room-beta` (auto-reuses local roomKey!)
+    const moveRes = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-UI-Token": uiToken,
+        Origin: `http://127.0.0.1:${lanPort}`,
+      },
+      body: JSON.stringify({
+        action: "move_to_room",
+        actorKind: "peer",
+        peerId: peerA1,
+        fromRoomId: "room-alpha",
+        targetRoomId: "room-beta",
+      }),
+    });
+    expect(moveRes.status).toBe(200);
+    const moveBody = (await moveRes.json()) as any;
+    expect(moveBody.ok).toBe(true);
+    await waitFor(async () => {
+      const s = await gw.buildUiWorldSnapshot(false);
+      const rBeta = s.rooms.find((r) => r.roomId === "room-beta");
+      return Boolean(rBeta && rBeta.peers.some((p) => p.displayName.includes("MoverA")) && rBeta.peers.length === 2);
+    });
+
+    // 3. Drag `MoverA` out to courtyard (`leave_room`)
+    const snapAfterMove = await gw.buildUiWorldSnapshot(false);
+    const movedPeer = snapAfterMove.rooms
+      .find((r) => r.roomId === "room-beta")!
+      .peers.find((p) => p.displayName.includes("MoverA"))!;
+    // Ensure moving across rooms never double-prefixes `#02 #01 MoverA`!
+    expect(movedPeer.displayName).not.toMatch(/#\d+.*#\d+/);
+    const movedPeerId = movedPeer.peerId;
+    const leaveRes = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({ action: "leave_room", peerId: movedPeerId, fromRoomId: "room-beta" }),
+    });
+    expect(leaveRes.status).toBe(200);
+    const leaveBody = (await leaveRes.json()) as any;
+    expect(leaveBody.ok).toBe(true);
+    expect(leaveBody.snapshot.rooms.find((r: any) => r.roomId === "room-beta").peers.length).toBe(1);
+
+    // 4. Close `room-alpha` cleanly -> room disappears from snapshot
+    const closeRes = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({ action: "close_room", roomId: "room-alpha" }),
+    });
+    expect(closeRes.status).toBe(200);
+    const closeBody = (await closeRes.json()) as any;
+    expect(closeBody.ok).toBe(true);
+    expect(closeBody.snapshot.rooms.some((r: any) => r.roomId === "room-alpha")).toBe(false);
+    expect(closeBody.snapshot.rooms.some((r: any) => r.roomId === "room-beta")).toBe(true);
+  });
+
+  test("POST /ui/action focus_session resolves hosted AGY GUI, Codex Desktop threadId, and CLI solo TTY targets", async () => {
+    const { normalizeTtyPath } = await import("../p2p/ui-focus");
+    expect(normalizeTtyPath("ttys005")).toBe("/dev/ttys005");
+    expect(normalizeTtyPath("/dev/ttys012")).toBe("/dev/ttys012");
+    expect(normalizeTtyPath("??")).toBeNull();
+    expect(normalizeTtyPath("; rm -rf /")).toBeNull();
+
+    const focusedTargets: any[] = [];
+    const runtimeRoot = mkTemp("abg-focus-rt-");
+    const snapshotDir = mkTemp("abg-focus-snap-");
+    const indexDir = mkTemp("abg-focus-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      uiSessionFocuser: async (target) => {
+        focusedTargets.push(target);
+        return { ok: true, message: `focused ${target.agentType}/${target.surface}`, method: "stub" };
+      },
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    const html = await (await fetch(`http://127.0.0.1:${lanPort}/ui`)).text();
+    const uiToken = /const UI_ACTION_TOKEN = '([a-zA-Z0-9_-]+)'/.exec(html)![1]!;
+
+    const cid = "44444444-dddd-4ddd-8ddd-444444444444";
+    const tid = "55555555-eeee-4eee-8eee-555555555555";
+    const jAgy = await gwControl(
+      gw,
+      `agy:${cid}`,
+      { action: "join", options: { room: "jump-room", public: true, name: "AgyPanel" } },
+      { agentType: "agy" },
+    );
+    const jCodex = await gwControl(
+      gw,
+      `codex-desktop:${tid}`,
+      { action: "join", options: { room: "jump-room", name: "CodexDesk" } },
+      { agentType: "codex" },
+    );
+    expect(jAgy.ok && jCodex.ok).toBe(true);
+
+    // 1. Focus hosted AGY GUI peer
+    const r1 = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "focus_session",
+        actorKind: "peer",
+        peerId: (jAgy.data as any).peerId,
+        fromRoomId: "jump-room",
+      }),
+    });
+    expect(r1.status).toBe(200);
+    expect(focusedTargets[0]).toMatchObject({ agentType: "agy", surface: "gui", conversationId: cid });
+
+    // 2. Focus hosted Codex Desktop GUI peer
+    const r2 = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "focus_session",
+        actorKind: "peer",
+        peerId: (jCodex.data as any).peerId,
+        fromRoomId: "jump-room",
+      }),
+    });
+    expect(r2.status).toBe(200);
+    expect(focusedTargets[1]).toMatchObject({ agentType: "codex", surface: "gui", codexThreadId: tid });
+
+    // 3. Focus solo CLI session with TTY
+    (gw as any).cachedSoloSessions = [
+      {
+        id: "solo:ps:agy:4807",
+        displayName: "Agy-CLI·neon",
+        agentType: "agy",
+        surface: "cli",
+        pid: 4807,
+        tty: "ttys002",
+        state: "idle",
+        updatedAt: Date.now(),
+        source: "ps-cli",
+      },
+    ];
+    const r3 = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "focus_session",
+        actorKind: "solo",
+        soloId: "solo:ps:agy:4807",
+      }),
+    });
+    expect(r3.status).toBe(200);
+    expect(focusedTargets[2]).toMatchObject({ agentType: "agy", surface: "cli", pid: 4807, tty: "ttys002" });
+  });
+
+  test("Claude & Codex transcript/rollout state-machine probes distinguish in-flight turns (0% CPU) from finished turns immediately", async () => {
+    const { inspectClaudeTranscriptState, inspectCodexRolloutState, lookupClaudePidSession } = await import("../p2p/ui-state");
+    const tmp = mkTemp("abg-act-");
+
+    // 1. Claude PID -> sessionId lookup from ~/.claude/sessions/<pid>.json
+    const claudeHome = join(tmp, "claude-home");
+    const sessDir = join(claudeHome, "sessions");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(sessDir, { recursive: true });
+    writeFileSync(
+      join(sessDir, "42424.json"),
+      JSON.stringify({ pid: 42424, sessionId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", cwd: "/tmp/proj" }),
+    );
+    expect(lookupClaudePidSession(42424, claudeHome)).toEqual({
+      sessionId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
+      cwd: "/tmp/proj",
+    });
+
+    // 2. Claude in-flight LLM request (`api-request`) -> busy even when 60s old (0% local CPU!)
+    const fBusy = join(tmp, "c-busy.jsonl");
+    writeFileSync(
+      fBusy,
+      [
+        JSON.stringify({ type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "tool_use", name: "Bash" }] } }),
+        JSON.stringify({ type: "user", message: { content: [{ type: "tool_result" }] } }),
+        JSON.stringify({ type: "api-request" }),
+      ].join("\n") + "\n",
+    );
+    const stBusy = inspectClaudeTranscriptState(fBusy, Date.now() + 45_000);
+    expect(stBusy?.state).toBe("busy");
+
+    // 3. Claude completed turn (`turn_duration`) -> immediately idle even 1s after finishing!
+    const fDone = join(tmp, "c-done.jsonl");
+    writeFileSync(
+      fDone,
+      [
+        JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } }),
+        JSON.stringify({ type: "system", subtype: "turn_duration" }),
+      ].join("\n") + "\n",
+    );
+    const stDone = inspectClaudeTranscriptState(fDone, Date.now() + 1_000);
+    expect(stDone?.state).toBe("idle");
+
+    // 4. Codex in-flight function_call without task_complete -> busy up to 3m; with task_complete -> immediately idle!
+    const fCodexBusy = join(tmp, "codex-busy.jsonl");
+    writeFileSync(
+      fCodexBusy,
+      [
+        JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", name: "shell_command" } }),
+      ].join("\n") + "\n",
+    );
+    const cBusy = inspectCodexRolloutState(fCodexBusy, Date.now() + 90_000);
+    expect(cBusy?.state).toBe("busy");
+    expect(cBusy?.lastToolName).toBe("shell_command");
+
+    const fCodexDone = join(tmp, "codex-done.jsonl");
+    writeFileSync(
+      fCodexDone,
+      [
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", name: "shell_command" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
+      ].join("\n") + "\n",
+    );
+    const cDone = inspectCodexRolloutState(fCodexDone, Date.now() + 1_000);
+    expect(cDone?.state).toBe("idle");
+  });
+
+  test("POST /ui/action move_to_room joins busy solo AGY & Codex sessions in background and queues async UI notice without interrupting them", async () => {
+    const runtimeRoot = mkTemp("abg-bgjoin-rt-");
+    const snapshotDir = mkTemp("abg-bgjoin-snap-");
+    const indexDir = mkTemp("abg-bgjoin-idx-");
+
+    const agyNotices: Array<{ cid: string; text: string }> = [];
+    const codexNotices: Array<{ threadId: string; text: string }> = [];
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      agySender: async (ctx, text) => {
+        agyNotices.push({ cid: ctx.conversationId, text });
+        return { accepted: true };
+      },
+      codexQueueSender: async ({ threadId, text }) => {
+        codexNotices.push({ threadId, text });
+        return { ok: true };
+      },
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    // Seed an active Hub endpoint & a room
+    const hostCid = "66666666-1111-4111-8111-666666666666";
+    const busyAgyCid = "77777777-2222-4222-8222-777777777777";
+    const busyCodexTid = "88888888-3333-4333-8333-888888888888";
+
+    await gwControl(
+      gw,
+      `agy:${hostCid}`,
+      { action: "join", options: { room: "bg-join-room", public: true, name: "Host" } },
+      { agentType: "agy", agyContext: { conversationId: hostCid, lsAddress: "127.0.0.1:58112", csrfToken: "tok" } },
+    );
+
+    (gw as any).cachedSoloSessions = [
+      {
+        id: `solo:agy:${busyAgyCid}`,
+        displayName: "BusyAgy",
+        agentType: "agy",
+        surface: "gui",
+        movable: true,
+        state: "busy",
+        updatedAt: Date.now(),
+        source: "agy-hub",
+      },
+      {
+        id: `solo:codex:${busyCodexTid}`,
+        displayName: "BusyCodex",
+        agentType: "codex",
+        surface: "cli",
+        movable: true,
+        state: "busy",
+        updatedAt: Date.now(),
+        source: "codex-lock",
+      },
+    ];
+
+    const tokRes = await (await fetch(`http://127.0.0.1:${lanPort}/ui/token`)).json() as { uiToken: string };
+    const uiToken = tokRes.uiToken;
+
+    const rAgy = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "move_to_room",
+        actorKind: "solo",
+        soloId: `solo:agy:${busyAgyCid}`,
+        targetRoomId: "bg-join-room",
+      }),
+    });
+    expect(rAgy.status).toBe(200);
+    expect(((await rAgy.json()) as any).ok).toBe(true);
+
+    const rCodex = await fetch(`http://127.0.0.1:${lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "move_to_room",
+        actorKind: "solo",
+        soloId: `solo:codex:${busyCodexTid}`,
+        targetRoomId: "bg-join-room",
+      }),
+    });
+    expect(rCodex.status).toBe(200);
+    expect(((await rCodex.json()) as any).ok).toBe(true);
+
+    await waitFor(() => agyNotices.some((n) => n.cid === busyAgyCid && n.text.includes("bg-join-room")));
+    await waitFor(() => codexNotices.some((n) => n.threadId === busyCodexTid && n.text.includes("bg-join-room")));
   });
 });

@@ -15780,11 +15780,11 @@ function defineNumber(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 var BUILD_INFO = Object.freeze({
-  version: defineString("0.2.0-alpha.5", "0.0.0-source"),
-  commit: defineString("26ad90a", "source"),
+  version: defineString("0.2.0-alpha.6", "0.0.0-source"),
+  commit: defineString("374e823", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("bd56d1fb7616", "source")
+  codeHash: defineString("142ea3612659", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -16296,6 +16296,22 @@ async function registerGatewayProxyRoute(reg, opts = {}) {
   } catch (err) {
     return { ok: false, error: err?.message ?? String(err) };
   }
+}
+async function reportGatewayUiThrow(payload, opts = {}) {
+  try {
+    const gw = await getLiveGateway(opts.runtimeRoot);
+    if (!gw)
+      return;
+    await fetch(`http://127.0.0.1:${gw.controlPort}/gateway/ui-throw`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ABG-Gateway-Secret": gw.controlSecret
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(1000)
+    }).catch(() => {});
+  } catch {}
 }
 async function unregisterGatewayProxyRoute(roomId, peerId, opts = {}) {
   try {
@@ -20525,6 +20541,25 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
     }
     const options = rawOptions.name ? { ...rawOptions, explicitName: true } : { ...rawOptions, name: resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() }), explicitName: false };
     const res = await p2pNode.join(options);
+    if (body.notifySession === true) {
+      const notice = `\uD83D\uDCE2[UI \u8C03\u5EA6\u901A\u77E5] \u7528\u6237\u5DF2\u5C06\u4F60\u52A0\u5165\u623F\u95F4\u300C${res.roomId}\u300D\uFF08\u4F60\u7684\u8282\u70B9\uFF1A${res.displayName} / ${res.peerId}\uFF0C\u5F53\u524D\u6A21\u5F0F\uFF1A${res.policy.summary}\uFF0C\u5728\u7EBF ${res.peers?.length ?? 1} \u4EBA\uFF09\u3002\u65E0\u9700\u7ACB\u5373\u4E2D\u65AD\u5F53\u524D\u4EFB\u52A1\uFF0C\u968F\u65F6\u53EF\u7528 abg_room_who / abg_room_say \u534F\u4F5C\u3002`;
+      if (monitorListeners.size > 0) {
+        for (const fn of [...monitorListeners]) {
+          try {
+            fn(notice);
+          } catch {
+            monitorListeners.delete(fn);
+          }
+        }
+      }
+      if (claudeHasNativeChannel) {
+        claude.pushNotification({
+          id: `p2p_ui_join_${Date.now()}`,
+          content: notice,
+          timestamp: Date.now()
+        });
+      }
+    }
     const how = res.alreadyInRoom ? "\u5DF2\u5728\u5F53\u524D\u623F\u95F4\u5185\uFF08\u4FDD\u6301\u539F\u8282\u70B9\u8EAB\u4EFD\u3001\u7F16\u53F7\u4E0E\u72B6\u6001\u8FDE\u7EED\uFF0C\u672A\u9000\u623F\u91CD\u8FDB\uFF09" : res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
     const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
     const peerLines = res.peers && res.peers.length > 0 ? [
@@ -20781,7 +20816,31 @@ function registerClaudeBridgeControl() {
   }
 }
 registerClaudeBridgeControl();
+p2pNode.on("messageSent", (ev) => {
+  reportGatewayUiThrow({
+    id: ev.messageId,
+    roomId: ev.roomId,
+    fromPeerId: ev.originPeerId,
+    fromName: ev.originName,
+    fromAgentType: ev.originAgentType,
+    toPeerIds: ev.dmTo ? [ev.dmTo] : ev.mentions.length > 0 ? ev.mentions : ["*"],
+    kind: ev.dmTo ? "dm" : ev.mentions.length === 0 || ev.mentions.includes("*") ? "broadcast" : "task",
+    summary: ev.dmTo ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : ev.text.replace(/\s+/g, " ").trim().slice(0, 72),
+    ts: ev.ts
+  });
+});
 p2pNode.on("message", (ev) => {
+  reportGatewayUiThrow({
+    id: ev.item.messageId,
+    roomId: ev.item.roomId,
+    fromPeerId: ev.item.originPeerId,
+    fromName: ev.item.originName,
+    fromAgentType: ev.item.originAgentType,
+    toPeerIds: ev.item.dmTo ? [ev.item.dmTo] : ev.item.mentions && ev.item.mentions.length > 0 ? ev.item.mentions : ["*"],
+    kind: ev.item.dmTo ? "dm" : ev.externalAsk ? "ask" : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*") ? "broadcast" : "task",
+    summary: ev.item.dmTo ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : ev.item.text.replace(/\s+/g, " ").trim().slice(0, 72),
+    ts: ev.item.ts
+  });
   applyPendingHumanModeGrant();
   if (!ev.shouldWake)
     return;
