@@ -3825,10 +3825,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.5", "0.0.0-source"),
-    commit: defineString("0f0d956", "source"),
+    commit: defineString("c15b31a", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("bb2c0834e33c", "source")
+    codeHash: defineString("916d2e9034dd", "source")
   });
 });
 
@@ -8953,6 +8953,7 @@ function renderGatewayUiHtml() {
     let hideStaleRooms = false;
     let lastSnapshot = null;
     let selectedKey = null;
+    let focusedRoomId = null;
     let followSelected = false;
     const portalFlashes = new Map(); // roomId -> flash intensity (0..1)
     const HAIR_PALETTES = ['#3b1f0e', '#1e293b', '#7c2d12', '#4c1d95', '#0f4c5c', '#57534e', '#854d0e', '#1f2937'];
@@ -9370,15 +9371,23 @@ function renderGatewayUiHtml() {
 
     function rebuildRoomTabs(rooms) {
       const sig = rooms.map(r => r.roomId + ':' + r.peerCount).join('|');
-      if (roomTabsEl.dataset.sig === sig) return;
+      if (roomTabsEl.dataset.sig === sig) {
+        syncRoomTabActive();
+        return;
+      }
       roomTabsEl.dataset.sig = sig;
       roomTabsEl.innerHTML = '';
       for (const r of rooms) {
         const btn = document.createElement('button');
+        btn.dataset.roomId = r.roomId;
         btn.textContent = '\uD83C\uDFE0 ' + r.roomId + ' (' + r.peerCount + ')';
-        btn.onclick = () => focusZone(r.roomId, 1.0);
+        btn.onclick = () => {
+          if (focusedRoomId === r.roomId) focusAll();
+          else focusZone(r.roomId);
+        };
         roomTabsEl.appendChild(btn);
       }
+      syncRoomTabActive();
     }
 
     function findActorInRoom(roomId, peerId) {
@@ -10145,10 +10154,20 @@ function renderGatewayUiHtml() {
       });
 
       ctx.restore();
-      ctx.strokeStyle = z.kind === 'plaza' ? pal.plazaBorder : pal.roomBorder;
-      ctx.lineWidth = z.kind === 'plaza' ? 2 : 3;
-      if (z.kind === 'plaza') ctx.setLineDash([8, 6]);
-      rr(ctx, z.x, z.y, z.w, z.h, 14); ctx.stroke(); ctx.setLineDash([]);
+      const isFocusedRoom = focusedRoomId === z.id;
+      ctx.strokeStyle = isFocusedRoom ? '#38bdf8' : pal.roomBorder;
+      ctx.lineWidth = isFocusedRoom ? 4 : 3;
+      rr(ctx, z.x, z.y, z.w, z.h, 14); ctx.stroke();
+      if (isFocusedRoom) {
+        ctx.strokeStyle = 'rgba(56,189,248,0.28)';
+        ctx.lineWidth = 8;
+        rr(ctx, z.x - 2, z.y - 2, z.w + 4, z.h + 4, 16); ctx.stroke();
+      }
+      // Dim non-focused rooms gently when user has clicked into a specific room
+      if (focusedRoomId && !isFocusedRoom) {
+        ctx.fillStyle = mapTheme === 'dark' ? 'rgba(9,14,26,0.45)' : 'rgba(202,219,192,0.38)';
+        rr(ctx, z.x, z.y, z.w, z.h, 14); ctx.fill();
+      }
     }
 
     function drawAgent(a, pal, now) {
@@ -10564,6 +10583,8 @@ function renderGatewayUiHtml() {
 
     function focusAll() {
       followSelected = false;
+      focusedRoomId = null;
+      syncRoomTabActive();
       const b = worldBounds();
       cam.targetX = (b.minX + b.maxX) / 2;
       cam.targetY = (b.minY + b.maxY) / 2;
@@ -10572,9 +10593,17 @@ function renderGatewayUiHtml() {
       cam.targetZoom = Math.max(0.42, Math.min(1.15, Math.min(zx, zy)));
     }
 
-    function focusZone(id, zoom = 0.95) {
+    function syncRoomTabActive() {
+      for (const btn of roomTabsEl.querySelectorAll('button')) {
+        btn.classList.toggle('active', Boolean(focusedRoomId && btn.dataset.roomId === focusedRoomId));
+      }
+    }
+
+    function focusZone(id, zoom) {
       followSelected = false;
       if (id === 'plaza' && hostFrame) {
+        focusedRoomId = null;
+        syncRoomTabActive();
         cam.targetX = hostFrame.x + hostFrame.w / 2;
         cam.targetY = hostFrame.yardY + hostFrame.yardH / 2;
         cam.targetZoom = 0.92;
@@ -10582,7 +10611,17 @@ function renderGatewayUiHtml() {
       }
       const z = zones.find(x => x.id === id);
       if (!z) return;
-      cam.targetX = z.x + z.w / 2; cam.targetY = z.y + z.h / 2; cam.targetZoom = zoom;
+      focusedRoomId = z.id;
+      syncRoomTabActive();
+      cam.targetX = z.x + z.w / 2;
+      cam.targetY = z.y + z.h / 2;
+      if (typeof zoom === 'number') {
+        cam.targetZoom = zoom;
+      } else {
+        const zx = (canvas.width - 90) / Math.max(280, z.w);
+        const zy = (canvas.height - 90) / Math.max(280, z.h);
+        cam.targetZoom = Math.max(0.75, Math.min(1.35, Math.min(zx, zy)));
+      }
     }
 
     function resize() {
@@ -10611,11 +10650,43 @@ function renderGatewayUiHtml() {
         const rect = canvas.getBoundingClientRect();
         const wx = (e.clientX - rect.left - canvas.width / 2) / cam.zoom + cam.x;
         const wy = (e.clientY - rect.top - canvas.height / 2) / cam.zoom + cam.y;
+
+        // 1. First check if user clicked an agent directly
+        let hitActor = null;
         for (const a of actorMap.values()) {
           if (Math.hypot(a.x - wx, (a.y - 14) - wy) < 26) {
-            selectedKey = a.key; renderInspector(); break;
+            hitActor = a; break;
           }
         }
+        if (hitActor) {
+          selectedKey = hitActor.key;
+          if (hitActor.roomId && hitActor.roomId !== 'plaza' && focusedRoomId !== hitActor.roomId) {
+            focusZone(hitActor.roomId);
+          }
+          renderInspector();
+          return;
+        }
+
+        // 2. Otherwise check if user clicked inside a room -> focus that room directly (WYSIWYG)!
+        const hitRoom = zones.find(z => z.kind === 'room' && wx >= z.x && wx <= z.x + z.w && wy >= z.y && wy <= z.y + z.h);
+        if (hitRoom) {
+          focusZone(hitRoom.id);
+          return;
+        }
+
+        // 3. Clicked blank background / outside rooms -> release room focus & zoom back to full overview!
+        selectedKey = null;
+        renderInspector();
+        if (focusedRoomId !== null) {
+          focusAll();
+        }
+      }
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && (focusedRoomId !== null || selectedKey !== null)) {
+        selectedKey = null;
+        renderInspector();
+        focusAll();
       }
     });
     canvas.addEventListener('wheel', (e) => {
