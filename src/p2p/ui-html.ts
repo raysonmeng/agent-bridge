@@ -168,16 +168,18 @@ export function renderGatewayUiHtml(): string {
 
     const PALETTES = {
       warm: {
-        bg: '#dce8cf', grid: 'rgba(105,138,86,0.14)',
+        bg: '#cadbc0', grid: 'rgba(92,126,74,0.13)',
+        hostBg: 'rgba(244,239,224,0.72)', hostBorder: '#7c6647', hostHeader: '#5c4930', hostHeaderText: '#fff8eb',
         roomFloor: '#f6edd9', roomTile: '#efe2c6', roomBorder: '#8c6d46', roomHeader: '#6e5231', roomHeaderText: '#fff8eb',
         visitorFloor: '#e5eef6', visitorLine: '#0284c7',
-        plazaFloor: '#cde0bb', plazaBorder: '#6e9458',
+        plazaFloor: '#d4e6c3', plazaBorder: '#6e9458',
         satFloor: '#e8eef7', satBorder: '#0284c7',
         deskTop: '#c48f56', deskSide: '#8c5f32', monitorOff: '#334155', monitorOn: '#38bdf8', monitorHot: '#f97316',
         text: '#1e293b', pillBg: 'rgba(255,255,255,0.92)', pillBorder: 'rgba(100,116,139,0.35)'
       },
       dark: {
-        bg: '#0d1321', grid: 'rgba(99,102,241,0.10)',
+        bg: '#090e1a', grid: 'rgba(99,102,241,0.08)',
+        hostBg: 'rgba(15,24,42,0.82)', hostBorder: '#3b527a', hostHeader: '#162440', hostHeaderText: '#e2e8f0',
         roomFloor: '#161f33', roomTile: '#1b263d', roomBorder: '#3b4e76', roomHeader: '#1e2d4d', roomHeaderText: '#e2e8f0',
         visitorFloor: '#152236', visitorLine: '#38bdf8',
         plazaFloor: '#111b29', plazaBorder: '#2d4a5e',
@@ -197,8 +199,9 @@ export function renderGatewayUiHtml(): string {
     };
 
     // Live world state
+    let hostFrame = null; // Outer local-computer chassis enclosing all local rooms + open roaming yard!
     let zones = [];
-    let satellites = []; // Remote machine satellite islands linked to rooms via portal cables
+    let satellites = []; // Remote machine islands OUTSIDE the local computer chassis!
     const actorMap = new Map(); // key -> animated actor
     const seenThrowIds = new Set();
     const projectiles = [];
@@ -332,22 +335,20 @@ export function renderGatewayUiHtml(): string {
         };
         nextZones.push(zone);
 
-        // Remote machine satellite islands positioned above the room's portal
-        let satIdx = 0;
+        // Remote machine satellite islands will be positioned OUTSIDE the local computer frame below
         for (const b of remoteBuckets.values()) {
           nextSats.push({
             roomId: room.roomId,
             label: (b.paired ? '🔗 ' : '🌐 ') + b.label,
             paired: b.paired,
             count: b.count,
-            x: zone.x + 12 + satIdx * 175,
-            y: zone.y - 84,
-            w: 160,
-            h: 54,
+            x: 0,
+            y: 0,
+            w: 175,
+            h: 58,
             portalX: zone.x + zone.portal.x,
             portalY: zone.y + zone.portal.y,
           });
-          satIdx++;
         }
 
         // Upsert room actors
@@ -410,29 +411,59 @@ export function renderGatewayUiHtml(): string {
         cursorX += w + 80;
       }
 
-      // Outdoor unjoined plaza positioned cleanly below the bottom campus row
+      // Compute outer local computer chassis (hostFrame) enclosing ALL local rooms + open roaming courtyard!
       const solos = snapshot.solos || [];
+      let roomsMinX = startX, roomsMaxX = startX + 760, roomsMinY = -280, roomsMaxY = -280 + Math.max(380, currentRowH);
+      if (nextZones.length > 0) {
+        roomsMinX = Math.min(...nextZones.map(z => z.x));
+        roomsMaxX = Math.max(...nextZones.map(z => z.x + z.w));
+        roomsMinY = Math.min(...nextZones.map(z => z.y));
+        roomsMaxY = Math.max(...nextZones.map(z => z.y + z.h));
+      }
+      const yardPadX = 72;
+      const yardTopPad = 86;
+      const yardBotH = Math.max(210, Math.ceil(Math.max(solos.length, 4) / 6) * 115 + 95);
+      const hostX = roomsMinX - yardPadX;
+      const hostY = roomsMinY - yardTopPad;
+      const hostW = Math.max(820, (roomsMaxX - roomsMinX) + yardPadX * 2);
+      const hostH = (roomsMaxY - roomsMinY) + yardTopPad + yardBotH + 46;
+      const hostTitle = '🖥️ 本机计算机：' + (snapshot.hostName || 'Localhost') + '（127.0.0.1:' + (snapshot.lanPort || 18765) + ' · ' + rooms.length + ' 房间 · ' + solos.length + ' 自由会话）';
+
+      hostFrame = {
+        x: hostX, y: hostY, w: hostW, h: hostH,
+        title: hostTitle,
+        yardY: roomsMaxY + 38,
+        yardH: yardBotH,
+      };
+
+      // Place remote satellite machines cleanly OUTSIDE the top of the local computer chassis!
+      nextSats.forEach((s, idx) => {
+        s.x = hostX + 20 + idx * (s.w + 22);
+        s.y = hostY - s.h - 42;
+      });
+
+      // Solo roaming zone = the open courtyard INSIDE the local computer chassis (around & below all rooms!)
       const plazaCols = Math.max(4, Math.min(6, solos.length || 4));
-      const plazaRows = Math.max(1, Math.ceil(solos.length / plazaCols));
-      const plazaW = Math.max(680, plazaCols * 175 + 80);
-      const plazaH = Math.max(210, plazaRows * 115 + 115);
       const plazaDesks = Array.from({ length: Math.max(4, solos.length) }, (_, i) => ({
-        x: 105 + (i % plazaCols) * 175,
-        y: 112 + Math.floor(i / plazaCols) * 115,
+        x: 110 + (i % plazaCols) * 170,
+        y: (roomsMaxY - hostY) + 102 + Math.floor(i / plazaCols) * 108,
       }));
-      const plazaY = rooms.length > 0 ? cursorY + currentRowH + 85 : -120;
+      const roomObstacles = nextZones.map(rz => ({ x: rz.x - 10, y: rz.y - 10, w: rz.w + 20, h: rz.h + 20 }));
+      const soloDeskBoxes = plazaDesks.map(d => ({ x: hostX + d.x - 38, y: hostY + d.y - 16, w: 76, h: 34 }));
       const plazaZone = {
         id: 'plaza',
         kind: 'plaza',
-        title: '🌿 本机未入房会话广场（只读自动发现 · ' + solos.length + ' 个独行会话）',
-        x: startX,
-        y: plazaY,
-        w: plazaW,
-        h: plazaH,
+        title: '🌿 房外自由工位区（未入房 · 可在整个本机大框内绕房漫游）',
+        x: hostX,
+        y: hostY,
+        w: hostW,
+        h: hostH,
+        yardTop: roomsMaxY + 34,
         desks: plazaDesks,
-        deskBoxes: plazaDesks.map(d => ({ x: startX + d.x - 38, y: plazaY + d.y - 16, w: 76, h: 34 })),
+        // Solo agents collide with BOTH their own courtyard desks AND every room wall box!
+        deskBoxes: [...roomObstacles, ...soloDeskBoxes],
         visitorArea: null,
-        loungeArea: { x: 35, y: 55, w: plazaW - 70, h: plazaH - 75 },
+        loungeArea: { x: 40, y: (roomsMaxY - hostY) + 46, w: hostW - 80, h: yardBotH - 40 },
         portal: null,
       };
       nextZones.push(plazaZone);
@@ -446,16 +477,16 @@ export function renderGatewayUiHtml(): string {
           name: s.displayName,
           engine: (s.agentType === 'claude' || s.agentType === 'codex' || s.agentType === 'agy') ? s.agentType : 'unknown',
           rawAgentType: s.agentType,
-          role: '未入房 · 本地独行',
+          role: '未入房 · 本机自由漫游',
           prop: 'none',
           trust: 'solo',
-          machine: '本机',
+          machine: snapshot.hostName || '本机',
           relayed: false,
           connected: true,
           offline: false,
           windowOpen: true,
           state: s.state === 'busy' ? 'busy' : 'idle',
-          task: s.summary || '本地独立运行中',
+          task: s.summary || '本机独立运行中',
           mailboxCount: 0,
           deskIdx: idx,
           homeX: plazaZone.x + d.x,
@@ -781,11 +812,14 @@ export function renderGatewayUiHtml(): string {
           }
         }
       }
-      // 2. Clamp strictly inside room walls (or visitor reception area for external visitors)
+      // 2. Clamp strictly inside room walls (or outer host chassis walls for solo plaza walkers)
       if (a.trust === 'external' && z.visitorArea) {
         const va = z.visitorArea;
         a.x = Math.max(z.x + va.x + r, Math.min(a.x, z.x + va.x + va.w - r));
         a.y = Math.max(z.y + va.y + 24 + r, Math.min(a.y, z.y + va.y + va.h - r));
+      } else if (z.kind === 'plaza') {
+        a.x = Math.max(z.x + r + 14, Math.min(a.x, z.x + z.w - r - 14));
+        a.y = Math.max(z.y + 58 + r, Math.min(a.y, z.y + z.h - r - 16));
       } else {
         a.x = Math.max(z.x + r + 8, Math.min(a.x, z.x + z.w - r - 8));
         a.y = Math.max(z.y + 42 + r, Math.min(a.y, z.y + z.h - r - 10));
@@ -1057,7 +1091,78 @@ export function renderGatewayUiHtml(): string {
       }
     }
 
+    function drawHostFrame(pal) {
+      if (!hostFrame) return;
+      const h = hostFrame;
+      // Soft outer ground drop shadow
+      ctx.fillStyle = mapTheme === 'dark' ? 'rgba(0,0,0,0.55)' : 'rgba(30,41,59,0.14)';
+      rr(ctx, h.x + 12, h.y + 14, h.w, h.h, 24); ctx.fill();
+
+      // Local computer chassis floor (Level 1 container enclosing ALL rooms + courtyard!)
+      ctx.fillStyle = pal.hostBg;
+      rr(ctx, h.x, h.y, h.w, h.h, 24); ctx.fill();
+
+      ctx.save();
+      rr(ctx, h.x, h.y, h.w, h.h, 24); ctx.clip();
+
+      // Top chassis header bar (like a macOS/desktop machine enclosure)
+      ctx.fillStyle = pal.hostHeader;
+      ctx.fillRect(h.x, h.y, h.w, 44);
+      // Window traffic dots
+      ctx.fillStyle = '#f87171'; ctx.beginPath(); ctx.arc(h.x + 22, h.y + 22, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(h.x + 39, h.y + 22, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#4ade80'; ctx.beginPath(); ctx.arc(h.x + 56, h.y + 22, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = pal.hostHeaderText;
+      ctx.font = 'bold 14px ui-monospace, system-ui';
+      ctx.fillText(h.title, h.x + 74, h.y + 27);
+
+      // Subtle dashed courtyard divider below rooms for unjoined local solo desks
+      if (h.yardY && h.yardY < h.y + h.h - 40) {
+        ctx.strokeStyle = mapTheme === 'dark' ? 'rgba(148,163,184,0.22)' : 'rgba(100,116,139,0.25)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([8, 8]);
+        ctx.beginPath(); ctx.moveTo(h.x + 26, h.yardY); ctx.lineTo(h.x + h.w - 26, h.yardY); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = mapTheme === 'dark' ? '#64748b' : '#64748b';
+        ctx.font = 'bold 11px system-ui';
+        ctx.fillText('🌿 本机自由漫游区（未入房会话 · 可在计算机内绕房间自由走动）', h.x + 30, h.yardY + 20);
+      }
+
+      // Draw courtyard desks for solo sessions directly on the host chassis floor
+      const plaza = zones.find(z => z.kind === 'plaza');
+      if (plaza && plaza.desks) {
+        plaza.desks.forEach((d, idx) => {
+          const dx = plaza.x + d.x - 36, dy = plaza.y + d.y - 14;
+          let occupant = null;
+          for (const a of actorMap.values()) {
+            if (a.roomId === 'plaza' && a.deskIdx === idx && !a.moving && (a.state === 'busy' || a.state === 'super')) {
+              occupant = a; break;
+            }
+          }
+          ctx.fillStyle = mapTheme === 'dark' ? '#25324a' : '#a88c68';
+          rr(ctx, dx + 26, dy + 30, 20, 12, 4); ctx.fill();
+          ctx.fillStyle = pal.deskTop; ctx.fillRect(dx, dy, 72, 22);
+          ctx.fillStyle = pal.deskSide; ctx.fillRect(dx, dy + 22, 72, 8);
+          ctx.fillStyle = '#0f172a'; ctx.fillRect(dx + 20, dy - 10, 32, 20);
+          ctx.fillStyle = occupant ? pal.monitorOn : pal.monitorOff;
+          ctx.fillRect(dx + 23, dy - 7, 26, 14);
+          ctx.fillStyle = '#334155'; ctx.fillRect(dx + 24, dy + 13, 24, 5);
+        });
+      }
+
+      ctx.restore();
+
+      // Thick double-border chassis outline so Level 1 (This Computer) vs Level 2 (Rooms) is crystal clear!
+      ctx.strokeStyle = pal.hostBorder;
+      ctx.lineWidth = 3.5;
+      rr(ctx, h.x, h.y, h.w, h.h, 24); ctx.stroke();
+      ctx.strokeStyle = mapTheme === 'dark' ? 'rgba(56,189,248,0.22)' : 'rgba(255,255,255,0.5)';
+      ctx.lineWidth = 1;
+      rr(ctx, h.x + 5, h.y + 5, h.w - 10, h.h - 10, 20); ctx.stroke();
+    }
+
     function drawZone(z, pal, now) {
+      if (z.kind === 'plaza') return; // Drawn seamlessly inside drawHostFrame!
       ctx.fillStyle = mapTheme === 'dark' ? 'rgba(0,0,0,0.42)' : 'rgba(30,41,59,0.12)';
       rr(ctx, z.x + 8, z.y + 10, z.w, z.h, 14); ctx.fill();
 
@@ -1155,125 +1260,218 @@ export function renderGatewayUiHtml(): string {
       const col = AGENT_COLORS[a.engine] || AGENT_COLORS.unknown;
       const x = Math.round(a.x), y = Math.round(a.y);
       const isSelected = a.key === selectedKey;
-      const bob = a.moving ? Math.abs(Math.sin(a.walkPhase)) * 3.5 : (a.state === 'super' ? Math.sin(a.walkPhase) * 1.5 : 0);
+      const bob = a.moving ? Math.abs(Math.sin(a.walkPhase)) * 3.5 : (a.state === 'super' ? Math.sin(a.walkPhase) * 1.6 : Math.sin(now * 0.003 + a.hash) * 0.8);
+      const outline = mapTheme === 'dark' ? '#090d16' : '#1e293b';
 
       ctx.save();
       if (a.relayed) ctx.globalAlpha = 0.62;
       if (a.state === 'offline') ctx.globalAlpha = 0.42;
 
+      // Ground status & selection rings
       if (a.state === 'super') {
         ctx.strokeStyle = 'rgba(249,115,22,' + (0.55 + Math.sin(now * 0.01) * 0.35) + ')';
         ctx.lineWidth = 2.5;
-        ctx.beginPath(); ctx.ellipse(x, y + 6, 22 + Math.sin(now * 0.012) * 3, 10, 0, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(x, y + 7, 23 + Math.sin(now * 0.012) * 3, 10, 0, 0, Math.PI * 2); ctx.stroke();
       }
       if (a.trust === 'paired') {
-        ctx.strokeStyle = 'rgba(56,189,248,0.8)'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
-        ctx.beginPath(); ctx.ellipse(x, y + 7, 19, 8, 0, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(56,189,248,0.85)'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.ellipse(x, y + 7, 20, 8.5, 0, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
       }
       if (isSelected) {
         ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5;
-        ctx.beginPath(); ctx.ellipse(x, y + 7, 23, 11, 0, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(x, y + 7, 24, 11, 0, 0, Math.PI * 2); ctx.stroke();
       }
 
-      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      // Soft contact shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.30)';
       ctx.beginPath(); ctx.ellipse(x, y + 7, 13, 5, 0, 0, Math.PI * 2); ctx.fill();
 
+      // Sleeping mailbox beside unwakeable peer
       if (a.state === 'sleep') {
-        const mx = x + 20, my = y - 10;
-        ctx.fillStyle = '#64748b'; ctx.fillRect(mx + 4, my + 8, 3, 10);
-        ctx.fillStyle = '#e11d48'; ctx.fillRect(mx, my, 12, 9);
-        ctx.fillStyle = '#fecdd3'; ctx.fillRect(mx + 2, my + 2, 8, 2);
+        const mx = x + 21, my = y - 10;
+        ctx.fillStyle = '#475569'; ctx.fillRect(mx + 4, my + 8, 3, 10);
+        ctx.fillStyle = '#e11d48'; rr(ctx, mx, my, 13, 9, 2); ctx.fill();
+        ctx.strokeStyle = outline; ctx.lineWidth = 1; ctx.stroke();
+        ctx.fillStyle = '#fecdd3'; ctx.fillRect(mx + 2, my + 2, 9, 2);
         if ((a.mailboxCount || 0) > 0) {
-          ctx.fillStyle = '#f43f5e'; ctx.beginPath(); ctx.arc(mx + 12, my, 6, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#f43f5e'; ctx.beginPath(); ctx.arc(mx + 13, my, 6, 0, Math.PI * 2); ctx.fill();
           ctx.fillStyle = '#fff'; ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
-          ctx.fillText(String(a.mailboxCount), mx + 12, my + 3); ctx.textAlign = 'left';
+          ctx.fillText(String(a.mailboxCount), mx + 13, my + 3); ctx.textAlign = 'left';
         }
       }
 
-      const legSwing = a.moving ? Math.sin(a.walkPhase) * 4 : 0;
-      ctx.fillStyle = '#1e293b';
-      ctx.fillRect(x - 6, y - 2 + legSwing * 0.5, 4, 8);
-      ctx.fillRect(x + 2, y - 2 - legSwing * 0.5, 4, 8);
+      // Cute stubby shoes & animated legs with crisp dark outline
+      const legSwing = a.moving ? Math.sin(a.walkPhase) * 4.5 : 0;
+      const drawFoot = (fx, fy) => {
+        ctx.fillStyle = outline; rr(ctx, fx - 1, fy - 1, 7, 8, 3); ctx.fill();
+        ctx.fillStyle = '#334155'; rr(ctx, fx, fy, 5, 6, 2); ctx.fill();
+        ctx.fillStyle = '#f8fafc'; ctx.fillRect(fx + 1, fy + 4, 3, 1.5);
+      };
+      drawFoot(x - 7, Math.round(y - 1 + legSwing * 0.5));
+      drawFoot(x + 2, Math.round(y - 1 - legSwing * 0.5));
 
-      const by = Math.round(y - 18 - bob);
+      // Rounded chibi torso / hoodie with outline, collar highlight, & per-peer badge
+      const by = Math.round(y - 17 - bob);
       const personalAccent = ACCENT_PALETTES[a.hash % ACCENT_PALETTES.length];
       const personalHair = HAIR_PALETTES[(a.hash >> 2) % HAIR_PALETTES.length];
-      const hairStyle = (a.hash >> 5) % 3;
-      if (a.trust === 'external') {
-        ctx.fillStyle = '#334155'; ctx.fillRect(x - 10, by, 20, 17);
-        ctx.fillStyle = '#38bdf8'; ctx.fillRect(x - 6, by + 4, 12, 5);
-      } else {
-        ctx.fillStyle = col.body; ctx.fillRect(x - 9, by, 18, 16);
-        ctx.fillStyle = col.trim; ctx.fillRect(x - 5, by + 2, 10, 4);
-        // Subtle per-peer collar / scarf accent so same-engine peers stay visually distinct
-        ctx.fillStyle = personalAccent; ctx.fillRect(x - 3, by + 6, 6, 2);
-      }
+      const hairStyle = (a.hash >> 5) % 4;
+      const armShift = a.state === 'super'
+        ? Math.sin(a.walkPhase * 1.8) * 4
+        : a.state === 'busy'
+          ? Math.sin(a.walkPhase) * 2.2
+          : a.moving ? Math.sin(a.walkPhase) * 3.5 : 0;
 
-      const armShift = a.state === 'super' ? Math.sin(a.walkPhase * 1.6) * 4 : a.state === 'busy' ? Math.sin(a.walkPhase) * 2 : a.moving ? Math.sin(a.walkPhase) * 3 : 0;
-      ctx.fillStyle = col.body;
-      ctx.fillRect(x - 12, by + 2 + armShift, 4, 9);
-      ctx.fillRect(x + 8, by + 2 - armShift, 4, 9);
+      // Arms behind/beside body with rounded mittens
+      const drawArm = (ax, ay, fill) => {
+        ctx.fillStyle = outline; rr(ctx, ax - 1, ay - 1, 7, 11, 3); ctx.fill();
+        ctx.fillStyle = fill; rr(ctx, ax, ay, 5, 9, 2.5); ctx.fill();
+        ctx.fillStyle = '#fde6c4'; ctx.fillRect(ax + 1, ay + 6, 3, 2.5);
+      };
+      const armCol = a.trust === 'external' ? '#334155' : col.body;
+      drawArm(x - 14, Math.round(by + 2 + armShift), armCol);
+      drawArm(x + 9, Math.round(by + 2 - armShift), armCol);
+
       if (a.state === 'super' && !a.moving) {
         ctx.fillStyle = 'rgba(251,146,60,0.45)';
-        ctx.fillRect(x - 14, by - 1 - armShift, 4, 8);
-        ctx.fillRect(x + 10, by - 1 + armShift, 4, 8);
-      }
-      if (a.state === 'idle' && !a.moving && a.trust !== 'external') {
-        ctx.fillStyle = '#fff'; ctx.fillRect(x + 11, by + 5, 6, 6);
-        ctx.fillStyle = '#78350f'; ctx.fillRect(x + 12, by + 5, 4, 2);
+        rr(ctx, x - 17, by - 1 - armShift, 5, 8, 2); ctx.fill();
+        rr(ctx, x + 12, by - 1 + armShift, 5, 8, 2); ctx.fill();
       }
 
-      const hy = a.state === 'sleep' ? by - 9 : by - 14;
-      if (a.engine === 'unknown') {
-        ctx.fillStyle = '#d6b384'; ctx.fillRect(x - 10, hy, 20, 16);
-        ctx.strokeStyle = '#855e32'; ctx.lineWidth = 1.5; ctx.strokeRect(x - 10, hy, 20, 16);
-        ctx.fillStyle = '#1e293b'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center';
-        ctx.fillText('?', x, hy + 12); ctx.textAlign = 'left';
+      // Body shell + outline
+      ctx.fillStyle = outline;
+      rr(ctx, x - 11, by - 1, 22, 18, 6); ctx.fill();
+      if (a.trust === 'external') {
+        ctx.fillStyle = '#334155'; rr(ctx, x - 10, by, 20, 16, 5); ctx.fill();
+        ctx.fillStyle = '#1e293b'; ctx.fillRect(x - 2, by + 2, 4, 14); // trench coat lapel
+        ctx.fillStyle = '#38bdf8'; rr(ctx, x - 7, by + 5, 14, 5, 2); ctx.fill(); // VISITOR tag
       } else {
-        ctx.fillStyle = '#fde6c4'; ctx.fillRect(x - 8, hy, 16, 14);
-        ctx.fillStyle = a.trust === 'external' ? '#1e293b' : personalHair;
-        ctx.fillRect(x - 9, hy - 2, 18, 5);
-        if (a.trust === 'external') {
-          ctx.fillRect(x - 10, hy, 3, 12); ctx.fillRect(x + 7, hy, 3, 12);
-        } else if (hairStyle === 1) {
-          // Side-swept bangs
-          ctx.fillRect(x - 9, hy + 2, 4, 4);
-        } else if (hairStyle === 2) {
-          // Spiky top tuft
-          ctx.fillRect(x - 4, hy - 5, 3, 3); ctx.fillRect(x + 1, hy - 4, 3, 2);
+        ctx.fillStyle = col.body; rr(ctx, x - 10, by, 20, 16, 5); ctx.fill();
+        // Top highlight + hoodie belly pocket + scarf accent
+        ctx.fillStyle = 'rgba(255,255,255,0.18)'; rr(ctx, x - 8, by + 1, 16, 4, 2); ctx.fill();
+        ctx.fillStyle = personalAccent; rr(ctx, x - 6, by + 2, 12, 3, 1.5); ctx.fill();
+        ctx.fillStyle = 'rgba(0,0,0,0.16)'; rr(ctx, x - 6, by + 9, 12, 5, 2); ctx.fill();
+        // Engine chest badge dot
+        ctx.fillStyle = col.trim; ctx.fillRect(x - 2, by + 6, 4, 2);
+      }
+
+      // Idle coffee cup with rising tiny steam
+      if (a.state === 'idle' && !a.moving && a.trust !== 'external') {
+        ctx.fillStyle = outline; rr(ctx, x + 12, by + 4, 8, 8, 2); ctx.fill();
+        ctx.fillStyle = '#ffffff'; rr(ctx, x + 13, by + 5, 6, 6, 1.5); ctx.fill();
+        ctx.fillStyle = '#78350f'; ctx.fillRect(x + 14, by + 5, 4, 2);
+        const stOff = (now * 0.015) % 5;
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.fillRect(x + 15, by + 1 - stOff, 1.5, 2.5);
+      }
+
+      // Big expressive Chibi head (with crisp outline, blink, blush, & engine signature!)
+      const hy = Math.round(a.state === 'sleep' ? by - 11 : by - 18);
+      const blink = ((Math.floor(now / 150) + a.hash) % 34) === 0;
+      if (a.engine === 'unknown') {
+        // Adorable pixel cardboard robot box head
+        ctx.fillStyle = outline; rr(ctx, x - 12, hy - 1, 24, 20, 4); ctx.fill();
+        ctx.fillStyle = '#d6b384'; rr(ctx, x - 11, hy, 22, 18, 3); ctx.fill();
+        ctx.fillStyle = '#b98f5c'; ctx.fillRect(x - 11, hy, 22, 4);
+        ctx.fillStyle = '#1e293b'; rr(ctx, x - 8, hy + 5, 16, 10, 2); ctx.fill();
+        ctx.fillStyle = '#38bdf8'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center';
+        ctx.fillText('?', x, hy + 13); ctx.textAlign = 'left';
+      } else {
+        // Antigravity subtle floating cyan halo behind head
+        if (a.engine === 'agy' && a.trust !== 'external') {
+          ctx.strokeStyle = 'rgba(129,140,248,0.65)'; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.ellipse(x, hy - 2, 12, 3.5, 0, 0, Math.PI * 2); ctx.stroke();
         }
-        ctx.fillStyle = '#0f172a';
+        // Head outline + warm skin
+        ctx.fillStyle = outline; rr(ctx, x - 11, hy - 1, 22, 20, 7); ctx.fill();
+        ctx.fillStyle = '#ffe5c8'; rr(ctx, x - 10, hy, 20, 18, 6); ctx.fill();
+        // Ear nubs
+        ctx.fillStyle = '#f8d2aa';
+        ctx.fillRect(x - 11, hy + 8, 2, 4); ctx.fillRect(x + 9, hy + 8, 2, 4);
+
+        // Hair / Visitor Hood
+        ctx.fillStyle = a.trust === 'external' ? '#1e293b' : personalHair;
+        rr(ctx, x - 11, hy - 2, 22, 8, 5); ctx.fill();
+        if (a.trust === 'external') {
+          ctx.fillRect(x - 11, hy + 2, 3.5, 13); ctx.fillRect(x + 7.5, hy + 2, 3.5, 13);
+        } else if (hairStyle === 1) {
+          ctx.fillRect(x - 10, hy + 4, 5, 4); // side bangs
+        } else if (hairStyle === 2) {
+          ctx.fillRect(x - 5, hy - 5, 4, 4); ctx.fillRect(x + 1, hy - 4, 4, 3); // energetic tuft
+        } else if (hairStyle === 3) {
+          ctx.fillRect(x - 11, hy + 3, 3, 9); ctx.fillRect(x + 8, hy + 3, 3, 9); // bob cut
+        }
+        // Hair specular shine
+        ctx.fillStyle = 'rgba(255,255,255,0.22)';
+        ctx.fillRect(x - 6, hy, 6, 2);
+
+        // Expressive eyes + rosy cheeks + mouth
         const ex = a.facing > 0 ? 1 : -1;
-        if (a.state === 'sleep' || a.state === 'offline') {
-          ctx.fillRect(x - 5, hy + 8, 4, 1.5); ctx.fillRect(x + 1, hy + 8, 4, 1.5);
+        if (a.state === 'sleep' || a.state === 'offline' || blink) {
+          ctx.fillStyle = '#1e293b';
+          ctx.fillRect(x - 6, hy + 10, 4.5, 1.5);
+          ctx.fillRect(x + 1.5, hy + 10, 4.5, 1.5);
+          if (a.state === 'sleep') {
+            // Sleep bubble / tiny "o" mouth
+            ctx.fillStyle = '#93c5fd';
+            ctx.beginPath(); ctx.arc(x + 2, hy + 14, 2.2 + Math.sin(now * 0.005) * 0.7, 0, Math.PI * 2); ctx.fill();
+          }
         } else {
-          ctx.fillRect(x - 4 + ex, hy + 6, 2.5, 3); ctx.fillRect(x + 2 + ex, hy + 6, 2.5, 3);
+          // Big shiny pixel eyes
+          ctx.fillStyle = '#0f172a';
+          rr(ctx, x - 6 + ex * 0.6, hy + 7.5, 3.5, 4.5, 1.2); ctx.fill();
+          rr(ctx, x + 2.5 + ex * 0.6, hy + 7.5, 3.5, 4.5, 1.2); ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(x - 5.2 + ex * 0.6, hy + 8.2, 1.4, 1.5);
+          ctx.fillRect(x + 3.3 + ex * 0.6, hy + 8.2, 1.4, 1.5);
+          // Focused brow when busy/super
+          if (a.state === 'busy' || a.state === 'super') {
+            ctx.fillStyle = '#1e293b';
+            ctx.fillRect(x - 6.5, hy + 6.5, 4, 1.2);
+            ctx.fillRect(x + 2.5, hy + 6.5, 4, 1.2);
+          }
+          // Rosy cheeks (brighter when super-busy!)
+          ctx.fillStyle = a.state === 'super' ? 'rgba(239,68,68,0.65)' : 'rgba(244,114,182,0.42)';
+          ctx.fillRect(x - 8, hy + 12, 3, 2);
+          ctx.fillRect(x + 5, hy + 12, 3, 2);
+          // Tiny smile when idle
+          if (a.state === 'idle') {
+            ctx.fillStyle = '#9a3412';
+            ctx.fillRect(x - 1.5, hy + 13.5, 3, 1.3);
+          }
         }
       }
 
+      // Role Props on head
       if (a.prop === 'crown') {
+        ctx.fillStyle = outline; ctx.fillRect(x - 7, hy - 8, 14, 6);
         ctx.fillStyle = '#facc15'; ctx.fillRect(x - 6, hy - 7, 12, 5);
         ctx.fillRect(x - 6, hy - 10, 3, 3); ctx.fillRect(x - 1.5, hy - 11, 3, 4); ctx.fillRect(x + 3, hy - 10, 3, 3);
       } else if (a.prop === 'beret') {
-        ctx.fillStyle = '#ec4899'; ctx.fillRect(x - 10, hy - 6, 18, 5); ctx.fillRect(x - 4, hy - 8, 6, 2);
+        ctx.fillStyle = outline; rr(ctx, x - 11, hy - 7, 20, 7, 3); ctx.fill();
+        ctx.fillStyle = '#ec4899'; rr(ctx, x - 10, hy - 6, 18, 5, 2.5); ctx.fill();
+        ctx.fillRect(x - 3, hy - 8, 4, 2);
       } else if (a.prop === 'headset') {
-        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, hy + 4, 10, Math.PI, 0); ctx.stroke();
-        ctx.fillStyle = '#0284c7'; ctx.fillRect(x - 11, hy + 3, 3, 6); ctx.fillRect(x + 8, hy + 3, 3, 6);
+        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(x, hy + 5, 11.5, Math.PI, 0); ctx.stroke();
+        ctx.fillStyle = '#0284c7'; rr(ctx, x - 13, hy + 4, 3.5, 7, 1.5); ctx.fill(); rr(ctx, x + 9.5, hy + 4, 3.5, 7, 1.5); ctx.fill();
       } else if (a.prop === 'helmet') {
-        ctx.fillStyle = '#f59e0b'; ctx.fillRect(x - 9, hy - 5, 18, 6); ctx.fillRect(x - 11, hy, 22, 2);
+        ctx.fillStyle = outline; rr(ctx, x - 11, hy - 6, 22, 8, 4); ctx.fill();
+        ctx.fillStyle = '#f59e0b'; rr(ctx, x - 10, hy - 5, 20, 6, 3); ctx.fill();
+        ctx.fillRect(x - 12, hy, 24, 2);
       } else if (a.prop === 'magnifier') {
-        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.5; ctx.strokeRect(x - 6, hy + 4, 5, 4); ctx.strokeRect(x + 1, hy + 4, 5, 4);
+        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.6;
+        ctx.strokeRect(x - 7, hy + 6.5, 5.5, 5); ctx.strokeRect(x + 1.5, hy + 6.5, 5.5, 5);
+        ctx.beginPath(); ctx.moveTo(x - 1.5, hy + 9); ctx.lineTo(x + 1.5, hy + 9); ctx.stroke();
       }
 
       if (a.state === 'super') {
         const fy = hy - 16 - Math.abs(Math.sin(now * 0.012)) * 4;
         ctx.font = '13px system-ui'; ctx.textAlign = 'center';
-        ctx.fillText('🔥', x - 8, fy); ctx.fillText('💦', x + 9, fy + 2); ctx.textAlign = 'left';
+        ctx.fillText('🔥', x - 9, fy); ctx.fillText('💦', x + 10, fy + 2); ctx.textAlign = 'left';
       } else if (a.state === 'sleep') {
         const zOff = (now * 0.025) % 18;
         ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 11px monospace';
-        ctx.fillText('Z', x + 8, hy - 4 - zOff * 0.6);
-        ctx.font = 'bold 9px monospace'; ctx.fillText('z', x + 15, hy - 11 - zOff * 0.8);
+        ctx.fillText('Z', x + 10, hy - 4 - zOff * 0.6);
+        ctx.font = 'bold 9px monospace'; ctx.fillText('z', x + 17, hy - 11 - zOff * 0.8);
       } else if (a.relayed) {
         ctx.font = '11px system-ui'; ctx.textAlign = 'center'; ctx.fillText('📡', x, hy - 12); ctx.textAlign = 'left';
       }
@@ -1374,11 +1572,14 @@ export function renderGatewayUiHtml(): string {
     }
 
     function worldBounds() {
-      if (zones.length === 0) return { minX: -500, maxX: 500, minY: -350, maxY: 350 };
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      if (!hostFrame && zones.length === 0) return { minX: -500, maxX: 500, minY: -350, maxY: 350 };
+      let minX = hostFrame ? hostFrame.x - 50 : Infinity;
+      let maxX = hostFrame ? hostFrame.x + hostFrame.w + 50 : -Infinity;
+      let minY = hostFrame ? hostFrame.y - (satellites.length > 0 ? 125 : 45) : Infinity;
+      let maxY = hostFrame ? hostFrame.y + hostFrame.h + 50 : -Infinity;
       for (const z of zones) {
-        minX = Math.min(minX, z.x - 60); maxX = Math.max(maxX, z.x + z.w + 60);
-        minY = Math.min(minY, z.y - 110); maxY = Math.max(maxY, z.y + z.h + 60);
+        minX = Math.min(minX, z.x - 40); maxX = Math.max(maxX, z.x + z.w + 40);
+        minY = Math.min(minY, z.y - 40); maxY = Math.max(maxY, z.y + z.h + 40);
       }
       return { minX, maxX, minY, maxY };
     }
@@ -1390,9 +1591,16 @@ export function renderGatewayUiHtml(): string {
       const b = worldBounds();
       const sx = mw / Math.max(1, b.maxX - b.minX), sy = mh / Math.max(1, b.maxY - b.minY);
       const mx = wx => (wx - b.minX) * sx, my = wy => (wy - b.minY) * sy;
+      if (hostFrame) {
+        mctx.fillStyle = pal.hostBg;
+        mctx.strokeStyle = pal.hostBorder;
+        mctx.fillRect(mx(hostFrame.x), my(hostFrame.y), hostFrame.w * sx, hostFrame.h * sy);
+        mctx.strokeRect(mx(hostFrame.x), my(hostFrame.y), hostFrame.w * sx, hostFrame.h * sy);
+      }
       for (const z of zones) {
-        mctx.fillStyle = z.kind === 'plaza' ? pal.plazaFloor : pal.roomFloor;
-        mctx.strokeStyle = z.kind === 'plaza' ? pal.plazaBorder : pal.roomBorder;
+        if (z.kind === 'plaza') continue;
+        mctx.fillStyle = pal.roomFloor;
+        mctx.strokeStyle = pal.roomBorder;
         mctx.fillRect(mx(z.x), my(z.y), z.w * sx, z.h * sy);
         mctx.strokeRect(mx(z.x), my(z.y), z.w * sx, z.h * sy);
       }
@@ -1424,6 +1632,7 @@ export function renderGatewayUiHtml(): string {
       for (let gy = Math.floor(top / step) * step; gy < bottom; gy += step) { ctx.moveTo(left, gy); ctx.lineTo(right, gy); }
       ctx.stroke();
 
+      drawHostFrame(pal);
       drawSatellites(pal, now);
       for (const z of zones) drawZone(z, pal, now);
       for (const r of rings) {
@@ -1470,6 +1679,12 @@ export function renderGatewayUiHtml(): string {
 
     function focusZone(id, zoom = 0.95) {
       followSelected = false;
+      if (id === 'plaza' && hostFrame) {
+        cam.targetX = hostFrame.x + hostFrame.w / 2;
+        cam.targetY = hostFrame.yardY + hostFrame.yardH / 2;
+        cam.targetZoom = 0.92;
+        return;
+      }
       const z = zones.find(x => x.id === id);
       if (!z) return;
       cam.targetX = z.x + z.w / 2; cam.targetY = z.y + z.h / 2; cam.targetZoom = zoom;

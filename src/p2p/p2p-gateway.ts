@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, closeSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { atomicWriteJson } from "../atomic-json";
@@ -1526,6 +1526,7 @@ export class P2PGatewayServer {
     return {
       ts: now,
       lanPort: this.router.port,
+      hostName: sanitizeInline(hostname().replace(/\.local$/i, ""), 40) || "Localhost",
       rooms,
       solos: this.cachedSoloSessions,
       recentThrows: [...this.uiRecentThrows],

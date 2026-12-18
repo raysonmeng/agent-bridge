@@ -69,6 +69,7 @@ export interface UiThrowEvent {
 export interface UiWorldSnapshot {
   ts: number;
   lanPort: number;
+  hostName?: string;
   rooms: UiRoomSnapshot[];
   solos: UiSoloSession[];
   recentThrows: UiThrowEvent[];
