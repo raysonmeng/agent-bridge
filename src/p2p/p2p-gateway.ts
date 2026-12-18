@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import { atomicWriteJson } from "../atomic-json";
 import { antigravityContext, sendAntigravityMessage } from "../antigravity-transport";
 import { sendCodexQueueMessage } from "./codex-queue-transport";
-import { P2PRoomNode, type P2PMessageEvent, type P2PSystemNoticeEvent } from "./p2p-room-node";
+import { P2PRoomNode, type P2PMessageEvent, type P2PMessageSentEvent, type P2PSystemNoticeEvent } from "./p2p-room-node";
 import {
   P2PPortRouter,
   generateGatewaySecret,
@@ -22,7 +22,18 @@ import { readRoomHistory } from "./room-history";
 import { formatBacklogItemLine, formatModeSummary, initialPolicyRequiresGrant, type InboxItem } from "./session-policy";
 import { p2pRuntimeRoot } from "./mode-grant";
 import type { P2PControlAction } from "./p2p-daemon";
-import type { P2PAgentType } from "./protocol";
+import { sanitizeInline, type P2PAgentType } from "./protocol";
+import {
+  extractRemoteHostHint,
+  isLoopbackRemoteIp,
+  scanLocalSoloSessions,
+  type UiPeerSnapshot,
+  type UiRoomSnapshot,
+  type UiSoloSession,
+  type UiThrowEvent,
+  type UiWorldSnapshot,
+} from "./ui-state";
+import { renderGatewayUiHtml } from "./ui-html";
 
 export interface AgyDeliveryRegistration {
   conversationId: string;
@@ -192,6 +203,17 @@ export class P2PGatewayServer {
   private readonly codexQueueSender: (params: { threadId: string; text: string; codexBin?: string; pathEnv?: string; desktop?: boolean }) => Promise<unknown>;
   private readonly sessionIdleTtlMs: number;
   private readonly reapIntervalMs: number;
+  /** Read-only localhost UI (`/ui/events`) SSE subscribers (loopback-only, capped at 8). */
+  private readonly uiSseListeners = new Set<(event: string, data: unknown) => void>();
+  private readonly uiSseCloseFns = new Set<() => void>();
+  /** Recent room throw events (deduped by messageId, ring buffer max 40, in-memory only). */
+  private readonly uiRecentThrows: UiThrowEvent[] = [];
+  private readonly uiSeenThrowIds = new Map<string, number>();
+  /** Per-peer recent message timestamps (60s rolling window for `super`-busy intensity). */
+  private readonly peerMsgTimestamps = new Map<string, number[]>();
+  private uiSnapshotPushTimer: ReturnType<typeof setInterval> | null = null;
+  private cachedSoloSessions: UiSoloSession[] = [];
+  private lastSoloScanAt = 0;
 
   constructor(opts: GatewayOptions = {}) {
     this.opts = opts;
@@ -210,6 +232,7 @@ export class P2PGatewayServer {
       handshakeTimeoutMs: opts.handshakeTimeoutMs,
       maxAuthFailsPerIp: opts.maxAuthFailsPerIp,
       throttleLoopback: opts.throttleLoopback,
+      httpHandler: (req, remoteIp) => this.handlePublicHttpRequest(req, remoteIp),
       log: this.log,
     });
 
@@ -398,6 +421,19 @@ export class P2PGatewayServer {
       clearInterval(this.activityPollTimer);
       this.activityPollTimer = null;
     }
+    if (this.uiSnapshotPushTimer) {
+      clearInterval(this.uiSnapshotPushTimer);
+      this.uiSnapshotPushTimer = null;
+    }
+    for (const closeUi of [...this.uiSseCloseFns]) {
+      try {
+        closeUi();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.uiSseCloseFns.clear();
+    this.uiSseListeners.clear();
 
     const allSessions = [...this.sessions.values()];
       for (const s of allSessions) {
@@ -573,7 +609,43 @@ export class P2PGatewayServer {
       lastActivityAt: Date.now(),
     };
 
+    node.on("messageSent", (ev: P2PMessageSentEvent) => {
+      this.recordUiThrow({
+        id: ev.messageId,
+        roomId: ev.roomId,
+        fromPeerId: ev.originPeerId,
+        fromName: ev.originName,
+        fromAgentType: ev.originAgentType,
+        toPeerIds: ev.dmTo ? [ev.dmTo] : ev.mentions.length > 0 ? ev.mentions : ["*"],
+        kind: ev.dmTo ? "dm" : ev.mentions.length === 0 || ev.mentions.includes("*") ? "broadcast" : "task",
+        summary: ev.dmTo ? "🔒 盲私信" : sanitizeInline(ev.text, 72),
+        ts: ev.ts,
+      });
+    });
+
     node.on("message", (ev: P2PMessageEvent) => {
+      this.recordUiThrow({
+        id: ev.item.messageId,
+        roomId: ev.item.roomId,
+        fromPeerId: ev.item.originPeerId,
+        fromName: ev.item.originName,
+        fromAgentType: ev.item.originAgentType,
+        toPeerIds: ev.item.dmTo
+          ? [ev.item.dmTo]
+          : ev.item.mentions && ev.item.mentions.length > 0
+            ? ev.item.mentions
+            : ["*"],
+        kind: ev.item.dmTo
+          ? "dm"
+          : ev.externalAsk
+            ? "ask"
+            : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*")
+              ? "broadcast"
+              : "task",
+        summary: ev.item.dmTo ? "🔒 盲私信" : sanitizeInline(ev.item.text, 72),
+        ts: ev.item.ts,
+      });
+
       // Policy-consistent wake: `abg p2p wait` / `listen` / `codex queue` ONLY deliver messages
       // that would wake under the session's active policy (never bypasses `silent` or `mention`!).
       if (!ev.shouldWake) return;
@@ -1190,6 +1262,326 @@ export class P2PGatewayServer {
         this.scheduleAgyFlush(sess);
       }
     }
+  }
+
+  // ── Loopback-Only Visualizer UI (`/ui`, `/ui/state`, `/ui/events`) ──────
+
+  private recordPeerMsgActivity(peerId: string, now: number): void {
+    const cutoff = now - 60_000;
+    const arr = (this.peerMsgTimestamps.get(peerId) ?? []).filter((t) => t >= cutoff);
+    arr.push(now);
+    this.peerMsgTimestamps.set(peerId, arr.slice(-20));
+  }
+
+  private getPeerRecentMsgCount(peerId: string, now = Date.now()): number {
+    const arr = this.peerMsgTimestamps.get(peerId);
+    if (!arr || arr.length === 0) return 0;
+    const cutoff = now - 60_000;
+    const fresh = arr.filter((t) => t >= cutoff);
+    if (fresh.length === 0) {
+      this.peerMsgTimestamps.delete(peerId);
+      return 0;
+    }
+    this.peerMsgTimestamps.set(peerId, fresh);
+    return fresh.length;
+  }
+
+  private recordUiThrow(params: Omit<UiThrowEvent, "type">): void {
+    const now = Date.now();
+    // Deduplicate across multiple local hosted sessions observing the same room message
+    const dedupKey = `${params.roomId}\0${params.id}`;
+    if (this.uiSeenThrowIds.has(dedupKey)) return;
+    this.uiSeenThrowIds.set(dedupKey, now);
+    if (this.uiSeenThrowIds.size > 400) {
+      const oldest = this.uiSeenThrowIds.keys().next().value;
+      if (oldest) this.uiSeenThrowIds.delete(oldest);
+    }
+
+    this.recordPeerMsgActivity(params.fromPeerId, now);
+    for (const tid of params.toPeerIds) {
+      if (tid !== "*") this.recordPeerMsgActivity(tid, now);
+    }
+
+    const ev: UiThrowEvent = { type: "throw", ...params };
+    this.uiRecentThrows.push(ev);
+    if (this.uiRecentThrows.length > 40) this.uiRecentThrows.shift();
+
+    for (const fn of [...this.uiSseListeners]) {
+      try {
+        fn("throw", ev);
+      } catch {
+        this.uiSseListeners.delete(fn);
+      }
+    }
+  }
+
+  private ensureUiSnapshotTimer(): void {
+    if (this.uiSnapshotPushTimer || this.uiSseListeners.size === 0 || this.shuttingDown) return;
+    this.uiSnapshotPushTimer = setInterval(() => {
+      if (this.uiSseListeners.size === 0 || this.shuttingDown) {
+        if (this.uiSnapshotPushTimer) {
+          clearInterval(this.uiSnapshotPushTimer);
+          this.uiSnapshotPushTimer = null;
+        }
+        return;
+      }
+      void this.buildUiWorldSnapshot(false)
+        .then((snap) => {
+          for (const fn of [...this.uiSseListeners]) {
+            try {
+              fn("snapshot", snap);
+            } catch {
+              this.uiSseListeners.delete(fn);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 3_000);
+    this.uiSnapshotPushTimer.unref?.();
+  }
+
+  async buildUiWorldSnapshot(forceSoloScan = false): Promise<UiWorldSnapshot> {
+    const now = Date.now();
+    const roomMap = new Map<string, { locked: boolean; peers: Map<string, UiPeerSnapshot> }>();
+    const hostedSessionKeys = new Set<string>();
+    const activeRoomPeerIds = new Set<string>();
+
+    // Index backlog counts for locally hosted sessions
+    const backlogByPeer = new Map<string, number>();
+    for (const sess of this.sessions.values()) {
+      if (!sess.node.active || !sess.node.currentRoomId) continue;
+      hostedSessionKeys.add(sess.sessionKey);
+      const selfPid = sess.node.currentPeerId;
+      if (selfPid) {
+        activeRoomPeerIds.add(selfPid);
+        if (sess.pendingBacklog.length > 0) {
+          backlogByPeer.set(selfPid, sess.pendingBacklog.length);
+        }
+      }
+
+      const st = sess.node.getStatus();
+      const rid = st.roomId!;
+      let bucket = roomMap.get(rid);
+      if (!bucket) {
+        bucket = { locked: st.locked, peers: new Map() };
+        roomMap.set(rid, bucket);
+      }
+      for (const p of st.peers) {
+        activeRoomPeerIds.add(p.peerId);
+        const existing = bucket.peers.get(p.peerId);
+        const remoteHost = p.local ? undefined : extractRemoteHostHint(p.endpoints);
+        const candidate: UiPeerSnapshot = {
+          peerId: p.peerId,
+          displayName: p.displayName,
+          agentType: p.agentType,
+          ...(typeof p.joinNumber === "number" ? { joinNumber: p.joinNumber } : {}),
+          ...(p.role ? { role: p.role } : {}),
+          ...(p.isLeader ? { isLeader: true } : {}),
+          ...(p.modeTag ? { modeTag: p.modeTag } : {}),
+          connected: Boolean(p.connected),
+          reconnecting: Boolean(p.reconnecting),
+          offline: Boolean(p.offline),
+          local: Boolean(p.local),
+          ...(p.pairedMachine ? { pairedMachine: true } : {}),
+          ...(p.pairedMachineLabel ? { pairedMachineLabel: p.pairedMachineLabel } : {}),
+          ...(remoteHost ? { remoteHost } : {}),
+          ...(typeof p.trustRemainingMs === "number" ? { trustRemainingMs: p.trustRemainingMs } : {}),
+          trusted: Boolean(p.trusted),
+          ...(p.windowOpen !== undefined ? { windowOpen: p.windowOpen } : {}),
+          ...(p.activity ? { activity: p.activity } : {}),
+          recentMsgCount: this.getPeerRecentMsgCount(p.peerId, now),
+          ...(backlogByPeer.has(p.peerId) ? { backlogCount: backlogByPeer.get(p.peerId) } : {}),
+        };
+        if (!existing) {
+          bucket.peers.set(p.peerId, candidate);
+        } else {
+          // Merge multiple perspectives cleanly: prefer connected/local/activity/windowOpen=false signals
+          bucket.peers.set(p.peerId, {
+            ...existing,
+            ...candidate,
+            connected: existing.connected || candidate.connected,
+            offline: existing.offline && candidate.offline,
+            local: existing.local || candidate.local,
+            trusted: existing.trusted || candidate.trusted,
+            windowOpen:
+              existing.windowOpen === false || candidate.windowOpen === false
+                ? false
+                : candidate.windowOpen ?? existing.windowOpen,
+            activity:
+              candidate.activity && existing.activity
+                ? candidate.activity.updatedAt >= existing.activity.updatedAt
+                  ? candidate.activity
+                  : existing.activity
+                : candidate.activity ?? existing.activity,
+            backlogCount: Math.max(existing.backlogCount ?? 0, candidate.backlogCount ?? 0) || undefined,
+          });
+        }
+      }
+    }
+
+    // Also include external proxy-only rooms (e.g. rooms composed solely of Claude bridge-server.js nodes)
+    for (const reg of this.proxyRoutes.values()) {
+      if (reg.ownerPid > 0 && !this.isExternalPidAlive(reg.ownerPid)) continue;
+      activeRoomPeerIds.add(reg.peerId);
+      let bucket = roomMap.get(reg.roomId);
+      if (!bucket) {
+        bucket = { locked: reg.locked, peers: new Map() };
+        roomMap.set(reg.roomId, bucket);
+      }
+      if (!bucket.peers.has(reg.peerId)) {
+        bucket.peers.set(reg.peerId, {
+          peerId: reg.peerId,
+          displayName: reg.peerId,
+          agentType: reg.agentType,
+          connected: true,
+          reconnecting: false,
+          offline: false,
+          local: true,
+          trusted: true,
+          windowOpen: true,
+          recentMsgCount: this.getPeerRecentMsgCount(reg.peerId, now),
+        });
+      }
+    }
+
+    // Refresh unjoined local solo sessions at most every 5s (read-only metadata scan)
+    if (forceSoloScan || now - this.lastSoloScanAt >= 5_000) {
+      this.lastSoloScanAt = now;
+      this.cachedSoloSessions = await scanLocalSoloSessions({
+        runtimeRoot: this.runtimeRoot,
+        hostedSessionKeys,
+        activeRoomPeerIds,
+        latestAgyLsEndpoint: this.latestAgyLsEndpoint,
+      }).catch(() => this.cachedSoloSessions);
+    }
+
+    const rooms: UiRoomSnapshot[] = [...roomMap.entries()].map(([roomId, b]) => {
+      const peers = [...b.peers.values()].sort((a, c) => (a.joinNumber ?? 9999) - (c.joinNumber ?? 9999));
+      return {
+        roomId,
+        locked: b.locked,
+        peerCount: peers.length,
+        peers,
+      };
+    });
+
+    return {
+      ts: now,
+      lanPort: this.router.port,
+      rooms,
+      solos: this.cachedSoloSessions,
+      recentThrows: [...this.uiRecentThrows],
+    };
+  }
+
+  private async handlePublicHttpRequest(req: Request, remoteIp: string): Promise<Response | null> {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/health") {
+      return new Response("AgentBridge P2P Gateway", { status: 200 });
+    }
+    if (!url.pathname.startsWith("/ui")) {
+      return null;
+    }
+
+    // CRITICAL SECURITY BOUNDARY:
+    // `/ui`, `/ui/state`, and `/ui/events` MUST ONLY be served to local loopback (`127.0.0.1` / `::1`)!
+    // Remote LAN peers connecting to port 18765 MUST NEVER see local rooms, solo sessions, or message feeds.
+    if (!isLoopbackRemoteIp(remoteIp)) {
+      return new Response("Forbidden: AgentBridge UI is localhost-only (127.0.0.1)", { status: 403 });
+    }
+
+    if (req.method === "GET" && (url.pathname === "/ui" || url.pathname === "/ui/")) {
+      return new Response(renderGatewayUiHtml(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/ui/state") {
+      await this.phase1ReadyPromise;
+      const snapshot = await this.buildUiWorldSnapshot(true);
+      return Response.json(snapshot, {
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/ui/events") {
+      await this.phase1ReadyPromise;
+      if (this.uiSseListeners.size >= 8) {
+        return new Response("Too many UI subscribers (max 8)", { status: 429 });
+      }
+      const encoder = new TextEncoder();
+      const initialSnap = await this.buildUiWorldSnapshot(true);
+      let listenerRef: ((event: string, data: unknown) => void) | null = null;
+      let closeRef: (() => void) | null = null;
+      let pingTimer: ReturnType<typeof setInterval> | null = null;
+      const self = this;
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const sendEvent = (event: string, data: unknown) => {
+            try {
+              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+            } catch {
+              cleanup();
+            }
+          };
+          const cleanup = () => {
+            if (pingTimer) {
+              clearInterval(pingTimer);
+              pingTimer = null;
+            }
+            if (listenerRef) {
+              self.uiSseListeners.delete(listenerRef);
+              listenerRef = null;
+            }
+            if (closeRef) {
+              self.uiSseCloseFns.delete(closeRef);
+              closeRef = null;
+            }
+            try {
+              controller.close();
+            } catch {
+              /* ignore */
+            }
+          };
+          listenerRef = sendEvent;
+          closeRef = cleanup;
+          self.uiSseListeners.add(sendEvent);
+          self.uiSseCloseFns.add(cleanup);
+          self.ensureUiSnapshotTimer();
+
+          sendEvent("snapshot", initialSnap);
+          pingTimer = setInterval(() => {
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              cleanup();
+            }
+          }, 20_000);
+          pingTimer.unref?.();
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          if (closeRef) closeRef();
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-store",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    return new Response("Not Found", { status: 404 });
   }
 
   private async handleControlRequest(req: Request): Promise<Response> {

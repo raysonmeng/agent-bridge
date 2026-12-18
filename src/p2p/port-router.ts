@@ -274,6 +274,9 @@ export class P2PPortRouter {
   private readonly handshakeTimeoutMs: number;
   private readonly maxAuthFailsPerIp: number;
   private readonly throttleLoopback: boolean;
+  private httpHandler:
+    | ((req: Request, remoteIp: string) => Response | Promise<Response> | null | Promise<Response | null>)
+    | null = null;
 
   constructor(
     opts: {
@@ -282,6 +285,7 @@ export class P2PPortRouter {
       handshakeTimeoutMs?: number;
       maxAuthFailsPerIp?: number;
       throttleLoopback?: boolean;
+      httpHandler?: (req: Request, remoteIp: string) => Response | Promise<Response> | null | Promise<Response | null>;
       log?: (msg: string) => void;
     } = {},
   ) {
@@ -290,7 +294,16 @@ export class P2PPortRouter {
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     this.maxAuthFailsPerIp = opts.maxAuthFailsPerIp ?? MAX_AUTH_FAILS_PER_IP;
     this.throttleLoopback = opts.throttleLoopback ?? false;
+    this.httpHandler = opts.httpHandler ?? null;
     this.log = opts.log ?? (() => {});
+  }
+
+  setHttpHandler(
+    handler:
+      | ((req: Request, remoteIp: string) => Response | Promise<Response> | null | Promise<Response | null>)
+      | null,
+  ): void {
+    this.httpHandler = handler;
   }
 
   get port(): number {
@@ -312,13 +325,14 @@ export class P2PPortRouter {
       this.server = Bun.serve<GatewaySocketData>({
         hostname: this.bindHost,
         port: this.requestedPort,
-        fetch(req, srv) {
+        idleTimeout: 150,
+        async fetch(req, srv) {
           const url = new URL(req.url);
+          const remoteIp = srv.requestIP(req)?.address ?? "unknown";
           if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
             if (!isAllowedWsUpgrade(req)) {
               return wsOriginRejectedResponse();
             }
-            const remoteIp = srv.requestIP(req)?.address ?? "unknown";
             const throttle = self.authThrottle.get(remoteIp);
             if (throttle && throttle.lockedUntil > Date.now()) {
               return new Response("Too Many Auth Failures", { status: 429 });
@@ -349,6 +363,10 @@ export class P2PPortRouter {
             ) {
               return undefined;
             }
+          }
+          if (self.httpHandler) {
+            const custom = await self.httpHandler(req, remoteIp);
+            if (custom) return custom;
           }
           return new Response("AgentBridge P2P Gateway", { status: 200 });
         },

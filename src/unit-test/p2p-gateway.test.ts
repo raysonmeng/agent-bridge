@@ -4162,4 +4162,96 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(deletedSess.agyContext).toBeNull();
     expect(deletedPeerId).toBeTruthy();
   });
+
+  test("single-port /ui visualizer serves HTML, /ui/state snapshot, live /ui/events SSE throw feed on loopback ONLY, and rejects non-loopback remote IPs with 403", async () => {
+    const { isLoopbackRemoteIp } = await import("../p2p/ui-state");
+    expect(isLoopbackRemoteIp("127.0.0.1")).toBe(true);
+    expect(isLoopbackRemoteIp("::1")).toBe(true);
+    expect(isLoopbackRemoteIp("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackRemoteIp("192.168.1.50")).toBe(false);
+    expect(isLoopbackRemoteIp("10.0.0.8")).toBe(false);
+
+    const runtimeRoot = mkTemp("abg-ui-rt-");
+    const snapshotDir = mkTemp("abg-ui-snap-");
+    const indexDir = mkTemp("abg-ui-idx-");
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    // 1. Security guard: non-loopback remote IP MUST receive 403 on `/ui`, `/ui/state`, `/ui/events`
+    const remoteRes = await (gw as any).handlePublicHttpRequest(new Request(`http://10.0.0.5:${lanPort}/ui`), "10.0.0.5");
+    expect(remoteRes?.status).toBe(403);
+    const remoteStateRes = await (gw as any).handlePublicHttpRequest(new Request(`http://10.0.0.5:${lanPort}/ui/state`), "10.0.0.5");
+    expect(remoteStateRes?.status).toBe(403);
+
+    // 2. GET /ui on single gateway port returns self-contained HTML visualizer
+    const htmlRes = await fetch(`http://127.0.0.1:${lanPort}/ui`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-type")).toContain("text/html");
+    const html = await htmlRes.text();
+    expect(html).toContain("AgentBridge World");
+    expect(html).toContain("/ui/events");
+
+    // 3. Join two sessions in the same room and send an @mention + blind DM -> verify `/ui/state` & `/ui/events`!
+    const jA = await gwControl(gw, "agy:ui-a", { action: "join", options: { room: "ui-vis-room", public: true, name: "LeadA" } }, { agentType: "agy" });
+    const jB = await gwControl(gw, "agy:ui-b", { action: "join", options: { room: "ui-vis-room", name: "WorkerB" } }, { agentType: "agy" });
+    expect(jA.ok && jB.ok).toBe(true);
+    const peerB = (jB.data as any).peerId as string;
+    await waitFor(async () => ((await gwControl(gw, "agy:ui-a", { action: "who" }, { agentType: "agy" })).data as any).peers.length === 2);
+
+    // Open SSE stream before sending messages
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`http://127.0.0.1:${lanPort}/ui/events`, { signal: sseAbort.signal });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const reader = sseRes.body!.getReader();
+    const dec = new TextDecoder();
+    let sseBuf = "";
+
+    // Read initial snapshot event
+    const chunk1 = await reader.read();
+    sseBuf += dec.decode(chunk1.value, { stream: true });
+    expect(sseBuf).toContain("event: snapshot");
+    expect(sseBuf).toContain("ui-vis-room");
+
+    // Send a directed @mention and a blind DM (DM text MUST be masked as `🔒 盲私信` in UI feed!)
+    await gwControl(gw, "agy:ui-a", { action: "say", text: `@${peerB} 帮看一下渲染帧率` }, { agentType: "agy" });
+    await gwControl(gw, "agy:ui-a", { action: "say", text: "super-secret-dm-body", dmTo: peerB }, { agentType: "agy" });
+
+    // Read live `event: throw` frames from SSE
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && (!sseBuf.includes("帮看一下渲染帧率") || !sseBuf.includes("🔒 盲私信"))) {
+      const next = await Promise.race([
+        reader.read(),
+        new Promise<{ done: true; value: undefined }>((r) => setTimeout(() => r({ done: true, value: undefined }), 500)),
+      ]);
+      if (next.value) sseBuf += dec.decode(next.value, { stream: true });
+      else break;
+    }
+    sseAbort.abort();
+    expect(sseBuf).toContain("event: throw");
+    expect(sseBuf).toContain("帮看一下渲染帧率");
+    expect(sseBuf).toContain("🔒 盲私信");
+    expect(sseBuf).not.toContain("super-secret-dm-body");
+
+    // Verify /ui/state JSON structure (never leaks roomKey or controlSecret)
+    const stateRes = await fetch(`http://127.0.0.1:${lanPort}/ui/state`);
+    expect(stateRes.status).toBe(200);
+    const stateBody = await stateRes.text();
+    expect(stateBody).not.toContain(gw.secret);
+    const parsedState = JSON.parse(stateBody);
+    const uiRoom = parsedState.rooms.find((r: any) => r.roomId === "ui-vis-room");
+    expect(uiRoom).toBeTruthy();
+    expect(uiRoom.peers.length).toBe(2);
+    expect(parsedState.recentThrows.length).toBeGreaterThanOrEqual(2);
+  });
 });

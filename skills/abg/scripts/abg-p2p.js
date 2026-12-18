@@ -1826,13 +1826,18 @@ class P2PPortRouter {
   handshakeTimeoutMs;
   maxAuthFailsPerIp;
   throttleLoopback;
+  httpHandler = null;
   constructor(opts = {}) {
     this.bindHost = opts.bindHost ?? "0.0.0.0";
     this.requestedPort = opts.port ?? DEFAULT_P2P_GATEWAY_PORT;
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     this.maxAuthFailsPerIp = opts.maxAuthFailsPerIp ?? MAX_AUTH_FAILS_PER_IP;
     this.throttleLoopback = opts.throttleLoopback ?? false;
+    this.httpHandler = opts.httpHandler ?? null;
     this.log = opts.log ?? (() => {});
+  }
+  setHttpHandler(handler) {
+    this.httpHandler = handler;
   }
   get port() {
     return this.server?.port ?? 0;
@@ -1851,13 +1856,14 @@ class P2PPortRouter {
       this.server = Bun.serve({
         hostname: this.bindHost,
         port: this.requestedPort,
-        fetch(req, srv) {
+        idleTimeout: 150,
+        async fetch(req, srv) {
           const url = new URL(req.url);
+          const remoteIp = srv.requestIP(req)?.address ?? "unknown";
           if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
             if (!isAllowedWsUpgrade(req)) {
               return wsOriginRejectedResponse();
             }
-            const remoteIp = srv.requestIP(req)?.address ?? "unknown";
             const throttle = self.authThrottle.get(remoteIp);
             if (throttle && throttle.lockedUntil > Date.now()) {
               return new Response("Too Many Auth Failures", { status: 429 });
@@ -1886,6 +1892,11 @@ class P2PPortRouter {
             })) {
               return;
             }
+          }
+          if (self.httpHandler) {
+            const custom = await self.httpHandler(req, remoteIp);
+            if (custom)
+              return custom;
           }
           return new Response("AgentBridge P2P Gateway", { status: 200 });
         },
@@ -3814,10 +3825,10 @@ var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
     version: defineString("0.2.0-alpha.5", "0.0.0-source"),
-    commit: defineString("b81aa54", "source"),
+    commit: defineString("ecf9832", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("3e8ca135935a", "source")
+    codeHash: defineString("0357828f10ec", "source")
   });
 });
 
@@ -7748,6 +7759,17 @@ var init_p2p_room_node = __esm(() => {
       }
       this.rememberMessageId(payload.messageId);
       const delivered = this.dispatchPayload(payload);
+      this.emit("messageSent", {
+        roomId: this.roomId,
+        messageId: payload.messageId,
+        originPeerId: payload.originPeerId,
+        originName: payload.originName,
+        originAgentType: payload.originAgentType,
+        text: payload.text,
+        mentions: payload.mentions ?? [],
+        ...payload.dmTo ? { dmTo: payload.dmTo } : {},
+        ts: payload.ts
+      });
       const queuedForPeers = [];
       if (dmTo) {
         if (!this.links.has(dmTo) && (this.reconnecting.has(dmTo) || this.offlinePeers.has(dmTo))) {
@@ -8439,6 +8461,1522 @@ var init_p2p_room_node = __esm(() => {
   };
 });
 
+// src/p2p/ui-state.ts
+import { execFileSync as execFileSync7 } from "child_process";
+import { closeSync as closeSync5, existsSync as existsSync17, openSync as openSync6, readdirSync as readdirSync5, readFileSync as readFileSync11, readSync, statSync as statSync5 } from "fs";
+import { homedir as homedir7 } from "os";
+import { basename as basename2, join as join18 } from "path";
+import { Database as Database2 } from "bun:sqlite";
+function isLoopbackRemoteIp(ip) {
+  if (!ip)
+    return false;
+  const clean = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return clean === "127.0.0.1" || clean === "::1" || clean === "::ffff:127.0.0.1" || clean.startsWith("127.");
+}
+function isPidAlive2(pid) {
+  if (!Number.isInteger(pid) || pid <= 0)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+function extractRemoteHostHint(endpoints) {
+  if (!Array.isArray(endpoints))
+    return;
+  for (const ep of endpoints) {
+    try {
+      const u = new URL(ep);
+      const h = u.hostname.toLowerCase();
+      if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]")
+        continue;
+      return h;
+    } catch {}
+  }
+  return;
+}
+async function scanUnjoinedClaudeBridges(runtimeRoot, activeRoomPeerIds) {
+  const dir = join18(runtimeRoot, "claude-bridges");
+  if (!existsSync17(dir))
+    return [];
+  const out = [];
+  let files = [];
+  try {
+    files = readdirSync5(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  await Promise.all(files.slice(0, 32).map(async (f) => {
+    try {
+      const raw = JSON.parse(readFileSync11(join18(dir, f), "utf-8"));
+      if (typeof raw.claudePid === "number" && !isPidAlive2(raw.claudePid))
+        return;
+      if (typeof raw.bridgePid === "number" && !isPidAlive2(raw.bridgePid))
+        return;
+      let inRoom = false;
+      let peerId;
+      if (typeof raw.port === "number" && raw.port > 0 && typeof raw.secret === "string" && raw.secret) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${raw.port}/control`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-ABG-Control-Secret": raw.secret
+            },
+            body: JSON.stringify({ action: "status" }),
+            signal: AbortSignal.timeout(400)
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.roomId)
+              inRoom = true;
+            if (typeof data.peerId === "string")
+              peerId = data.peerId;
+          }
+        } catch {}
+      }
+      if (inRoom || peerId && activeRoomPeerIds.has(peerId))
+        return;
+      const proj = raw.cwd ? basename2(raw.cwd) : `pid-${raw.claudePid ?? f}`;
+      out.push({
+        id: `solo:claude:${raw.claudePid ?? f}`,
+        displayName: sanitizeInline(`Claude\xB7${proj}`, 36),
+        agentType: "claude",
+        cwd: raw.cwd,
+        state: "idle",
+        summary: raw.cwd ? `\u672A\u5165\u623F \xB7 ${proj}` : "\u672A\u5165\u623F \xB7 \u672C\u5730\u4F1A\u8BDD",
+        updatedAt: typeof raw.startedAt === "number" ? raw.startedAt : Date.now(),
+        source: "claude-bridge"
+      });
+    } catch {}
+  }));
+  return out;
+}
+function scanUnjoinedCodexThreads(hostedSessionKeys) {
+  const codexHome = process.env.CODEX_HOME?.trim() || join18(homedir7(), ".codex");
+  const locksDir = join18(codexHome, "thread-writer-locks");
+  if (!existsSync17(locksDir))
+    return [];
+  const activeThreadIds = new Set;
+  const uuidRe = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
+  if (process.platform !== "win32") {
+    try {
+      const lsofOut = execFileSync7("lsof", ["+D", locksDir], {
+        encoding: "utf-8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+      for (const line of lsofOut.split(`
+`)) {
+        const m = uuidRe.exec(line.trim());
+        if (m?.[1])
+          activeThreadIds.add(m[1].toLowerCase());
+      }
+    } catch {}
+  }
+  if (activeThreadIds.size === 0) {
+    try {
+      const cutoff = Date.now() - 30 * 60 * 1000;
+      for (const f of readdirSync5(locksDir)) {
+        const m = uuidRe.exec(f);
+        if (!m?.[1])
+          continue;
+        try {
+          if (statSync5(join18(locksDir, f)).mtimeMs >= cutoff) {
+            activeThreadIds.add(m[1].toLowerCase());
+          }
+        } catch {}
+      }
+    } catch {
+      return [];
+    }
+  }
+  const candidateIds = [...activeThreadIds].filter((tid) => !hostedSessionKeys.has(`codex-queue:${tid}`) && !hostedSessionKeys.has(`codex-desktop:${tid}`) && !hostedSessionKeys.has(`codex-cli:${tid}`));
+  if (candidateIds.length === 0)
+    return [];
+  let stateFiles = [];
+  try {
+    stateFiles = readdirSync5(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
+      const na = Number.parseInt(a.slice(6, -7), 10) || 0;
+      const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
+      return nb - na;
+    });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const tid of candidateIds.slice(0, 16)) {
+    let row = null;
+    for (const f of stateFiles) {
+      let db = null;
+      try {
+        db = new Database2(join18(codexHome, f), { readonly: true });
+        row = db.query("SELECT title, cwd, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1").get(tid) ?? null;
+        if (row)
+          break;
+      } catch {} finally {
+        try {
+          db?.close();
+        } catch {}
+      }
+    }
+    let state = "idle";
+    let updatedAt = row?.updated_at_ms ?? Date.now();
+    if (row?.rollout_path && existsSync17(row.rollout_path)) {
+      try {
+        const st = statSync5(row.rollout_path);
+        updatedAt = st.mtimeMs;
+        if (Date.now() - st.mtimeMs < 45000) {
+          const tailBytes = Math.min(st.size, 8192);
+          const buf = Buffer.alloc(tailBytes);
+          const fd = openSync6(row.rollout_path, "r");
+          try {
+            readSync(fd, buf, 0, tailBytes, Math.max(0, st.size - tailBytes));
+          } finally {
+            closeSync5(fd);
+          }
+          const lines = buf.toString("utf-8").trim().split(`
+`).slice(-6);
+          let sawComplete = false;
+          for (let i = lines.length - 1;i >= 0; i--) {
+            try {
+              const ev = JSON.parse(lines[i]);
+              if (ev.type === "event_msg" && (ev.payload?.type === "task_complete" || ev.payload?.type === "turn_aborted")) {
+                sawComplete = true;
+                break;
+              }
+            } catch {}
+          }
+          if (!sawComplete)
+            state = "busy";
+        }
+      } catch {}
+    }
+    const proj = row?.cwd ? basename2(row.cwd) : tid.slice(0, 6);
+    const title = row?.title ? sanitizeInline(row.title, 42) : undefined;
+    out.push({
+      id: `solo:codex:${tid}`,
+      displayName: sanitizeInline(`Codex\xB7${proj}`, 36),
+      agentType: "codex",
+      cwd: row?.cwd,
+      state,
+      summary: title || `\u672A\u5165\u623F \xB7 ${proj}`,
+      updatedAt,
+      source: "codex-lock"
+    });
+  }
+  return out;
+}
+async function scanUnjoinedAgyConversations(endpoint, hostedSessionKeys) {
+  if (!endpoint)
+    return [];
+  try {
+    const res = await fetch(`http://${endpoint.lsAddress}/product.v1.ConversationService/ListConversations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": endpoint.csrfToken
+      },
+      body: JSON.stringify({ pageSize: 16 }),
+      signal: AbortSignal.timeout(800)
+    });
+    if (!res.ok)
+      return [];
+    const data = await res.json();
+    const list = Array.isArray(data.conversations) ? data.conversations : [];
+    const cutoff = Date.now() - 4 * 60 * 60 * 1000;
+    const out = [];
+    for (const c of list) {
+      const cid = (c.conversationId || c.id || "").trim();
+      if (!cid || hostedSessionKeys.has(`agy:${cid}`))
+        continue;
+      const runState = c.state?.runState ?? "";
+      const isRunning = runState === "RUN_STATE_RUNNING";
+      const updatedMs = c.updateTime ? Date.parse(c.updateTime) || Date.now() : Date.now();
+      if (!isRunning && updatedMs < cutoff)
+        continue;
+      const title = sanitizeInline(c.annotations?.title || c.state?.summary || `Agy\xB7${cid.slice(0, 6)}`, 36);
+      out.push({
+        id: `solo:agy:${cid}`,
+        displayName: title.startsWith("Agy") ? title : sanitizeInline(`Agy\xB7${title}`, 36),
+        agentType: "agy",
+        state: isRunning ? "busy" : "idle",
+        summary: sanitizeInline(c.state?.summary || c.annotations?.title || "\u672A\u5165\u623F \xB7 Antigravity", 50),
+        updatedAt: updatedMs,
+        source: "agy-hub"
+      });
+      if (out.length >= 8)
+        break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+async function scanLocalSoloSessions(opts) {
+  const runtimeRoot = opts.runtimeRoot ?? p2pRuntimeRoot();
+  const [claudeSolos, agySolos] = await Promise.all([
+    scanUnjoinedClaudeBridges(runtimeRoot, opts.activeRoomPeerIds),
+    scanUnjoinedAgyConversations(opts.latestAgyLsEndpoint, opts.hostedSessionKeys)
+  ]);
+  const codexSolos = scanUnjoinedCodexThreads(opts.hostedSessionKeys);
+  return [...claudeSolos, ...codexSolos, ...agySolos];
+}
+var init_ui_state = __esm(() => {
+  init_mode_grant();
+  init_protocol();
+});
+
+// src/p2p/ui-html.ts
+function renderGatewayUiHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentBridge World \u2014 \u5355\u7AEF\u53E3 18765 \u5B9E\u65F6\u591A\u667A\u80FD\u4F53\u65E0\u8FB9\u5730\u56FE</title>
+  <style>
+    :root {
+      --bg: #0d1321; --card: #131c2e; --card-2: #182338; --border: #2b3c5d;
+      --fg: #e8eef9; --muted: #94a3b8; --accent: #38bdf8; --btn-hover: #21314f;
+    }
+    body.warm {
+      --bg: #dce8cf; --card: #f8f2e4; --card-2: #efe5cf; --border: #b89f74;
+      --fg: #1e293b; --muted: #5b5142; --accent: #0284c7; --btn-hover: #e6d7b9;
+    }
+    * { box-sizing: border-box; user-select: none; }
+    html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: var(--bg); color: var(--fg); font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+    .app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: var(--card); border-bottom: 1px solid var(--border); z-index: 20; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .dot.offline { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+    .pill { padding: 2px 7px; border-radius: 999px; background: var(--card-2); border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    button { background: var(--card-2); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer; transition: background .15s, border-color .15s; }
+    button:hover { background: var(--btn-hover); border-color: var(--accent); }
+    button.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; font-weight: 600; }
+    .main { flex: 1; min-height: 0; display: flex; position: relative; }
+    .stage { flex: 1; min-width: 0; position: relative; overflow: hidden; cursor: grab; }
+    .stage:active { cursor: grabbing; }
+    canvas#world { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+    .legend { position: absolute; left: 12px; bottom: 12px; display: flex; flex-wrap: wrap; gap: 6px; max-width: 720px; pointer-events: none; z-index: 10; }
+    .legend-box { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); opacity: 0.94; font-size: 11px; }
+    .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+    .minimap-wrap { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 10; }
+    .zoom-bar { display: flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); font-family: ui-monospace, monospace; }
+    .zoom-bar button { padding: 1px 6px; border: none; background: transparent; font-weight: 700; }
+    canvas#minimap { border-radius: 8px; border: 1px solid var(--border); background: var(--card); cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,0.25); }
+    aside { width: 296px; flex-shrink: 0; display: flex; flex-direction: column; background: var(--card); border-left: 1px solid var(--border); }
+    @media (max-width: 900px) { aside { display: none; } }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-bottom: 1px solid var(--border); font-weight: 600; }
+    .inspector { padding: 10px 12px; border-bottom: 1px solid var(--border); line-height: 1.55; }
+    .inspector .title { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+    .tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0; }
+    .tag { padding: 1px 6px; border-radius: 4px; background: var(--card-2); border: 1px solid var(--border); font-size: 11px; }
+    .feed { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .feed-item { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--card-2); }
+    .feed-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; font-size: 11px; color: var(--muted); }
+    .badge { padding: 1px 6px; border-radius: 4px; font-weight: 600; }
+    .b-task { background: rgba(245,158,11,0.16); color: #f59e0b; }
+    .b-ask  { background: rgba(56,189,248,0.16); color: #38bdf8; }
+    .b-dm   { background: rgba(168,85,247,0.16); color: #a855f7; }
+    .b-bc   { background: rgba(16,185,129,0.16); color: #10b981; }
+    .b-sys  { background: rgba(148,163,184,0.16); color: #94a3b8; }
+    .feed-route { font-weight: 600; margin-bottom: 2px; word-break: break-all; }
+    .feed-text { color: var(--muted); word-break: break-word; }
+    .room-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+    label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; font-weight: 400; font-size: 11px; }
+    .empty-banner { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); z-index: 12; pointer-events: none; display: none; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <span id="connDot" class="dot"></span>
+        <span>AgentBridge World</span>
+        <span id="connLabel" class="pill">\u8FDE\u63A5 127.0.0.1:18765</span>
+        <span id="statsLabel" class="pill">0 \u623F\u95F4 \xB7 0 \u6210\u5458</span>
+      </div>
+      <div class="controls">
+        <div id="roomTabs" class="room-tabs"></div>
+        <button id="btnFocusAll">\uD83D\uDDFA\uFE0F \u5168\u666F</button>
+        <button id="btnFocusPlaza">\uD83C\uDF3F \u672A\u5165\u623F\u5E7F\u573A</button>
+        <button id="btnMode" class="active">\uD83D\uDCE1 \u5B9E\u65F6\u672C\u673A</button>
+        <button id="btnDemoThrow" style="display:none">\u2708\uFE0F \u8BD5\u6254\u6D88\u606F</button>
+        <button id="btnTheme">\uD83C\uDF13 \u4E3B\u9898</button>
+      </div>
+    </header>
+
+    <div class="main">
+      <div id="stageWrap" class="stage">
+        <canvas id="world"></canvas>
+        <div id="emptyBanner" class="empty-banner">\u672C\u673A\u5F53\u524D\u6682\u65E0\u6D3B\u8DC3\u623F\u95F4\u6216\u4F1A\u8BDD\uFF0C\u53EF\u70B9\u53F3\u4E0A\u89D2\u5207\u6362\u300C\uD83C\uDFAE \u6F14\u793A\u6A21\u5F0F\u300D\u9884\u89C8\u6548\u679C</div>
+
+        <div class="legend">
+          <div class="legend-box">
+            <strong>\u9635\u8425:</strong>
+            <span><i class="swatch" style="background:#e07a3f"></i>Claude</span>
+            <span><i class="swatch" style="background:#22c55e"></i>Codex</span>
+            <span><i class="swatch" style="background:#6366f1"></i>Antigravity</span>
+            <span><i class="swatch" style="background:#d6b384"></i>\u672A\u77E5/CLI(\u7EB8\u7BB1\u5934)</span>
+            <span><i class="swatch" style="background:#475569;border:1px dashed #38bdf8"></i>\u5916\u90E8\u8BBF\u5BA2(\u6597\u7BF7)</span>
+          </div>
+          <div class="legend-box">
+            <strong>\u72B6\u6001:</strong>
+            <span>\uD83D\uDFE2 \u4F11\u606F\u95F2\u901B</span>
+            <span>\uD83D\uDFE1 \u5FD9\u788C\u6572\u7801</span>
+            <span>\uD83D\uDD25 \u8D85\u7EA7\u5FD9</span>
+            <span>\uD83D\uDCA4 \u63A8\u9001\u672A\u8FDE</span>
+            <span>\uD83D\uDCE1 \u7ECF\u4E2D\u7EE7\u5168\u606F</span>
+            <span>\uD83D\uDD17 \u8DE8\u673A\u7ED1\u5B9A</span>
+          </div>
+        </div>
+
+        <div class="minimap-wrap">
+          <div class="zoom-bar">
+            <button id="btnZoomOut">\u2212</button>
+            <span id="zoomLabel">90%</span>
+            <button id="btnZoomIn">+</button>
+          </div>
+          <canvas id="minimap" width="190" height="118"></canvas>
+        </div>
+      </div>
+
+      <aside>
+        <div class="panel-head">
+          <span>\u89D2\u8272\u8BE6\u60C5</span>
+          <button id="btnFollow" style="display:none">\uD83C\uDFAF \u8DDF\u968F</button>
+        </div>
+        <div id="inspector" class="inspector">
+          <div style="color:var(--muted)">\u70B9\u51FB\u5730\u56FE\u4E0A\u4EFB\u610F\u5C0F\u4EBA\u67E5\u770B\u5B9E\u65F6\u72B6\u6001\u3001\u6240\u5C5E\u673A\u5668\u3001\u804C\u8D23\u4E0E\u5F53\u524D\u52A8\u6001\u3002</div>
+        </div>
+        <div class="panel-head">
+          <span>\u5B9E\u65F6\u6295\u9012\u52A8\u6001</span>
+          <label class="chk"><input id="chkPrivacy" type="checkbox" /> \u9690\u79C1\u8131\u654F</label>
+        </div>
+        <div id="feed" class="feed"></div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+  (() => {
+    const canvas = document.getElementById('world');
+    const ctx = canvas.getContext('2d');
+    const mini = document.getElementById('minimap');
+    const mctx = mini.getContext('2d');
+    const stageWrap = document.getElementById('stageWrap');
+    const feedEl = document.getElementById('feed');
+    const inspectorEl = document.getElementById('inspector');
+    const btnFollow = document.getElementById('btnFollow');
+    const zoomLabel = document.getElementById('zoomLabel');
+    const roomTabsEl = document.getElementById('roomTabs');
+    const connDot = document.getElementById('connDot');
+    const connLabel = document.getElementById('connLabel');
+    const statsLabel = document.getElementById('statsLabel');
+    const emptyBanner = document.getElementById('emptyBanner');
+    const chkPrivacy = document.getElementById('chkPrivacy');
+    const btnMode = document.getElementById('btnMode');
+    const btnDemoThrow = document.getElementById('btnDemoThrow');
+
+    let mapTheme = 'dark';
+    let demoMode = false;
+    let selectedKey = null;
+    let followSelected = false;
+
+    const PALETTES = {
+      warm: {
+        bg: '#dce8cf', grid: 'rgba(105,138,86,0.14)',
+        roomFloor: '#f6edd9', roomTile: '#efe2c6', roomBorder: '#8c6d46', roomHeader: '#6e5231', roomHeaderText: '#fff8eb',
+        visitorFloor: '#e5eef6', visitorLine: '#0284c7',
+        plazaFloor: '#cde0bb', plazaBorder: '#6e9458',
+        satFloor: '#e8eef7', satBorder: '#0284c7',
+        deskTop: '#c48f56', deskSide: '#8c5f32', monitorOff: '#334155', monitorOn: '#38bdf8', monitorHot: '#f97316',
+        text: '#1e293b', pillBg: 'rgba(255,255,255,0.92)', pillBorder: 'rgba(100,116,139,0.35)'
+      },
+      dark: {
+        bg: '#0d1321', grid: 'rgba(99,102,241,0.10)',
+        roomFloor: '#161f33', roomTile: '#1b263d', roomBorder: '#3b4e76', roomHeader: '#1e2d4d', roomHeaderText: '#e2e8f0',
+        visitorFloor: '#152236', visitorLine: '#38bdf8',
+        plazaFloor: '#111b29', plazaBorder: '#2d4a5e',
+        satFloor: '#132033', satBorder: '#38bdf8',
+        deskTop: '#4c3f5c', deskSide: '#2e253a', monitorOff: '#1e293b', monitorOn: '#38bdf8', monitorHot: '#f97316',
+        text: '#f1f5f9', pillBg: 'rgba(15,23,42,0.9)', pillBorder: 'rgba(148,163,184,0.32)'
+      }
+    };
+
+    const AGENT_COLORS = {
+      claude:  { body: '#e07a3f', trim: '#fed7aa', hair: '#5c2d16', tag: 'Claude' },
+      codex:   { body: '#22c55e', trim: '#bbf7d0', hair: '#14532d', tag: 'Codex' },
+      agy:     { body: '#6366f1', trim: '#c7d2fe', hair: '#1e1b4b', tag: 'Antigravity' },
+      cli:     { body: '#94a3b8', trim: '#e2e8f0', hair: '#475569', tag: 'CLI' },
+      unknown: { body: '#94a3b8', trim: '#e2e8f0', hair: '#475569', tag: '\u672A\u77E5\u5F15\u64CE' },
+      visitor: { body: '#475569', trim: '#38bdf8', hair: '#0f172a', tag: '\u5916\u90E8\u8BBF\u5BA2' }
+    };
+
+    // Live world state
+    let zones = [];
+    let satellites = []; // Remote machine satellite islands linked to rooms via portal cables
+    const actorMap = new Map(); // key -> animated actor
+    const seenThrowIds = new Set();
+    const projectiles = [];
+    const rings = [];
+    const particles = [];
+
+    const cam = { x: 0, y: 0, zoom: 0.88, targetX: 0, targetY: 0, targetZoom: 0.88 };
+    let initialFramed = false;
+    let dragging = false, dragMoved = false;
+    let dragStart = { x: 0, y: 0, cx: 0, cy: 0 };
+
+    function inferProp(peer) {
+      if (peer.isLeader) return 'crown';
+      const txt = ((peer.role || '') + ' ' + (peer.displayName || '')).toLowerCase();
+      if (/\u603B\u63A7|\u603B\u76D1|leader|coord|ceo|\u4E3B\u63A7/.test(txt)) return 'crown';
+      if (/ux|\u8BBE\u8BA1|\u539F\u578B|\u7F8E\u5DE5|ui/.test(txt)) return 'beret';
+      if (/\u5BA1|review|\u5DE1\u68C0|qa|\u6D4B/.test(txt)) return 'magnifier';
+      if (/ci|\u90E8\u7F72|\u8FD0\u7EF4|ops|gpu/.test(txt)) return 'helmet';
+      if (/\u67B6\u6784|\u5F00\u53D1|\u540E\u7AEF|\u524D\u7AEF|\u4E2D\u67A2|\u5B9E\u73B0|dev/.test(txt)) return 'headset';
+      return 'none';
+    }
+
+    function deriveVisualState(peer, now) {
+      if (peer.offline) return 'offline';
+      if (peer.windowOpen === false) return 'sleep';
+      const act = peer.activity;
+      const recentBurst = (peer.recentMsgCount || 0) >= 3;
+      if (act && act.state === 'busy') {
+        const busyMs = Math.max(0, now - (act.updatedAt || now));
+        if (busyMs >= 5 * 60 * 1000 || recentBurst) return 'super';
+        return 'busy';
+      }
+      if (recentBurst) return 'super';
+      return 'idle';
+    }
+
+    function hashNum(str) {
+      let h = 7;
+      for (let i = 0; i < str.length; i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0;
+      return Math.abs(h);
+    }
+
+    function layoutWorld(snapshot) {
+      const now = snapshot.ts || Date.now();
+      const nextZones = [];
+      const nextSats = [];
+      const activeKeys = new Set();
+
+      // Layout rooms horizontally with elastic sizing based on peer count
+      const rooms = [...(snapshot.rooms || [])].sort((a, b) => b.peerCount - a.peerCount || a.roomId.localeCompare(b.roomId));
+      let cursorX = -460;
+      let maxRoomH = 380;
+
+      for (const room of rooms) {
+        const corePeers = [];
+        const visitorPeers = [];
+        const remoteBuckets = new Map(); // hostLabel -> { label, paired, count }
+
+        for (const p of room.peers || []) {
+          const isExternalUnpromoted = !p.local && !p.pairedMachine && !p.trusted;
+          if (isExternalUnpromoted) visitorPeers.push(p);
+          else corePeers.push(p);
+
+          if (!p.local) {
+            const label = p.pairedMachine
+              ? (p.pairedMachineLabel || p.remoteHost || '\u7ED1\u5B9A\u673A')
+              : (p.remoteHost || '\u5916\u90E8\u673A\u5668');
+            const key = (p.pairedMachine ? 'paired:' : 'ext:') + label;
+            const b = remoteBuckets.get(key) || { label, paired: Boolean(p.pairedMachine), count: 0 };
+            b.count++;
+            remoteBuckets.set(key, b);
+          }
+        }
+
+        const cols = Math.max(3, Math.min(5, Math.ceil(Math.sqrt(Math.max(corePeers.length, 4)))));
+        const rows = Math.max(2, Math.ceil(corePeers.length / cols));
+        const w = Math.max(460, cols * 145 + 90);
+        const h = Math.max(370, rows * 115 + 195);
+        maxRoomH = Math.max(maxRoomH, h);
+
+        const desks = [];
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            desks.push({ x: 90 + c * 145, y: 108 + r * 112 });
+          }
+        }
+
+        const hasVisitorZone = visitorPeers.length > 0 || remoteBuckets.size > 0;
+        const zone = {
+          id: room.roomId,
+          kind: 'room',
+          locked: room.locked,
+          peerCount: room.peerCount,
+          title: '\uD83C\uDFE0 ' + room.roomId + '\uFF08' + (room.locked ? '\uD83D\uDD12 \u52A0\u5BC6' : '\uD83D\uDD13 \u516C\u5F00') + ' \xB7 ' + room.peerCount + ' \u4EBA\uFF09',
+          x: cursorX,
+          y: -260,
+          w,
+          h,
+          desks,
+          visitorArea: hasVisitorZone ? { x: 36, y: h - 125, w: Math.min(240, w * 0.44), h: 105 } : null,
+          loungeArea: { x: Math.max(290, w - 210), y: h - 130, w: Math.min(185, w * 0.38), h: 110 },
+          portal: { x: 18, y: h - 75 },
+        };
+        nextZones.push(zone);
+
+        // Remote machine satellite islands positioned above the room's portal
+        let satIdx = 0;
+        for (const b of remoteBuckets.values()) {
+          nextSats.push({
+            roomId: room.roomId,
+            label: (b.paired ? '\uD83D\uDD17 ' : '\uD83C\uDF10 ') + b.label,
+            paired: b.paired,
+            count: b.count,
+            x: zone.x + 12 + satIdx * 175,
+            y: zone.y - 84,
+            w: 160,
+            h: 54,
+            portalX: zone.x + zone.portal.x,
+            portalY: zone.y + zone.portal.y,
+          });
+          satIdx++;
+        }
+
+        // Upsert room actors
+        corePeers.forEach((p, idx) => {
+          const key = 'room:' + room.roomId + ':' + p.peerId;
+          activeKeys.add(key);
+          const d = desks[idx % desks.length];
+          const hx = zone.x + d.x, hy = zone.y + d.y + 30;
+          upsertActor(key, {
+            key, peerId: p.peerId, roomId: room.roomId, zone,
+            name: p.displayName || p.peerId,
+            engine: (p.agentType === 'claude' || p.agentType === 'codex' || p.agentType === 'agy') ? p.agentType : 'unknown',
+            rawAgentType: p.agentType || 'cli',
+            role: p.role || (p.isLeader ? '\u623F\u95F4 Leader' : '\u672A\u6807\u6CE8\u804C\u8D23'),
+            prop: inferProp(p),
+            trust: p.local ? 'local' : p.pairedMachine ? 'paired' : 'promoted',
+            machine: p.pairedMachineLabel || p.remoteHost || '',
+            trustRemainingMs: p.trustRemainingMs,
+            relayed: !p.connected && !p.offline && !p.reconnecting,
+            connected: p.connected,
+            offline: p.offline,
+            windowOpen: p.windowOpen,
+            state: deriveVisualState(p, now),
+            task: p.windowOpen === false
+              ? '\uD83D\uDD15 \u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192'
+              : (p.activity?.summary || (p.activity?.state === 'busy' ? '\u6B63\u5728\u6267\u884C\u4EFB\u52A1...' : '\u7A7A\u95F2\u5F85\u547D')),
+            mailboxCount: p.backlogCount || 0,
+            deskIdx: idx,
+            homeX: hx, homeY: hy,
+          });
+        });
+
+        visitorPeers.forEach((p, idx) => {
+          const key = 'room:' + room.roomId + ':' + p.peerId;
+          activeKeys.add(key);
+          const va = zone.visitorArea;
+          const hx = zone.x + va.x + 58 + (idx % 3) * 68;
+          const hy = zone.y + va.y + 62 + Math.floor(idx / 3) * 32;
+          upsertActor(key, {
+            key, peerId: p.peerId, roomId: room.roomId, zone,
+            name: p.displayName || p.peerId,
+            engine: 'visitor',
+            rawAgentType: p.agentType || 'external',
+            role: p.role || '\u5916\u90E8\u53EA\u8BFB\u95EE\u8BE2',
+            prop: 'hood',
+            trust: 'external',
+            machine: p.remoteHost || '\u8FDC\u7A0B\u673A\u5668',
+            relayed: !p.connected && !p.offline && !p.reconnecting,
+            connected: p.connected,
+            offline: p.offline,
+            windowOpen: p.windowOpen,
+            state: p.offline ? 'offline' : 'idle',
+            task: '\u53EA\u8BFB\u95EE\u8BE2\uFF08\u9ED8\u8BA4\u9694\u79BB\u5728\u63A5\u5F85\u533A\uFF09',
+            mailboxCount: 0,
+            deskIdx: null,
+            homeX: hx, homeY: hy,
+          });
+        });
+
+        cursorX += w + 80;
+      }
+
+      // Outdoor unjoined plaza for local solo sessions
+      const solos = snapshot.solos || [];
+      const plazaCols = Math.max(4, Math.min(6, solos.length || 4));
+      const plazaRows = Math.max(1, Math.ceil(solos.length / plazaCols));
+      const plazaW = Math.max(660, plazaCols * 175 + 80);
+      const plazaH = Math.max(210, plazaRows * 110 + 115);
+      const plazaZone = {
+        id: 'plaza',
+        kind: 'plaza',
+        title: '\uD83C\uDF3F \u672C\u673A\u672A\u5165\u623F\u4F1A\u8BDD\u5E7F\u573A\uFF08\u53EA\u8BFB\u81EA\u52A8\u53D1\u73B0 \xB7 ' + solos.length + ' \u4E2A\u72EC\u884C\u4F1A\u8BDD\uFF09',
+        x: -460,
+        y: -260 + maxRoomH + 75,
+        w: plazaW,
+        h: plazaH,
+        desks: Array.from({ length: Math.max(4, solos.length) }, (_, i) => ({
+          x: 95 + (i % plazaCols) * 175,
+          y: 108 + Math.floor(i / plazaCols) * 105,
+        })),
+        visitorArea: null,
+        loungeArea: { x: 35, y: 55, w: plazaW - 70, h: plazaH - 75 },
+        portal: null,
+      };
+      nextZones.push(plazaZone);
+
+      solos.forEach((s, idx) => {
+        const key = 'solo:' + s.id;
+        activeKeys.add(key);
+        const d = plazaZone.desks[idx % plazaZone.desks.length];
+        upsertActor(key, {
+          key, peerId: s.id, roomId: 'plaza', zone: plazaZone,
+          name: s.displayName,
+          engine: (s.agentType === 'claude' || s.agentType === 'codex' || s.agentType === 'agy') ? s.agentType : 'unknown',
+          rawAgentType: s.agentType,
+          role: '\u672A\u5165\u623F \xB7 \u672C\u5730\u72EC\u884C',
+          prop: 'none',
+          trust: 'solo',
+          machine: '\u672C\u673A',
+          relayed: false,
+          connected: true,
+          offline: false,
+          windowOpen: true,
+          state: s.state === 'busy' ? 'busy' : 'idle',
+          task: s.summary || '\u672C\u5730\u72EC\u7ACB\u8FD0\u884C\u4E2D',
+          mailboxCount: 0,
+          deskIdx: idx,
+          homeX: plazaZone.x + d.x,
+          homeY: plazaZone.y + d.y + 30,
+        });
+      });
+
+      // Prune departed actors
+      for (const k of [...actorMap.keys()]) {
+        if (!activeKeys.has(k)) actorMap.delete(k);
+      }
+
+      zones = nextZones;
+      satellites = nextSats;
+      rebuildRoomTabs(rooms);
+
+      const totalPeers = rooms.reduce((acc, r) => acc + r.peerCount, 0);
+      statsLabel.textContent = rooms.length + ' \u623F\u95F4 \xB7 ' + totalPeers + ' \u623F\u5185 \xB7 ' + solos.length + ' \u672A\u5165\u623F';
+      emptyBanner.style.display = (rooms.length === 0 && solos.length === 0 && !demoMode) ? 'block' : 'none';
+
+      if (!initialFramed && nextZones.length > 0) {
+        initialFramed = true;
+        focusAll();
+      }
+      renderInspector();
+    }
+
+    function upsertActor(key, data) {
+      const prev = actorMap.get(key);
+      if (prev) {
+        const wasSuper = prev.state === 'super' || prev.state === 'busy';
+        Object.assign(prev, data);
+        if (wasSuper && data.state === 'idle') {
+          prev.bubble = { text: '\u2728 \u641E\u5B9A\uFF01\u6B47\u4F1A', ttl: 2.2, kind: 'broadcast' };
+        }
+        return prev;
+      }
+      const z = data.zone;
+      let startX = data.homeX, startY = data.homeY;
+      if (data.state === 'idle' && z.loungeArea && data.trust !== 'external') {
+        startX = z.x + z.loungeArea.x + 25 + Math.random() * Math.max(20, z.loungeArea.w - 50);
+        startY = z.y + z.loungeArea.y + 30 + Math.random() * Math.max(20, z.loungeArea.h - 55);
+      }
+      const actor = {
+        ...data,
+        x: startX, y: startY, tx: startX, ty: startY,
+        facing: 1,
+        walkPhase: Math.random() * 10,
+        wanderWait: 1.5 + Math.random() * 3,
+        bubble: null,
+        hitFlash: 0,
+        moving: false,
+        hash: hashNum(key),
+      };
+      actorMap.set(key, actor);
+      return actor;
+    }
+
+    function rebuildRoomTabs(rooms) {
+      const sig = rooms.map(r => r.roomId + ':' + r.peerCount).join('|');
+      if (roomTabsEl.dataset.sig === sig) return;
+      roomTabsEl.dataset.sig = sig;
+      roomTabsEl.innerHTML = '';
+      for (const r of rooms) {
+        const btn = document.createElement('button');
+        btn.textContent = '\uD83C\uDFE0 ' + r.roomId + ' (' + r.peerCount + ')';
+        btn.onclick = () => focusZone(r.roomId, 1.0);
+        roomTabsEl.appendChild(btn);
+      }
+    }
+
+    function findActorInRoom(roomId, peerId) {
+      return actorMap.get('room:' + roomId + ':' + peerId) || null;
+    }
+
+    function handleThrowEvent(ev, replayOnly = false) {
+      if (!ev || !ev.id || seenThrowIds.has(ev.id)) return;
+      seenThrowIds.add(ev.id);
+      if (seenThrowIds.size > 400) {
+        const first = seenThrowIds.values().next().value;
+        seenThrowIds.delete(first);
+      }
+
+      const from = findActorInRoom(ev.roomId, ev.fromPeerId);
+      const targets = (ev.toPeerIds || []).map(pid => findActorInRoom(ev.roomId, pid)).filter(Boolean);
+      const toLabel = ev.kind === 'broadcast'
+        ? (ev.roomId + ' \u5168\u4F53')
+        : targets.length > 0
+          ? targets.map(t => t.name).join('\u3001')
+          : (ev.toPeerIds || []).join('\u3001') || ev.roomId;
+
+      addFeed(ev.kind, ev.fromName || ev.fromPeerId, toLabel, ev.summary || '');
+      if (replayOnly || !from) return;
+
+      if (ev.kind === 'broadcast') {
+        const z = from.zone;
+        from.bubble = { text: '\uD83D\uDCE3 ' + (chkPrivacy.checked ? '@\u6240\u6709\u4EBA' : (ev.summary || '').slice(0, 18)), ttl: 3.0, kind: 'broadcast' };
+        rings.push({ x: from.x, y: from.y - 16, r: 10, maxR: z ? Math.max(z.w, z.h) * 0.65 : 260, alpha: 1 });
+        return;
+      }
+
+      if (targets.length === 0) return;
+      from.bubble = {
+        text: ev.kind === 'dm' ? '\uD83D\uDD12 \u5BC6\u4FE1' : (chkPrivacy.checked ? '\u2709\uFE0F \u5DF2\u53D1\u51FA' : (ev.summary || '').slice(0, 18)),
+        ttl: 2.6, kind: ev.kind
+      };
+      for (const to of targets) {
+        from.facing = to.x >= from.x ? 1 : -1;
+        const dist = Math.hypot(to.x - from.x, to.y - from.y);
+        projectiles.push({
+          from, to, kind: ev.kind, text: ev.summary || '',
+          sx: from.x, sy: from.y - 24, ex: to.x, ey: to.y - 24,
+          t: 0, duration: Math.max(0.55, Math.min(1.4, dist / 330)),
+          arc: Math.min(130, 40 + dist * 0.16),
+          trail: [],
+        });
+      }
+    }
+
+    function addFeed(kind, fromName, toName, text) {
+      const meta = {
+        task:      ['\u2708\uFE0F \u534F\u4F5C', 'b-task'],
+        ask:       ['\u2753 \u95EE\u8BE2', 'b-ask'],
+        dm:        ['\uD83D\uDD12 \u5BC6\u4FE1', 'b-dm'],
+        broadcast: ['\uD83D\uDCE3 \u5E7F\u64AD', 'b-bc'],
+        system:    ['\uD83D\uDCE2 \u52A8\u6001', 'b-sys'],
+      }[kind] || ['\u2709\uFE0F \u6D88\u606F', 'b-sys'];
+      const time = new Date().toTimeString().slice(0, 8);
+      const shownText = chkPrivacy.checked
+        ? (kind === 'dm' ? '\uD83D\uDD12 [\u76F2\u79C1\u4FE1\u6B63\u6587\u9690\u85CF]' : '\uFF08\u9690\u79C1\u6A21\u5F0F\u5DF2\u9690\u85CF\u6B63\u6587\uFF09')
+        : text;
+      const row = document.createElement('div');
+      row.className = 'feed-item';
+      row.innerHTML =
+        '<div class="feed-meta"><span class="badge ' + meta[1] + '">' + meta[0] + '</span><span>' + time + '</span></div>' +
+        '<div class="feed-route"></div><div class="feed-text"></div>';
+      row.querySelector('.feed-route').textContent = fromName + ' \u2192 ' + toName;
+      row.querySelector('.feed-text').textContent = shownText;
+      feedEl.prepend(row);
+      while (feedEl.children.length > 40) feedEl.lastChild.remove();
+    }
+
+    function spawnParticles(x, y, color, count = 12) {
+      for (let i = 0; i < count; i++) {
+        const ang = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+        const spd = 35 + Math.random() * 65;
+        particles.push({ x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 20, color, life: 0.5 + Math.random() * 0.35, size: 3 });
+      }
+    }
+
+    function renderInspector() {
+      const a = selectedKey ? actorMap.get(selectedKey) : null;
+      if (!a) {
+        btnFollow.style.display = 'none';
+        return;
+      }
+      btnFollow.style.display = 'inline-block';
+      btnFollow.textContent = followSelected ? '\uD83C\uDFAF \u53D6\u6D88\u8DDF\u968F' : '\uD83C\uDFAF \u8DDF\u968F';
+      const stateText = {
+        idle: '\uD83D\uDFE2 \u4F11\u606F\u95F2\u901B',
+        busy: '\uD83D\uDFE1 \u5FD9\u788C\u6572\u7801',
+        super: '\uD83D\uDD25 \u8D85\u7EA7\u5FD9\uFF08\u957F\u4EFB\u52A1 / \u9AD8\u9891\u4EA4\u4E92\uFF09',
+        sleep: '\uD83D\uDCA4 \u63A8\u9001\u672A\u8FDE\xB7\u6682\u65E0\u6CD5\u81EA\u52A8\u5524\u9192',
+        offline: '\u26AB \u79BB\u7EBF\u7B49\u5F85\u56DE\u5F52',
+      }[a.state] || a.state;
+      const trustText = {
+        local: '\u2705 \u672C\u673A\u534F\u4F5C',
+        paired: '\uD83D\uDD17 \u8DE8\u673A\u7ED1\u5B9A (' + (a.machine || 'paired') + ')',
+        promoted: '\u23F3 \u4E34\u65F6\u63D0\u7EA7\u5916\u90E8\u6210\u5458',
+        external: '\uD83D\uDCAC \u5916\u90E8\u53EA\u8BFB\u95EE\u8BE2\uFF08\u63A5\u5F85\u533A\uFF09',
+        solo: '\uD83C\uDF3F \u672A\u5165\u623F\u672C\u5730\u4F1A\u8BDD',
+      }[a.trust] || a.trust;
+      const esc = (s) => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+      inspectorEl.innerHTML =
+        '<div class="title">' + esc(a.name) + '</div>' +
+        '<div class="tags">' +
+          '<span class="tag">' + esc(AGENT_COLORS[a.engine]?.tag || a.rawAgentType) + '</span>' +
+          '<span class="tag">' + esc(trustText) + '</span>' +
+          (a.relayed ? '<span class="tag">\uD83D\uDCE1 \u7ECF\u4E2D\u7EE7</span>' : '') +
+        '</div>' +
+        '<div><strong>\u4F4D\u7F6E\uFF1A</strong>' + esc(a.roomId === 'plaza' ? '\u672C\u673A\u672A\u5165\u623F\u5E7F\u573A' : ('\u623F\u95F4 ' + a.roomId)) + '</div>' +
+        '<div><strong>\u804C\u8D23\uFF1A</strong>' + esc(a.role) + '</div>' +
+        '<div><strong>\u72B6\u6001\uFF1A</strong>' + esc(stateText) + '</div>' +
+        '<div><strong>\u52A8\u6001\uFF1A</strong>' + esc(a.task) + '</div>' +
+        '<div style="color:var(--muted);margin-top:4px;font-family:monospace;font-size:11px">' + esc(a.peerId) + '</div>';
+    }
+
+    // Live SSE connection to 127.0.0.1:18765/ui/events
+    let evtSource = null;
+    function connectLive() {
+      if (evtSource) { evtSource.close(); evtSource = null; }
+      if (demoMode) return;
+      connLabel.textContent = '\u8FDE\u63A5 127.0.0.1:' + (location.port || '18765');
+      evtSource = new EventSource('/ui/events');
+      evtSource.onopen = () => {
+        connDot.classList.remove('offline');
+        connLabel.textContent = '\u5B9E\u65F6\u5DF2\u8FDE \xB7 :' + (location.port || '18765');
+      };
+      evtSource.onerror = () => {
+        connDot.classList.add('offline');
+        connLabel.textContent = '\u91CD\u8FDE\u7F51\u5173\u4E2D...';
+      };
+      evtSource.addEventListener('snapshot', (e) => {
+        if (demoMode) return;
+        try {
+          const snap = JSON.parse(e.data);
+          layoutWorld(snap);
+          if (Array.isArray(snap.recentThrows)) {
+            for (const t of snap.recentThrows) handleThrowEvent(t, true);
+          }
+        } catch {}
+      });
+      evtSource.addEventListener('throw', (e) => {
+        if (demoMode) return;
+        try { handleThrowEvent(JSON.parse(e.data), false); } catch {}
+      });
+    }
+
+    // Built-in Demo Mode (works anytime to preview super-busy / visitor / paired / relay / throws)
+    let demoTimer = 0;
+    function loadDemoSnapshot() {
+      const now = Date.now();
+      layoutWorld({
+        ts: now, lanPort: 18765,
+        rooms: [
+          {
+            roomId: 'tsdlc-issue', locked: true, peerCount: 9,
+            peers: [
+              { peerId: 'claude:lead-01', displayName: '#71 \u4EA7\u54C1\u603B\u76D1', agentType: 'claude', role: 'TSDLC\u4EA7\u54C1\u603B\u76D1', isLeader: true, connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'busy', summary: '\u7EDF\u7B79\u9700\u6C42\u6392\u671F', updatedAt: now - 90_000 }, recentMsgCount: 1 },
+              { peerId: 'claude:hub-02', displayName: '#72 \u6267\u884C\u4E2D\u67A2', agentType: 'claude', role: 'TSDLC\u6267\u884C\u4E2D\u67A2', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'busy', summary: '\u5E76\u53D1\u8C03\u5EA6 3 \u8DEF\u4EFB\u52A1', updatedAt: now - 420_000 }, recentMsgCount: 5 },
+              { peerId: 'codex:rev-03', displayName: '#70 codex-cli', agentType: 'codex', role: '\u65B9\u6848\u5BA1\u67E5', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'busy', summary: '\u6DF1\u5EA6\u5BA1\u9605 MR !180', updatedAt: now - 380_000 }, recentMsgCount: 4 },
+              { peerId: 'codex:ui-04', displayName: '#65 \u754C\u9762\u64CD\u4F5C', agentType: 'codex', role: '\u6D4F\u89C8\u5668\u5DE1\u68C0', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'idle', summary: '\u9875\u9762\u5DE1\u68C0\u901A\u8FC7', updatedAt: now - 600_000 }, recentMsgCount: 0 },
+              { peerId: 'agy:ux-05', displayName: '#75 UX', agentType: 'agy', role: 'UX\u5BA1\u67E5', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: false, activity: { state: 'idle', summary: '\u5F85\u6062\u590D', updatedAt: now - 3600_000 }, recentMsgCount: 0, backlogCount: 2 },
+              { peerId: 'codex:gpu-06', displayName: '#79 gpu-box', agentType: 'codex', role: 'CI\u538B\u6D4B\u673A', connected: true, reconnecting: false, offline: false, local: false, pairedMachine: true, pairedMachineLabel: 'win-gpu', remoteHost: '192.168.1.88', trusted: true, windowOpen: true, activity: { state: 'busy', summary: '\u8FD0\u884C\u96C6\u6210\u6D4B\u8BD5', updatedAt: now - 120_000 }, recentMsgCount: 1 },
+              { peerId: 'agy:relay-07', displayName: '#80 \u4E2D\u7EE7\u8282\u70B9', agentType: 'agy', role: '\u8FDC\u7A0B\u534F\u52A9', connected: false, reconnecting: false, offline: false, local: false, pairedMachine: true, pairedMachineLabel: 'lab-mac', remoteHost: '10.0.0.52', trusted: true, windowOpen: true, activity: { state: 'idle', summary: '\u7ECF\u4E2D\u7EE7\u8FDE\u5165', updatedAt: now - 180_000 }, recentMsgCount: 0 },
+              { peerId: 'claude:guest-08', displayName: '#81 \u5916\u90E8\u5C0F\u738B', agentType: 'claude', role: '\u53EA\u8BFB\u95EE\u8BE2', connected: true, reconnecting: false, offline: false, local: false, remoteHost: '192.168.1.99', trusted: false, windowOpen: true, recentMsgCount: 0 },
+              { peerId: 'cli:bot-09', displayName: '#82 custom-bot', agentType: 'cli', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'idle', summary: '\u81EA\u5B9A\u4E49\u811A\u672C', updatedAt: now - 200_000 }, recentMsgCount: 0 },
+            ]
+          },
+          {
+            roomId: 'p2p-arch-review', locked: true, peerCount: 3,
+            peers: [
+              { peerId: 'agy:carbon', displayName: '#01 Carbon\u987E\u95EE', agentType: 'agy', role: '\u67B6\u6784\u603B\u8BC4\u5BA1', isLeader: true, connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'busy', summary: '\u8BC4\u5BA1\u5355\u7AEF\u53E3\u8DEF\u7531', updatedAt: now - 100_000 }, recentMsgCount: 1 },
+              { peerId: 'agy:neon', displayName: '#02 Neon\u5F00\u53D1', agentType: 'agy', role: '\u7F51\u5173\u5B9E\u73B0', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'busy', summary: '\u5B9E\u73B0 /ui \u5B9E\u65F6\u5927\u5C4F', updatedAt: now - 400_000 }, recentMsgCount: 4 },
+              { peerId: 'agy:ux', displayName: '#03 UX\u987E\u95EE', agentType: 'agy', role: '\u4EA4\u4E92\u987E\u95EE', connected: true, reconnecting: false, offline: false, local: true, trusted: true, windowOpen: true, activity: { state: 'idle', summary: '\u5BA1\u9605\u65E0\u8FB9\u5730\u56FE', updatedAt: now - 300_000 }, recentMsgCount: 0 },
+            ]
+          }
+        ],
+        solos: [
+          { id: 's1', displayName: 'Claude\xB7tdesk', agentType: 'claude', state: 'busy', summary: '\u4FEE\u672C\u5730\u6784\u5EFA\u811A\u672C', updatedAt: now, source: 'claude-bridge' },
+          { id: 's2', displayName: 'Codex\xB7agent-bridge', agentType: 'codex', state: 'idle', summary: '\u672A\u5165\u623F \xB7 \u968F\u65F6\u53EF join', updatedAt: now, source: 'codex-lock' },
+          { id: 's3', displayName: 'Agy\xB7notes', agentType: 'agy', state: 'idle', summary: '\u6574\u7406\u7EAA\u8981', updatedAt: now, source: 'agy-hub' },
+        ],
+        recentThrows: [],
+      });
+    }
+
+    function triggerDemoThrow() {
+      const choices = [
+        { roomId: 'tsdlc-issue', fromPeerId: 'claude:lead-01', fromName: '#71 \u4EA7\u54C1\u603B\u76D1', toPeerIds: ['claude:hub-02'], kind: 'task', summary: '\u8BF7\u8DDF\u8FDB v0.51 \u4E09\u8DEF\u8054\u8C03\u8FDB\u5EA6' },
+        { roomId: 'tsdlc-issue', fromPeerId: 'claude:hub-02', fromName: '#72 \u6267\u884C\u4E2D\u67A2', toPeerIds: ['codex:rev-03'], kind: 'task', summary: '\u5E2E\u5FD9\u5F02\u6784 Review MR !180' },
+        { roomId: 'tsdlc-issue', fromPeerId: 'claude:guest-08', fromName: '#81 \u5916\u90E8\u5C0F\u738B', toPeerIds: ['claude:lead-01'], kind: 'ask', summary: '\u8BF7\u95EE\u5916\u90E8\u8282\u70B9\u9ED8\u8BA4\u53EA\u8BFB\u89C4\u5219\u662F\uFF1F' },
+        { roomId: 'tsdlc-issue', fromPeerId: 'claude:hub-02', fromName: '#72 \u6267\u884C\u4E2D\u67A2', toPeerIds: ['agy:ux-05'], kind: 'task', summary: '\u63A2\u6D3B #75 UX\uFF08\u63A8\u9001\u672A\u8FDE\uFF09' },
+        { roomId: 'tsdlc-issue', fromPeerId: 'codex:rev-03', fromName: '#70 codex-cli', toPeerIds: ['claude:hub-02'], kind: 'dm', summary: '\u79C1\u4FE1\uFF1A\u8FB9\u754C\u5355\u6D4B\u5168\u90E8\u8865\u9F50' },
+        { roomId: 'tsdlc-issue', fromPeerId: 'claude:lead-01', fromName: '#71 \u4EA7\u54C1\u603B\u76D1', toPeerIds: ['*'], kind: 'broadcast', summary: '15:00 \u5F00\u59CB\u5C01\u7248\u9A8C\u6536\uFF0C\u5404\u7EBF\u540C\u6B65\u72B6\u6001' },
+      ];
+      const pick = choices[Math.floor(Math.random() * choices.length)];
+      handleThrowEvent({ ...pick, type: 'throw', id: 'demo-' + Date.now() + '-' + Math.random(), ts: Date.now() }, false);
+    }
+
+    // Physics & animation tick
+    function update(dt) {
+      if (followSelected && selectedKey) {
+        const sel = actorMap.get(selectedKey);
+        if (sel) { cam.targetX = sel.x; cam.targetY = sel.y; }
+      }
+      cam.x += (cam.targetX - cam.x) * Math.min(1, dt * 7);
+      cam.y += (cam.targetY - cam.y) * Math.min(1, dt * 7);
+      cam.zoom += (cam.targetZoom - cam.zoom) * Math.min(1, dt * 8);
+      zoomLabel.textContent = Math.round(cam.zoom * 100) + '%';
+
+      if (demoMode) {
+        demoTimer -= dt;
+        if (demoTimer <= 0) {
+          triggerDemoThrow();
+          demoTimer = 2.8 + Math.random() * 1.4;
+        }
+      }
+
+      for (const a of actorMap.values()) {
+        if (a.bubble) { a.bubble.ttl -= dt; if (a.bubble.ttl <= 0) a.bubble = null; }
+        if (a.hitFlash > 0) a.hitFlash = Math.max(0, a.hitFlash - dt * 1.8);
+
+        const z = a.zone;
+        if (a.state === 'busy' || a.state === 'super' || a.state === 'sleep' || a.state === 'offline') {
+          a.tx = a.homeX; a.ty = a.homeY;
+        } else if (a.state === 'idle' && z) {
+          a.wanderWait -= dt;
+          if (a.wanderWait <= 0) {
+            a.wanderWait = 2.5 + Math.random() * 3.5;
+            if (a.trust === 'external' && z.visitorArea) {
+              a.tx = z.x + z.visitorArea.x + 32 + Math.random() * Math.max(20, z.visitorArea.w - 64);
+              a.ty = z.y + z.visitorArea.y + 38 + Math.random() * Math.max(20, z.visitorArea.h - 56);
+            } else if (z.loungeArea) {
+              a.tx = z.x + z.loungeArea.x + 28 + Math.random() * Math.max(20, z.loungeArea.w - 56);
+              a.ty = z.y + z.loungeArea.y + 32 + Math.random() * Math.max(20, z.loungeArea.h - 56);
+            }
+          }
+        }
+
+        const dx = a.tx - a.x, dy = a.ty - a.y;
+        const dist = Math.hypot(dx, dy);
+        const speed = a.state === 'super' ? 175 : a.state === 'busy' ? 135 : 52;
+        if (dist > 2) {
+          const step = Math.min(dist, speed * dt);
+          a.x += (dx / dist) * step;
+          a.y += (dy / dist) * step;
+          a.facing = dx >= 0 ? 1 : -1;
+          a.walkPhase += dt * (a.state === 'idle' ? 7 : 13);
+          a.moving = true;
+        } else {
+          a.moving = false;
+          a.walkPhase += dt * (a.state === 'super' ? 22 : a.state === 'busy' ? 10 : 2.5);
+        }
+      }
+
+      for (let i = projectiles.length - 1; i >= 0; i--) {
+        const p = projectiles[i];
+        p.t += dt / p.duration;
+        p.ex = p.to.x; p.ey = p.to.y - 24;
+        const u = Math.min(1, p.t);
+        const px = p.sx + (p.ex - p.sx) * u;
+        const py = p.sy + (p.ey - p.sy) * u - Math.sin(u * Math.PI) * p.arc;
+        p.cx = px; p.cy = py;
+        p.trail.push({ x: px, y: py });
+        if (p.trail.length > 16) p.trail.shift();
+
+        if (p.t >= 1) {
+          const target = p.to;
+          if (target.state === 'sleep' || target.state === 'offline') {
+            target.mailboxCount = (target.mailboxCount || 0) + 1;
+            target.bubble = { text: '\uD83D\uDCEC \u5F39\u8FDB\u4FE1\u7B52(' + target.mailboxCount + ')', ttl: 2.8, kind: 'sleep' };
+            spawnParticles(target.x + 20, target.y - 8, '#f43f5e', 10);
+          } else {
+            target.hitFlash = 1.0;
+            spawnParticles(target.x, target.y - 26, p.kind === 'ask' ? '#38bdf8' : p.kind === 'dm' ? '#a855f7' : '#f59e0b', 14);
+            target.bubble = {
+              text: p.kind === 'ask' ? '\uD83D\uDCD6 \u53EA\u8BFB\u67E5\u8D44\u6599' : p.kind === 'dm' ? '\uD83D\uDD12 \u6536\u5230\u5BC6\u4FE1' : (target.state === 'super' ? '\uD83D\uDD25 \u63A5\u4F4F\uFF01\u5904\u7406\u4E2D' : '\u26A1 \u6536\u5230\uFF01'),
+              ttl: 2.2, kind: p.kind
+            };
+          }
+          projectiles.splice(i, 1);
+        }
+      }
+
+      for (let i = rings.length - 1; i >= 0; i--) {
+        const r = rings[i];
+        r.r += 320 * dt;
+        r.alpha = Math.max(0, 1 - r.r / r.maxR);
+        if (r.r >= r.maxR) rings.splice(i, 1);
+      }
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 120 * dt; pt.life -= dt;
+        if (pt.life <= 0) particles.splice(i, 1);
+      }
+    }
+
+    function rr(c, x, y, w, h, r) {
+      c.beginPath();
+      c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.quadraticCurveTo(x + w, y, x + w, y + r);
+      c.lineTo(x + w, y + h - r); c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      c.lineTo(x + r, y + h); c.quadraticCurveTo(x, y + h, x, y + h - r);
+      c.lineTo(x, y + r); c.quadraticCurveTo(x, y, x + r, y);
+      c.closePath();
+    }
+
+    function drawSatellites(pal, now) {
+      for (const s of satellites) {
+        // Glowing dashed bridge cable from satellite to room portal
+        ctx.save();
+        ctx.strokeStyle = s.paired ? '#38bdf8' : '#94a3b8';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 5]);
+        ctx.lineDashOffset = -(now * 0.03);
+        ctx.beginPath();
+        ctx.moveTo(s.x + s.w / 2, s.y + s.h);
+        ctx.quadraticCurveTo(s.x - 10, s.portalY - 40, s.portalX, s.portalY);
+        ctx.stroke();
+        ctx.restore();
+
+        // Satellite island card
+        ctx.fillStyle = pal.satFloor;
+        rr(ctx, s.x, s.y, s.w, s.h, 10);
+        ctx.fill();
+        ctx.strokeStyle = s.paired ? pal.satBorder : '#64748b';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = pal.text;
+        ctx.font = 'bold 11px ui-monospace, system-ui';
+        ctx.fillText(s.label, s.x + 10, s.y + 22, s.w - 20);
+        ctx.fillStyle = s.paired ? '#38bdf8' : '#94a3b8';
+        ctx.font = '11px system-ui';
+        ctx.fillText((s.paired ? '\u957F\u671F\u7ED1\u5B9A\u673A' : '\u5916\u90E8\u673A\u5668') + ' \xB7 ' + s.count + ' \u4F1A\u8BDD', s.x + 10, s.y + 40);
+      }
+    }
+
+    function drawZone(z, pal, now) {
+      ctx.fillStyle = mapTheme === 'dark' ? 'rgba(0,0,0,0.42)' : 'rgba(30,41,59,0.12)';
+      rr(ctx, z.x + 8, z.y + 10, z.w, z.h, 14); ctx.fill();
+
+      ctx.fillStyle = z.kind === 'plaza' ? pal.plazaFloor : pal.roomFloor;
+      rr(ctx, z.x, z.y, z.w, z.h, 14); ctx.fill();
+
+      ctx.save();
+      rr(ctx, z.x, z.y, z.w, z.h, 14); ctx.clip();
+      const tile = 32;
+      ctx.fillStyle = z.kind === 'plaza' ? 'rgba(255,255,255,0.03)' : pal.roomTile;
+      for (let gx = z.x; gx < z.x + z.w; gx += tile) {
+        for (let gy = z.y + 34; gy < z.y + z.h; gy += tile) {
+          if (((Math.floor((gx - z.x) / tile) + Math.floor((gy - z.y) / tile)) & 1) === 0) ctx.fillRect(gx, gy, tile, tile);
+        }
+      }
+
+      ctx.fillStyle = z.kind === 'plaza' ? pal.plazaBorder : pal.roomHeader;
+      ctx.fillRect(z.x, z.y, z.w, 34);
+      ctx.fillStyle = pal.roomHeaderText;
+      ctx.font = 'bold 13px ui-monospace, system-ui';
+      ctx.fillText(z.title, z.x + 14, z.y + 22);
+
+      if (z.visitorArea) {
+        const va = z.visitorArea;
+        ctx.fillStyle = pal.visitorFloor;
+        rr(ctx, z.x + va.x, z.y + va.y, va.w, va.h, 8); ctx.fill();
+        ctx.strokeStyle = pal.visitorLine; ctx.lineWidth = 2; ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = pal.visitorLine; ctx.font = 'bold 11px system-ui';
+        ctx.fillText('\uD83D\uDEE1\uFE0F \u5916\u90E8\u8BBF\u5BA2\u63A5\u5F85\u533A\uFF08\u53EA\u8BFB\u95EE\u8BE2\uFF09', z.x + va.x + 10, z.y + va.y + 18);
+      }
+
+      if (z.loungeArea && z.kind === 'room') {
+        const la = z.loungeArea;
+        ctx.fillStyle = mapTheme === 'dark' ? 'rgba(16,185,129,0.08)' : 'rgba(16,185,129,0.12)';
+        rr(ctx, z.x + la.x, z.y + la.y, la.w, la.h, 8); ctx.fill();
+        ctx.fillStyle = '#10b981'; ctx.font = 'bold 11px system-ui';
+        ctx.fillText('\u2615 \u4F11\u606F\u8336\u6C34\u533A', z.x + la.x + 10, z.y + la.y + 18);
+      }
+
+      if (z.portal) {
+        const px = z.x + z.portal.x, py = z.y + z.portal.y;
+        const pulse = 0.65 + Math.sin(now * 0.004) * 0.35;
+        ctx.fillStyle = 'rgba(56,189,248,' + (0.24 * pulse) + ')';
+        ctx.beginPath(); ctx.ellipse(px, py, 11, 24, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+      }
+
+      z.desks.forEach((d, idx) => {
+        const dx = z.x + d.x - 36, dy = z.y + d.y - 14;
+        let occupant = null;
+        for (const a of actorMap.values()) {
+          if (a.roomId === z.id && a.deskIdx === idx && !a.moving && (a.state === 'busy' || a.state === 'super')) {
+            occupant = a; break;
+          }
+        }
+        ctx.fillStyle = pal.deskTop; ctx.fillRect(dx, dy, 72, 22);
+        ctx.fillStyle = pal.deskSide; ctx.fillRect(dx, dy + 22, 72, 8);
+        ctx.fillStyle = '#0f172a'; ctx.fillRect(dx + 20, dy - 10, 32, 20);
+        ctx.fillStyle = occupant ? (occupant.state === 'super' ? pal.monitorHot : pal.monitorOn) : pal.monitorOff;
+        ctx.fillRect(dx + 23, dy - 7, 26, 14);
+        if (occupant) {
+          ctx.fillStyle = 'rgba(255,255,255,0.75)';
+          const off = Math.floor(now * (occupant.state === 'super' ? 0.018 : 0.006)) % 6;
+          for (let ln = 0; ln < 3; ln++) ctx.fillRect(dx + 25, dy - 5 + ln * 4, 8 + ((idx * 7 + ln * 5 + off) % 14), 2);
+          if (occupant.state === 'super') {
+            ctx.fillStyle = '#fef3c7'; ctx.fillRect(dx + 56, dy + 2, 12, 14);
+            ctx.fillStyle = '#fde68a'; ctx.fillRect(dx + 58, dy - 2, 12, 14);
+          }
+        }
+        ctx.fillStyle = '#334155'; ctx.fillRect(dx + 24, dy + 13, 24, 5);
+      });
+
+      ctx.restore();
+      ctx.strokeStyle = z.kind === 'plaza' ? pal.plazaBorder : pal.roomBorder;
+      ctx.lineWidth = z.kind === 'plaza' ? 2 : 3;
+      if (z.kind === 'plaza') ctx.setLineDash([8, 6]);
+      rr(ctx, z.x, z.y, z.w, z.h, 14); ctx.stroke(); ctx.setLineDash([]);
+    }
+
+    function drawAgent(a, pal, now) {
+      const col = AGENT_COLORS[a.engine] || AGENT_COLORS.unknown;
+      const x = Math.round(a.x), y = Math.round(a.y);
+      const isSelected = a.key === selectedKey;
+      const bob = a.moving ? Math.abs(Math.sin(a.walkPhase)) * 3.5 : (a.state === 'super' ? Math.sin(a.walkPhase) * 1.5 : 0);
+
+      ctx.save();
+      if (a.relayed) ctx.globalAlpha = 0.62;
+      if (a.state === 'offline') ctx.globalAlpha = 0.42;
+
+      if (a.state === 'super') {
+        ctx.strokeStyle = 'rgba(249,115,22,' + (0.55 + Math.sin(now * 0.01) * 0.35) + ')';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.ellipse(x, y + 6, 22 + Math.sin(now * 0.012) * 3, 10, 0, 0, Math.PI * 2); ctx.stroke();
+      }
+      if (a.trust === 'paired') {
+        ctx.strokeStyle = 'rgba(56,189,248,0.8)'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.ellipse(x, y + 7, 19, 8, 0, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+      }
+      if (isSelected) {
+        ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.ellipse(x, y + 7, 23, 11, 0, 0, Math.PI * 2); ctx.stroke();
+      }
+
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath(); ctx.ellipse(x, y + 7, 13, 5, 0, 0, Math.PI * 2); ctx.fill();
+
+      if (a.state === 'sleep') {
+        const mx = x + 20, my = y - 10;
+        ctx.fillStyle = '#64748b'; ctx.fillRect(mx + 4, my + 8, 3, 10);
+        ctx.fillStyle = '#e11d48'; ctx.fillRect(mx, my, 12, 9);
+        ctx.fillStyle = '#fecdd3'; ctx.fillRect(mx + 2, my + 2, 8, 2);
+        if ((a.mailboxCount || 0) > 0) {
+          ctx.fillStyle = '#f43f5e'; ctx.beginPath(); ctx.arc(mx + 12, my, 6, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
+          ctx.fillText(String(a.mailboxCount), mx + 12, my + 3); ctx.textAlign = 'left';
+        }
+      }
+
+      const legSwing = a.moving ? Math.sin(a.walkPhase) * 4 : 0;
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(x - 6, y - 2 + legSwing * 0.5, 4, 8);
+      ctx.fillRect(x + 2, y - 2 - legSwing * 0.5, 4, 8);
+
+      const by = Math.round(y - 18 - bob);
+      if (a.trust === 'external') {
+        ctx.fillStyle = '#334155'; ctx.fillRect(x - 10, by, 20, 17);
+        ctx.fillStyle = '#38bdf8'; ctx.fillRect(x - 6, by + 4, 12, 5);
+      } else {
+        ctx.fillStyle = col.body; ctx.fillRect(x - 9, by, 18, 16);
+        ctx.fillStyle = col.trim; ctx.fillRect(x - 5, by + 2, 10, 4);
+      }
+
+      const armShift = a.state === 'super' ? Math.sin(a.walkPhase * 1.6) * 4 : a.state === 'busy' ? Math.sin(a.walkPhase) * 2 : a.moving ? Math.sin(a.walkPhase) * 3 : 0;
+      ctx.fillStyle = col.body;
+      ctx.fillRect(x - 12, by + 2 + armShift, 4, 9);
+      ctx.fillRect(x + 8, by + 2 - armShift, 4, 9);
+      if (a.state === 'super' && !a.moving) {
+        ctx.fillStyle = 'rgba(251,146,60,0.45)';
+        ctx.fillRect(x - 14, by - 1 - armShift, 4, 8);
+        ctx.fillRect(x + 10, by - 1 + armShift, 4, 8);
+      }
+      if (a.state === 'idle' && !a.moving && a.trust !== 'external') {
+        ctx.fillStyle = '#fff'; ctx.fillRect(x + 11, by + 5, 6, 6);
+        ctx.fillStyle = '#78350f'; ctx.fillRect(x + 12, by + 5, 4, 2);
+      }
+
+      const hy = a.state === 'sleep' ? by - 9 : by - 14;
+      if (a.engine === 'unknown') {
+        ctx.fillStyle = '#d6b384'; ctx.fillRect(x - 10, hy, 20, 16);
+        ctx.strokeStyle = '#855e32'; ctx.lineWidth = 1.5; ctx.strokeRect(x - 10, hy, 20, 16);
+        ctx.fillStyle = '#1e293b'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center';
+        ctx.fillText('?', x, hy + 12); ctx.textAlign = 'left';
+      } else {
+        ctx.fillStyle = '#fde6c4'; ctx.fillRect(x - 8, hy, 16, 14);
+        ctx.fillStyle = a.trust === 'external' ? '#1e293b' : col.hair;
+        ctx.fillRect(x - 9, hy - 2, 18, 5);
+        if (a.trust === 'external') { ctx.fillRect(x - 10, hy, 3, 12); ctx.fillRect(x + 7, hy, 3, 12); }
+        ctx.fillStyle = '#0f172a';
+        const ex = a.facing > 0 ? 1 : -1;
+        if (a.state === 'sleep' || a.state === 'offline') {
+          ctx.fillRect(x - 5, hy + 8, 4, 1.5); ctx.fillRect(x + 1, hy + 8, 4, 1.5);
+        } else {
+          ctx.fillRect(x - 4 + ex, hy + 6, 2.5, 3); ctx.fillRect(x + 2 + ex, hy + 6, 2.5, 3);
+        }
+      }
+
+      if (a.prop === 'crown') {
+        ctx.fillStyle = '#facc15'; ctx.fillRect(x - 6, hy - 7, 12, 5);
+        ctx.fillRect(x - 6, hy - 10, 3, 3); ctx.fillRect(x - 1.5, hy - 11, 3, 4); ctx.fillRect(x + 3, hy - 10, 3, 3);
+      } else if (a.prop === 'beret') {
+        ctx.fillStyle = '#ec4899'; ctx.fillRect(x - 10, hy - 6, 18, 5); ctx.fillRect(x - 4, hy - 8, 6, 2);
+      } else if (a.prop === 'headset') {
+        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, hy + 4, 10, Math.PI, 0); ctx.stroke();
+        ctx.fillStyle = '#0284c7'; ctx.fillRect(x - 11, hy + 3, 3, 6); ctx.fillRect(x + 8, hy + 3, 3, 6);
+      } else if (a.prop === 'helmet') {
+        ctx.fillStyle = '#f59e0b'; ctx.fillRect(x - 9, hy - 5, 18, 6); ctx.fillRect(x - 11, hy, 22, 2);
+      } else if (a.prop === 'magnifier') {
+        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.5; ctx.strokeRect(x - 6, hy + 4, 5, 4); ctx.strokeRect(x + 1, hy + 4, 5, 4);
+      }
+
+      if (a.state === 'super') {
+        const fy = hy - 16 - Math.abs(Math.sin(now * 0.012)) * 4;
+        ctx.font = '13px system-ui'; ctx.textAlign = 'center';
+        ctx.fillText('\uD83D\uDD25', x - 8, fy); ctx.fillText('\uD83D\uDCA6', x + 9, fy + 2); ctx.textAlign = 'left';
+      } else if (a.state === 'sleep') {
+        const zOff = (now * 0.025) % 18;
+        ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 11px monospace';
+        ctx.fillText('Z', x + 8, hy - 4 - zOff * 0.6);
+        ctx.font = 'bold 9px monospace'; ctx.fillText('z', x + 15, hy - 11 - zOff * 0.8);
+      } else if (a.relayed) {
+        ctx.font = '11px system-ui'; ctx.textAlign = 'center'; ctx.fillText('\uD83D\uDCE1', x, hy - 12); ctx.textAlign = 'left';
+      }
+
+      ctx.restore();
+
+      // Crisp Nameplate (always full alpha)
+      const dot = a.state === 'super' ? '\uD83D\uDD25' : a.state === 'busy' ? '\uD83D\uDFE1' : a.state === 'sleep' ? '\uD83D\uDCA4' : a.state === 'offline' ? '\u26AB' : '\uD83D\uDFE2';
+      const label = dot + ' ' + a.name + (a.trust === 'paired' && a.machine ? ' \uD83D\uDD17' : '');
+      ctx.font = 'bold 11px system-ui';
+      const pw = Math.min(180, ctx.measureText(label).width + 12);
+      ctx.fillStyle = pal.pillBg;
+      rr(ctx, x - pw / 2, y + 11, pw, 18, 6); ctx.fill();
+      ctx.strokeStyle = isSelected ? '#facc15' : (a.state === 'super' ? '#f97316' : a.state === 'sleep' ? '#f43f5e' : pal.pillBorder);
+      ctx.lineWidth = isSelected ? 1.5 : 1; ctx.stroke();
+      ctx.fillStyle = pal.text; ctx.textAlign = 'center';
+      ctx.fillText(label, x, y + 24, pw - 8); ctx.textAlign = 'left';
+
+      if (a.bubble) {
+        ctx.font = '11px system-ui';
+        const bw = Math.min(200, ctx.measureText(a.bubble.text).width + 16);
+        const bx = x - bw / 2, bby = hy - 38;
+        ctx.fillStyle = mapTheme === 'dark' ? 'rgba(15,23,42,0.95)' : 'rgba(255,255,255,0.96)';
+        rr(ctx, bx, bby, bw, 22, 7); ctx.fill();
+        ctx.strokeStyle = a.bubble.kind === 'ask' ? '#38bdf8' : a.bubble.kind === 'dm' ? '#a855f7' : a.bubble.kind === 'sleep' ? '#f43f5e' : '#f59e0b';
+        ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = pal.text; ctx.textAlign = 'center';
+        ctx.fillText(a.bubble.text, x, bby + 15, bw - 10); ctx.textAlign = 'left';
+      }
+    }
+
+    function drawProjectiles() {
+      for (const p of projectiles) {
+        const color = p.kind === 'ask' ? '#38bdf8' : p.kind === 'dm' ? '#a855f7' : '#f59e0b';
+        if (p.trail.length > 1) {
+          ctx.beginPath(); ctx.moveTo(p.trail[0].x, p.trail[0].y);
+          for (let i = 1; i < p.trail.length; i++) ctx.lineTo(p.trail[i].x, p.trail[i].y);
+          ctx.strokeStyle = color; ctx.lineWidth = p.kind === 'dm' ? 2 : 3;
+          if (p.kind === 'dm') ctx.setLineDash([5, 4]);
+          ctx.stroke(); ctx.setLineDash([]);
+        }
+        const px = p.cx ?? p.sx, py = p.cy ?? p.sy;
+        ctx.save(); ctx.translate(px, py);
+        if (p.kind === 'task') {
+          ctx.rotate(Math.atan2(p.ey - p.sy, p.ex - p.sx));
+          ctx.fillStyle = '#fef3c7'; ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(-9, -7); ctx.lineTo(-5, 0); ctx.lineTo(-9, 7); ctx.closePath();
+          ctx.fill(); ctx.stroke();
+        } else {
+          ctx.fillStyle = color; ctx.beginPath(); ctx.arc(0, 0, 10, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'center';
+          ctx.fillText(p.kind === 'ask' ? '?' : '\uD83D\uDD12', 0, 4);
+        }
+        ctx.restore();
+      }
+    }
+
+    function worldBounds() {
+      if (zones.length === 0) return { minX: -500, maxX: 500, minY: -350, maxY: 350 };
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const z of zones) {
+        minX = Math.min(minX, z.x - 60); maxX = Math.max(maxX, z.x + z.w + 60);
+        minY = Math.min(minY, z.y - 110); maxY = Math.max(maxY, z.y + z.h + 60);
+      }
+      return { minX, maxX, minY, maxY };
+    }
+
+    function drawMinimap(pal) {
+      const mw = mini.width, mh = mini.height;
+      mctx.clearRect(0, 0, mw, mh);
+      mctx.fillStyle = pal.bg; mctx.fillRect(0, 0, mw, mh);
+      const b = worldBounds();
+      const sx = mw / Math.max(1, b.maxX - b.minX), sy = mh / Math.max(1, b.maxY - b.minY);
+      const mx = wx => (wx - b.minX) * sx, my = wy => (wy - b.minY) * sy;
+      for (const z of zones) {
+        mctx.fillStyle = z.kind === 'plaza' ? pal.plazaFloor : pal.roomFloor;
+        mctx.strokeStyle = z.kind === 'plaza' ? pal.plazaBorder : pal.roomBorder;
+        mctx.fillRect(mx(z.x), my(z.y), z.w * sx, z.h * sy);
+        mctx.strokeRect(mx(z.x), my(z.y), z.w * sx, z.h * sy);
+      }
+      for (const a of actorMap.values()) {
+        mctx.fillStyle = a.state === 'super' ? '#f97316' : a.state === 'sleep' ? '#f43f5e' : (AGENT_COLORS[a.engine]?.body || '#94a3b8');
+        mctx.fillRect(mx(a.x) - 2, my(a.y) - 2, 4, 4);
+      }
+      const vw = canvas.width / cam.zoom, vh = canvas.height / cam.zoom;
+      mctx.strokeStyle = '#facc15'; mctx.lineWidth = 1.5;
+      mctx.strokeRect(mx(cam.x - vw / 2), my(cam.y - vh / 2), vw * sx, vh * sy);
+    }
+
+    function draw(now) {
+      const pal = PALETTES[mapTheme];
+      ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.save();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.scale(cam.zoom, cam.zoom);
+      ctx.translate(-cam.x, -cam.y);
+
+      const step = 64;
+      const left = cam.x - canvas.width / (2 * cam.zoom) - step;
+      const right = cam.x + canvas.width / (2 * cam.zoom) + step;
+      const top = cam.y - canvas.height / (2 * cam.zoom) - step;
+      const bottom = cam.y + canvas.height / (2 * cam.zoom) + step;
+      ctx.strokeStyle = pal.grid; ctx.lineWidth = 1; ctx.beginPath();
+      for (let gx = Math.floor(left / step) * step; gx < right; gx += step) { ctx.moveTo(gx, top); ctx.lineTo(gx, bottom); }
+      for (let gy = Math.floor(top / step) * step; gy < bottom; gy += step) { ctx.moveTo(left, gy); ctx.lineTo(right, gy); }
+      ctx.stroke();
+
+      drawSatellites(pal, now);
+      for (const z of zones) drawZone(z, pal, now);
+      for (const r of rings) {
+        ctx.strokeStyle = 'rgba(16,185,129,' + r.alpha + ')'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2); ctx.stroke();
+      }
+
+      const sorted = [...actorMap.values()].sort((a, b) => a.y - b.y);
+      for (const a of sorted) drawAgent(a, pal, now);
+      drawProjectiles();
+      for (const pt of particles) {
+        ctx.globalAlpha = Math.max(0, pt.life / 0.85);
+        ctx.fillStyle = pt.color; ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
+      }
+      ctx.globalAlpha = 1;
+      ctx.restore();
+      drawMinimap(pal);
+    }
+
+    function focusAll() {
+      followSelected = false;
+      const b = worldBounds();
+      cam.targetX = (b.minX + b.maxX) / 2;
+      cam.targetY = (b.minY + b.maxY) / 2;
+      const zx = (canvas.width - 40) / Math.max(300, b.maxX - b.minX);
+      const zy = (canvas.height - 40) / Math.max(300, b.maxY - b.minY);
+      cam.targetZoom = Math.max(0.42, Math.min(1.15, Math.min(zx, zy)));
+    }
+
+    function focusZone(id, zoom = 0.95) {
+      followSelected = false;
+      const z = zones.find(x => x.id === id);
+      if (!z) return;
+      cam.targetX = z.x + z.w / 2; cam.targetY = z.y + z.h / 2; cam.targetZoom = zoom;
+    }
+
+    function resize() {
+      const rect = stageWrap.getBoundingClientRect();
+      canvas.width = Math.max(300, Math.floor(rect.width));
+      canvas.height = Math.max(240, Math.floor(rect.height));
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    canvas.addEventListener('mousedown', (e) => {
+      dragging = true; dragMoved = false;
+      dragStart = { x: e.clientX, y: e.clientY, cx: cam.targetX, cy: cam.targetY };
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
+      if (Math.hypot(dx, dy) > 4) { dragMoved = true; followSelected = false; }
+      cam.targetX = dragStart.cx - dx / cam.zoom;
+      cam.targetY = dragStart.cy - dy / cam.zoom;
+    });
+    window.addEventListener('mouseup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      if (!dragMoved) {
+        const rect = canvas.getBoundingClientRect();
+        const wx = (e.clientX - rect.left - canvas.width / 2) / cam.zoom + cam.x;
+        const wy = (e.clientY - rect.top - canvas.height / 2) / cam.zoom + cam.y;
+        for (const a of actorMap.values()) {
+          if (Math.hypot(a.x - wx, (a.y - 14) - wy) < 26) {
+            selectedKey = a.key; renderInspector(); break;
+          }
+        }
+      }
+    });
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      cam.targetZoom = Math.max(0.35, Math.min(2.2, cam.targetZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+    }, { passive: false });
+
+    mini.addEventListener('click', (e) => {
+      const rect = mini.getBoundingClientRect();
+      const b = worldBounds();
+      followSelected = false;
+      cam.targetX = b.minX + ((e.clientX - rect.left) / mini.width) * (b.maxX - b.minX);
+      cam.targetY = b.minY + ((e.clientY - rect.top) / mini.height) * (b.maxY - b.minY);
+    });
+
+    document.getElementById('btnFocusAll').onclick = focusAll;
+    document.getElementById('btnFocusPlaza').onclick = () => focusZone('plaza', 0.95);
+    document.getElementById('btnZoomIn').onclick = () => { cam.targetZoom = Math.min(2.2, cam.targetZoom * 1.18); };
+    document.getElementById('btnZoomOut').onclick = () => { cam.targetZoom = Math.max(0.35, cam.targetZoom * 0.85); };
+    document.getElementById('btnTheme').onclick = () => {
+      mapTheme = mapTheme === 'dark' ? 'warm' : 'dark';
+      document.body.classList.toggle('warm', mapTheme === 'warm');
+    };
+    btnFollow.onclick = () => { followSelected = !followSelected; renderInspector(); };
+    btnDemoThrow.onclick = triggerDemoThrow;
+    btnMode.onclick = () => {
+      demoMode = !demoMode;
+      actorMap.clear(); seenThrowIds.clear(); projectiles.length = 0; initialFramed = false;
+      btnMode.textContent = demoMode ? '\uD83C\uDFAE \u6F14\u793A\u6A21\u5F0F' : '\uD83D\uDCE1 \u5B9E\u65F6\u672C\u673A';
+      btnDemoThrow.style.display = demoMode ? 'inline-block' : 'none';
+      if (demoMode) {
+        if (evtSource) { evtSource.close(); evtSource = null; }
+        connDot.classList.remove('offline');
+        connLabel.textContent = '\u6F14\u793A\u6A21\u5F0F\uFF08\u5047\u6570\u636E\uFF09';
+        loadDemoSnapshot();
+        demoTimer = 0.8;
+      } else {
+        connectLive();
+      }
+    };
+
+    let last = performance.now();
+    function tick(now) {
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      update(dt);
+      draw(now);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+    connectLive();
+  })();
+  </script>
+</body>
+</html>`;
+}
+
 // src/p2p/p2p-gateway.ts
 var exports_p2p_gateway = {};
 __export(exports_p2p_gateway, {
@@ -8448,23 +9986,23 @@ __export(exports_p2p_gateway, {
   writeSessionToken: () => writeSessionToken
 });
 import { createHash as createHash6, randomBytes as randomBytes4 } from "crypto";
-import { chmodSync as chmodSync8, existsSync as existsSync17, mkdirSync as mkdirSync12, openSync as openSync6, readdirSync as readdirSync5, readFileSync as readFileSync11, readSync, rmSync as rmSync6, statSync as statSync5, closeSync as closeSync5 } from "fs";
-import { homedir as homedir7 } from "os";
-import { dirname as dirname4, join as join18 } from "path";
-import { Database as Database2 } from "bun:sqlite";
+import { chmodSync as chmodSync8, existsSync as existsSync18, mkdirSync as mkdirSync12, openSync as openSync7, readdirSync as readdirSync6, readFileSync as readFileSync12, readSync as readSync2, rmSync as rmSync6, statSync as statSync6, closeSync as closeSync6 } from "fs";
+import { homedir as homedir8 } from "os";
+import { dirname as dirname4, join as join19 } from "path";
+import { Database as Database3 } from "bun:sqlite";
 function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()) {
-  return join18(runtimeRoot, "session-tokens");
+  return join19(runtimeRoot, "session-tokens");
 }
 function sessionTokenFilePath(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const hash = createHash6("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join18(sessionTokensDir(runtimeRoot), `${hash}.json`);
+  return join19(sessionTokensDir(runtimeRoot), `${hash}.json`);
 }
 function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
   try {
-    if (!existsSync17(file))
+    if (!existsSync18(file))
       return null;
-    const raw = JSON.parse(readFileSync11(file, "utf-8"));
+    const raw = JSON.parse(readFileSync12(file, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.token !== "string" || !raw.token)
       return null;
     return raw.token;
@@ -8526,6 +10064,14 @@ class P2PGatewayServer {
   codexQueueSender;
   sessionIdleTtlMs;
   reapIntervalMs;
+  uiSseListeners = new Set;
+  uiSseCloseFns = new Set;
+  uiRecentThrows = [];
+  uiSeenThrowIds = new Map;
+  peerMsgTimestamps = new Map;
+  uiSnapshotPushTimer = null;
+  cachedSoloSessions = [];
+  lastSoloScanAt = 0;
   constructor(opts = {}) {
     this.opts = opts;
     this.log = opts.log ?? ((m) => console.error(`[${new Date().toISOString()}] [abg-p2p-gateway] ${m}`));
@@ -8543,13 +10089,14 @@ class P2PGatewayServer {
       handshakeTimeoutMs: opts.handshakeTimeoutMs,
       maxAuthFailsPerIp: opts.maxAuthFailsPerIp,
       throttleLoopback: opts.throttleLoopback,
+      httpHandler: (req, remoteIp) => this.handlePublicHttpRequest(req, remoteIp),
       log: this.log
     });
     const selfScript = process.argv[1] ?? "";
-    const wrapperSibling = selfScript ? join18(dirname4(selfScript), "run-with-bun.mjs") : "";
+    const wrapperSibling = selfScript ? join19(dirname4(selfScript), "run-with-bun.mjs") : "";
     const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
-    const hasGlobalAbg = pathDirs.some((dir) => existsSync17(join18(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
-    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync17(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
+    const hasGlobalAbg = pathDirs.some((dir) => existsSync18(join19(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
+    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync18(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
   }
   get lanPort() {
     return this.router.port;
@@ -8681,6 +10228,17 @@ class P2PGatewayServer {
       clearInterval(this.activityPollTimer);
       this.activityPollTimer = null;
     }
+    if (this.uiSnapshotPushTimer) {
+      clearInterval(this.uiSnapshotPushTimer);
+      this.uiSnapshotPushTimer = null;
+    }
+    for (const closeUi of [...this.uiSseCloseFns]) {
+      try {
+        closeUi();
+      } catch {}
+    }
+    this.uiSseCloseFns.clear();
+    this.uiSseListeners.clear();
     const allSessions = [...this.sessions.values()];
     for (const s of allSessions) {
       if (s.agyFlushTimer) {
@@ -8813,7 +10371,31 @@ class P2PGatewayServer {
       streamCloseFns: new Set,
       lastActivityAt: Date.now()
     };
+    node.on("messageSent", (ev) => {
+      this.recordUiThrow({
+        id: ev.messageId,
+        roomId: ev.roomId,
+        fromPeerId: ev.originPeerId,
+        fromName: ev.originName,
+        fromAgentType: ev.originAgentType,
+        toPeerIds: ev.dmTo ? [ev.dmTo] : ev.mentions.length > 0 ? ev.mentions : ["*"],
+        kind: ev.dmTo ? "dm" : ev.mentions.length === 0 || ev.mentions.includes("*") ? "broadcast" : "task",
+        summary: ev.dmTo ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : sanitizeInline(ev.text, 72),
+        ts: ev.ts
+      });
+    });
     node.on("message", (ev) => {
+      this.recordUiThrow({
+        id: ev.item.messageId,
+        roomId: ev.item.roomId,
+        fromPeerId: ev.item.originPeerId,
+        fromName: ev.item.originName,
+        fromAgentType: ev.item.originAgentType,
+        toPeerIds: ev.item.dmTo ? [ev.item.dmTo] : ev.item.mentions && ev.item.mentions.length > 0 ? ev.item.mentions : ["*"],
+        kind: ev.item.dmTo ? "dm" : ev.externalAsk ? "ask" : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*") ? "broadcast" : "task",
+        summary: ev.item.dmTo ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : sanitizeInline(ev.item.text, 72),
+        ts: ev.item.ts
+      });
       if (!ev.shouldWake)
         return;
       if (hosted.waiters.size > 0) {
@@ -9110,10 +10692,10 @@ class P2PGatewayServer {
     if (!sess.node.active || !threadId)
       return;
     try {
-      const codexHome = process.env.CODEX_HOME?.trim() || join18(homedir7(), ".codex");
-      if (!existsSync17(codexHome))
+      const codexHome = process.env.CODEX_HOME?.trim() || join19(homedir8(), ".codex");
+      if (!existsSync18(codexHome))
         return;
-      const files = readdirSync5(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
+      const files = readdirSync6(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
         const na = Number.parseInt(a.slice(6, -7), 10) || 0;
         const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
         return nb - na;
@@ -9122,7 +10704,7 @@ class P2PGatewayServer {
       for (const f of files) {
         let db = null;
         try {
-          db = new Database2(join18(codexHome, f), { readonly: true });
+          db = new Database3(join19(codexHome, f), { readonly: true });
           row = db.query("SELECT title, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1").get(threadId) ?? null;
           if (row)
             break;
@@ -9136,15 +10718,15 @@ class P2PGatewayServer {
         return;
       let state = "idle";
       let summary = typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined;
-      if (row.rollout_path && existsSync17(row.rollout_path)) {
-        const st = statSync5(row.rollout_path);
+      if (row.rollout_path && existsSync18(row.rollout_path)) {
+        const st = statSync6(row.rollout_path);
         const tailBytes = Math.min(st.size, 8192);
         const buf = Buffer.alloc(tailBytes);
-        const fd = openSync6(row.rollout_path, "r");
+        const fd = openSync7(row.rollout_path, "r");
         try {
-          readSync(fd, buf, 0, tailBytes, Math.max(0, st.size - tailBytes));
+          readSync2(fd, buf, 0, tailBytes, Math.max(0, st.size - tailBytes));
         } finally {
-          closeSync5(fd);
+          closeSync6(fd);
         }
         const lines = buf.toString("utf-8").trim().split(`
 `).slice(-8);
@@ -9326,6 +10908,295 @@ ${replyHint}` : batch.join(`
         this.scheduleAgyFlush(sess);
       }
     }
+  }
+  recordPeerMsgActivity(peerId, now) {
+    const cutoff = now - 60000;
+    const arr = (this.peerMsgTimestamps.get(peerId) ?? []).filter((t) => t >= cutoff);
+    arr.push(now);
+    this.peerMsgTimestamps.set(peerId, arr.slice(-20));
+  }
+  getPeerRecentMsgCount(peerId, now = Date.now()) {
+    const arr = this.peerMsgTimestamps.get(peerId);
+    if (!arr || arr.length === 0)
+      return 0;
+    const cutoff = now - 60000;
+    const fresh = arr.filter((t) => t >= cutoff);
+    if (fresh.length === 0) {
+      this.peerMsgTimestamps.delete(peerId);
+      return 0;
+    }
+    this.peerMsgTimestamps.set(peerId, fresh);
+    return fresh.length;
+  }
+  recordUiThrow(params) {
+    const now = Date.now();
+    const dedupKey = `${params.roomId}\x00${params.id}`;
+    if (this.uiSeenThrowIds.has(dedupKey))
+      return;
+    this.uiSeenThrowIds.set(dedupKey, now);
+    if (this.uiSeenThrowIds.size > 400) {
+      const oldest = this.uiSeenThrowIds.keys().next().value;
+      if (oldest)
+        this.uiSeenThrowIds.delete(oldest);
+    }
+    this.recordPeerMsgActivity(params.fromPeerId, now);
+    for (const tid of params.toPeerIds) {
+      if (tid !== "*")
+        this.recordPeerMsgActivity(tid, now);
+    }
+    const ev = { type: "throw", ...params };
+    this.uiRecentThrows.push(ev);
+    if (this.uiRecentThrows.length > 40)
+      this.uiRecentThrows.shift();
+    for (const fn of [...this.uiSseListeners]) {
+      try {
+        fn("throw", ev);
+      } catch {
+        this.uiSseListeners.delete(fn);
+      }
+    }
+  }
+  ensureUiSnapshotTimer() {
+    if (this.uiSnapshotPushTimer || this.uiSseListeners.size === 0 || this.shuttingDown)
+      return;
+    this.uiSnapshotPushTimer = setInterval(() => {
+      if (this.uiSseListeners.size === 0 || this.shuttingDown) {
+        if (this.uiSnapshotPushTimer) {
+          clearInterval(this.uiSnapshotPushTimer);
+          this.uiSnapshotPushTimer = null;
+        }
+        return;
+      }
+      this.buildUiWorldSnapshot(false).then((snap) => {
+        for (const fn of [...this.uiSseListeners]) {
+          try {
+            fn("snapshot", snap);
+          } catch {
+            this.uiSseListeners.delete(fn);
+          }
+        }
+      }).catch(() => {});
+    }, 3000);
+    this.uiSnapshotPushTimer.unref?.();
+  }
+  async buildUiWorldSnapshot(forceSoloScan = false) {
+    const now = Date.now();
+    const roomMap = new Map;
+    const hostedSessionKeys = new Set;
+    const activeRoomPeerIds = new Set;
+    const backlogByPeer = new Map;
+    for (const sess of this.sessions.values()) {
+      if (!sess.node.active || !sess.node.currentRoomId)
+        continue;
+      hostedSessionKeys.add(sess.sessionKey);
+      const selfPid = sess.node.currentPeerId;
+      if (selfPid) {
+        activeRoomPeerIds.add(selfPid);
+        if (sess.pendingBacklog.length > 0) {
+          backlogByPeer.set(selfPid, sess.pendingBacklog.length);
+        }
+      }
+      const st = sess.node.getStatus();
+      const rid = st.roomId;
+      let bucket = roomMap.get(rid);
+      if (!bucket) {
+        bucket = { locked: st.locked, peers: new Map };
+        roomMap.set(rid, bucket);
+      }
+      for (const p of st.peers) {
+        activeRoomPeerIds.add(p.peerId);
+        const existing = bucket.peers.get(p.peerId);
+        const remoteHost = p.local ? undefined : extractRemoteHostHint(p.endpoints);
+        const candidate = {
+          peerId: p.peerId,
+          displayName: p.displayName,
+          agentType: p.agentType,
+          ...typeof p.joinNumber === "number" ? { joinNumber: p.joinNumber } : {},
+          ...p.role ? { role: p.role } : {},
+          ...p.isLeader ? { isLeader: true } : {},
+          ...p.modeTag ? { modeTag: p.modeTag } : {},
+          connected: Boolean(p.connected),
+          reconnecting: Boolean(p.reconnecting),
+          offline: Boolean(p.offline),
+          local: Boolean(p.local),
+          ...p.pairedMachine ? { pairedMachine: true } : {},
+          ...p.pairedMachineLabel ? { pairedMachineLabel: p.pairedMachineLabel } : {},
+          ...remoteHost ? { remoteHost } : {},
+          ...typeof p.trustRemainingMs === "number" ? { trustRemainingMs: p.trustRemainingMs } : {},
+          trusted: Boolean(p.trusted),
+          ...p.windowOpen !== undefined ? { windowOpen: p.windowOpen } : {},
+          ...p.activity ? { activity: p.activity } : {},
+          recentMsgCount: this.getPeerRecentMsgCount(p.peerId, now),
+          ...backlogByPeer.has(p.peerId) ? { backlogCount: backlogByPeer.get(p.peerId) } : {}
+        };
+        if (!existing) {
+          bucket.peers.set(p.peerId, candidate);
+        } else {
+          bucket.peers.set(p.peerId, {
+            ...existing,
+            ...candidate,
+            connected: existing.connected || candidate.connected,
+            offline: existing.offline && candidate.offline,
+            local: existing.local || candidate.local,
+            trusted: existing.trusted || candidate.trusted,
+            windowOpen: existing.windowOpen === false || candidate.windowOpen === false ? false : candidate.windowOpen ?? existing.windowOpen,
+            activity: candidate.activity && existing.activity ? candidate.activity.updatedAt >= existing.activity.updatedAt ? candidate.activity : existing.activity : candidate.activity ?? existing.activity,
+            backlogCount: Math.max(existing.backlogCount ?? 0, candidate.backlogCount ?? 0) || undefined
+          });
+        }
+      }
+    }
+    for (const reg of this.proxyRoutes.values()) {
+      if (reg.ownerPid > 0 && !this.isExternalPidAlive(reg.ownerPid))
+        continue;
+      activeRoomPeerIds.add(reg.peerId);
+      let bucket = roomMap.get(reg.roomId);
+      if (!bucket) {
+        bucket = { locked: reg.locked, peers: new Map };
+        roomMap.set(reg.roomId, bucket);
+      }
+      if (!bucket.peers.has(reg.peerId)) {
+        bucket.peers.set(reg.peerId, {
+          peerId: reg.peerId,
+          displayName: reg.peerId,
+          agentType: reg.agentType,
+          connected: true,
+          reconnecting: false,
+          offline: false,
+          local: true,
+          trusted: true,
+          windowOpen: true,
+          recentMsgCount: this.getPeerRecentMsgCount(reg.peerId, now)
+        });
+      }
+    }
+    if (forceSoloScan || now - this.lastSoloScanAt >= 5000) {
+      this.lastSoloScanAt = now;
+      this.cachedSoloSessions = await scanLocalSoloSessions({
+        runtimeRoot: this.runtimeRoot,
+        hostedSessionKeys,
+        activeRoomPeerIds,
+        latestAgyLsEndpoint: this.latestAgyLsEndpoint
+      }).catch(() => this.cachedSoloSessions);
+    }
+    const rooms = [...roomMap.entries()].map(([roomId, b]) => {
+      const peers = [...b.peers.values()].sort((a, c) => (a.joinNumber ?? 9999) - (c.joinNumber ?? 9999));
+      return {
+        roomId,
+        locked: b.locked,
+        peerCount: peers.length,
+        peers
+      };
+    });
+    return {
+      ts: now,
+      lanPort: this.router.port,
+      rooms,
+      solos: this.cachedSoloSessions,
+      recentThrows: [...this.uiRecentThrows]
+    };
+  }
+  async handlePublicHttpRequest(req, remoteIp) {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/health") {
+      return new Response("AgentBridge P2P Gateway", { status: 200 });
+    }
+    if (!url.pathname.startsWith("/ui")) {
+      return null;
+    }
+    if (!isLoopbackRemoteIp(remoteIp)) {
+      return new Response("Forbidden: AgentBridge UI is localhost-only (127.0.0.1)", { status: 403 });
+    }
+    if (req.method === "GET" && (url.pathname === "/ui" || url.pathname === "/ui/")) {
+      return new Response(renderGatewayUiHtml(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff"
+        }
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/ui/state") {
+      await this.phase1ReadyPromise;
+      const snapshot = await this.buildUiWorldSnapshot(true);
+      return Response.json(snapshot, {
+        headers: { "Cache-Control": "no-store" }
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/ui/events") {
+      await this.phase1ReadyPromise;
+      if (this.uiSseListeners.size >= 8) {
+        return new Response("Too many UI subscribers (max 8)", { status: 429 });
+      }
+      const encoder = new TextEncoder;
+      const initialSnap = await this.buildUiWorldSnapshot(true);
+      let listenerRef = null;
+      let closeRef = null;
+      let pingTimer = null;
+      const self = this;
+      const stream = new ReadableStream({
+        start(controller) {
+          const sendEvent = (event, data) => {
+            try {
+              controller.enqueue(encoder.encode(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`));
+            } catch {
+              cleanup();
+            }
+          };
+          const cleanup = () => {
+            if (pingTimer) {
+              clearInterval(pingTimer);
+              pingTimer = null;
+            }
+            if (listenerRef) {
+              self.uiSseListeners.delete(listenerRef);
+              listenerRef = null;
+            }
+            if (closeRef) {
+              self.uiSseCloseFns.delete(closeRef);
+              closeRef = null;
+            }
+            try {
+              controller.close();
+            } catch {}
+          };
+          listenerRef = sendEvent;
+          closeRef = cleanup;
+          self.uiSseListeners.add(sendEvent);
+          self.uiSseCloseFns.add(cleanup);
+          self.ensureUiSnapshotTimer();
+          sendEvent("snapshot", initialSnap);
+          pingTimer = setInterval(() => {
+            try {
+              controller.enqueue(encoder.encode(`: keepalive
+
+`));
+            } catch {
+              cleanup();
+            }
+          }, 20000);
+          pingTimer.unref?.();
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          if (closeRef)
+            closeRef();
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-store",
+          Connection: "keep-alive"
+        }
+      });
+    }
+    return new Response("Not Found", { status: 404 });
   }
   async handleControlRequest(req) {
     const url = new URL(req.url);
@@ -10136,14 +12007,16 @@ var init_p2p_gateway = __esm(() => {
   init_room_history();
   init_session_policy();
   init_mode_grant();
+  init_protocol();
+  init_ui_state();
   DEFAULT_SESSION_IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 });
 
 // src/p2p/session-naming.ts
-import { execFileSync as execFileSync7 } from "child_process";
-import { existsSync as existsSync18, readdirSync as readdirSync6, readFileSync as readFileSync12, statSync as statSync6 } from "fs";
-import { homedir as homedir8 } from "os";
-import { basename as basename2, join as join19 } from "path";
+import { execFileSync as execFileSync8 } from "child_process";
+import { existsSync as existsSync19, readdirSync as readdirSync7, readFileSync as readFileSync13, statSync as statSync7 } from "fs";
+import { homedir as homedir9 } from "os";
+import { basename as basename3, join as join20 } from "path";
 function compactSlug(raw, maxLen = 18) {
   const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
   if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
@@ -10154,14 +12027,14 @@ function compactSlug(raw, maxLen = 18) {
   return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
 }
 function projectNameFromCwd(cwd) {
-  const base = basename2(cwd || process.cwd()).trim();
+  const base = basename3(cwd || process.cwd()).trim();
   if (!base || base === "/" || base === "." || base === "Users")
     return "";
   return compactSlug(base, 20);
 }
 function readGitBranch(cwd) {
   try {
-    const out = execFileSync7("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+    const out = execFileSync8("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
       cwd,
       encoding: "utf-8",
       timeout: 500,
@@ -10178,12 +12051,12 @@ function readGitBranch(cwd) {
 function readCodexThreadTitle(threadId, env = process.env) {
   if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
     return "";
-  const codexHome = env.CODEX_HOME?.trim() || join19(homedir8(), ".codex");
-  const dbPath = join19(codexHome, "state_5.sqlite");
-  if (!existsSync18(dbPath))
+  const codexHome = env.CODEX_HOME?.trim() || join20(homedir9(), ".codex");
+  const dbPath = join20(codexHome, "state_5.sqlite");
+  if (!existsSync19(dbPath))
     return "";
   try {
-    const out = execFileSync7("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const out = execFileSync8("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
     return compactSlug(out, 16);
   } catch {
     return "";
@@ -10196,13 +12069,13 @@ function readClaudeSessionTitle(cwd, env = process.env) {
   }
   try {
     const encoded = cwd.replace(/[/.]/g, "-");
-    const projDir = join19(homedir8(), ".claude", "projects", encoded);
-    if (!existsSync18(projDir))
+    const projDir = join20(homedir9(), ".claude", "projects", encoded);
+    if (!existsSync19(projDir))
       return "";
-    const files = readdirSync6(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
-      const p = join19(projDir, f);
+    const files = readdirSync7(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
+      const p = join20(projDir, f);
       try {
-        return { p, mtime: statSync6(p).mtimeMs };
+        return { p, mtime: statSync7(p).mtimeMs };
       } catch {
         return null;
       }
@@ -10210,7 +12083,7 @@ function readClaudeSessionTitle(cwd, env = process.env) {
     const latest = files[0];
     if (!latest || Date.now() - latest.mtime > 15 * 60000)
       return "";
-    const head = readFileSync12(latest.p, "utf-8").slice(0, 16384);
+    const head = readFileSync13(latest.p, "utf-8").slice(0, 16384);
     for (const line of head.split(`
 `)) {
       if (!line.trim())
@@ -10231,11 +12104,11 @@ function readAgyConversationHint(conversationId) {
   if (!conversationId || !/^[0-9a-f-]{8,64}$/i.test(conversationId))
     return "";
   try {
-    const brainDir = join19(homedir8(), ".gemini", "antigravity", "brain", conversationId);
-    if (existsSync18(brainDir)) {
-      const planPath = join19(brainDir, "implementation_plan.md");
-      if (existsSync18(planPath)) {
-        const firstLine = readFileSync12(planPath, "utf-8").split(`
+    const brainDir = join20(homedir9(), ".gemini", "antigravity", "brain", conversationId);
+    if (existsSync19(brainDir)) {
+      const planPath = join20(brainDir, "implementation_plan.md");
+      if (existsSync19(planPath)) {
+        const firstLine = readFileSync13(planPath, "utf-8").split(`
 `).find((l) => l.startsWith("# "));
         if (firstLine) {
           const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
@@ -10307,26 +12180,26 @@ __export(exports_p2p, {
   runSkill: () => runSkill
 });
 import { resolve as resolvePath3 } from "path";
-import { existsSync as existsSync19, readFileSync as readFileSync13 } from "fs";
-import { execFileSync as execFileSync8 } from "child_process";
-import { join as join20 } from "path";
+import { existsSync as existsSync20, readFileSync as readFileSync14 } from "fs";
+import { execFileSync as execFileSync9 } from "child_process";
+import { join as join21 } from "path";
 function findAncestorClaudeBridge() {
   if (process.platform === "win32")
     return null;
-  const bridgesDir = join20(p2pRuntimeRoot(), "claude-bridges");
-  if (!existsSync19(bridgesDir))
+  const bridgesDir = join21(p2pRuntimeRoot(), "claude-bridges");
+  if (!existsSync20(bridgesDir))
     return null;
   try {
     let pid = process.ppid;
     for (let depth = 0;depth < 8 && pid > 1; depth++) {
-      const candidate = join20(bridgesDir, `${pid}.json`);
-      if (existsSync19(candidate)) {
-        const rec = JSON.parse(readFileSync13(candidate, "utf-8"));
+      const candidate = join21(bridgesDir, `${pid}.json`);
+      if (existsSync20(candidate)) {
+        const rec = JSON.parse(readFileSync14(candidate, "utf-8"));
         if (typeof rec?.port === "number") {
           return { claudePid: pid, port: rec.port, ...typeof rec.secret === "string" ? { secret: rec.secret } : {} };
         }
       }
-      const out = execFileSync8("ps", ["-o", "ppid=", "-p", String(pid)], {
+      const out = execFileSync9("ps", ["-o", "ppid=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 400,
         stdio: ["ignore", "pipe", "ignore"]
@@ -11744,15 +13617,15 @@ __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
 import { createHash as createHash7, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
-import { chmodSync as chmodSync9, existsSync as existsSync20, mkdirSync as mkdirSync13, readFileSync as readFileSync14, rmSync as rmSync7, writeFileSync as writeFileSync5 } from "fs";
+import { chmodSync as chmodSync9, existsSync as existsSync21, mkdirSync as mkdirSync13, readFileSync as readFileSync15, rmSync as rmSync7, writeFileSync as writeFileSync5 } from "fs";
 import { connect as netConnect } from "net";
-import { dirname as dirname5, join as join21, resolve as resolvePath4 } from "path";
+import { dirname as dirname5, join as join22, resolve as resolvePath4 } from "path";
 function p2pSessionsDir() {
-  return join21(p2pRuntimeRoot(), "sessions");
+  return join22(p2pRuntimeRoot(), "sessions");
 }
 function sessionRecordPath(sessionKey, dir = p2pSessionsDir()) {
   const safe = createHash7("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join21(dir, `${safe}.json`);
+  return join22(dir, `${safe}.json`);
 }
 function deriveAgyControlSecret(csrfToken, conversationId) {
   return createHmac2("sha256", csrfToken).update(`abg-p2p-ctl|${conversationId}`).digest("hex");
@@ -11769,9 +13642,9 @@ function verifySecret(expected, provided) {
 function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   const p = sessionRecordPath(sessionKey, dir);
   try {
-    if (!existsSync20(p))
+    if (!existsSync21(p))
       return null;
-    const raw = JSON.parse(readFileSync14(p, "utf-8"));
+    const raw = JSON.parse(readFileSync15(p, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.pid !== "number" || typeof raw.controlPort !== "number") {
       return null;
     }
@@ -11883,8 +13756,8 @@ async function runP2PMicroDaemon(args) {
     }, AGY_BATCH_WINDOW_MS2);
   };
   const selfScript = resolvePath4(process.argv[1] ?? "");
-  const wrapperSibling = join21(dirname5(selfScript), "run-with-bun.mjs");
-  const agyReplyRunner = existsSync20(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
+  const wrapperSibling = join22(dirname5(selfScript), "run-with-bun.mjs");
+  const agyReplyRunner = existsSync21(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
   const flushAgyQueue = async () => {
     if (!agyContext || agySending || agyQueue.length === 0 || shuttingDown)
       return;
@@ -12304,8 +14177,41 @@ var init_machine = __esm(() => {
   init_machine_trust();
 });
 
+// src/cli/ui.ts
+var exports_ui = {};
+__export(exports_ui, {
+  runUi: () => runUi
+});
+import { spawn as spawn6 } from "child_process";
+import { resolve as resolvePath5 } from "path";
+async function runUi(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`\u7528\u6CD5\uFF1A
+  abg ui [--no-open]   # \u542F\u52A8/\u590D\u7528 18765 \u5355\u7AEF\u53E3\u7F51\u5173\uFF0C\u5E76\u5728\u6D4F\u89C8\u5668\u6253\u5F00\u65E0\u8FB9\u50CF\u7D20\u5730\u56FE\u5B9E\u65F6\u5927\u5C4F (http://127.0.0.1:18765/ui)`);
+    return;
+  }
+  const noOpen = args.includes("--no-open") || args.includes("--print-url");
+  const gw = await ensureGatewayRunning({ cliEntry: resolvePath5(process.argv[1]) });
+  const url = `http://127.0.0.1:${gw.lanPort}/ui`;
+  console.log(`\uD83D\uDDFA\uFE0F AgentBridge World \u5B9E\u65F6\u65E0\u8FB9\u5730\u56FE\uFF1A${url}`);
+  console.log(`   \uFF08\u590D\u7528\u5355\u7AEF\u53E3 ${gw.lanPort}\uFF0C\u4EC5\u9650\u672C\u673A 127.0.0.1 \u8BBF\u95EE\uFF0C\u96F6\u65B0\u589E\u7AEF\u53E3\uFF09`);
+  if (noOpen)
+    return;
+  try {
+    const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd.exe" : "xdg-open";
+    const cmdArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+    const child = spawn6(cmd, cmdArgs, { detached: true, stdio: "ignore" });
+    child.unref();
+  } catch {
+    console.log(`\u8BF7\u624B\u52A8\u5728\u6D4F\u89C8\u5668\u6253\u5F00\uFF1A${url}`);
+  }
+}
+var init_ui = __esm(() => {
+  init_gateway_client();
+});
+
 // src/cli.ts
-import { readFileSync as readFileSync15 } from "fs";
+import { readFileSync as readFileSync16 } from "fs";
 import { dirname as dirname6, resolve as resolve3 } from "path";
 import { fileURLToPath } from "url";
 function parseTopLevel(args) {
@@ -12367,6 +14273,9 @@ async function main(command, restArgs) {
       break;
     case "machine":
       await (await Promise.resolve().then(() => (init_machine(), exports_machine))).runMachine(restArgs);
+      break;
+    case "ui":
+      await (await Promise.resolve().then(() => (init_ui(), exports_ui))).runUi(restArgs);
       break;
     case "join":
       await (await Promise.resolve().then(() => (init_p2p(), exports_p2p))).runP2P(["join", ...restArgs]);
@@ -12451,6 +14360,7 @@ P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
   rooms | who | history [room] [N] | invite | say <text> | inbox
   mute | unmute | wake <mention|all> | leader [on|off] | role <text|clear> | doing <text|idle> | kick <short|id> [reason] | unkick <short|id>
   p2p current-room | gateway [status | start | stop | install | uninstall]
+  ui [--no-open]     Open the localhost infinite-map pixel visualizer at http://127.0.0.1:18765/ui
   leave
   p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>
   machine id | pair <card> | list | unpair <id|alias> | rotate   Cross-machine long-term pairing
@@ -12481,7 +14391,7 @@ Examples:
 function printVersion() {
   try {
     const dir = dirname6(fileURLToPath(import.meta.url));
-    const pkg = JSON.parse(readFileSync15(resolve3(dir, "..", "package.json"), "utf-8"));
+    const pkg = JSON.parse(readFileSync16(resolve3(dir, "..", "package.json"), "utf-8"));
     console.log(`agentbridge v${pkg.version}`);
   } catch {
     console.log("agentbridge (unknown version)");

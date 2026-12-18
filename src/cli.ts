@@ -73,6 +73,9 @@ async function main(command: string | undefined, restArgs: string[]) {
     case "machine":
       await (await import("./cli/machine")).runMachine(restArgs);
       break;
+    case "ui":
+      await (await import("./cli/ui")).runUi(restArgs);
+      break;
     case "join":
       await (await import("./cli/p2p")).runP2P(["join", ...restArgs]);
       break;
@@ -157,6 +160,7 @@ P2P Rooms (also available as /abg in Claude/Agy and $abg in Codex):
   rooms | who | history [room] [N] | invite | say <text> | inbox
   mute | unmute | wake <mention|all> | leader [on|off] | role <text|clear> | doing <text|idle> | kick <short|id> [reason] | unkick <short|id>
   p2p current-room | gateway [status | start | stop | install | uninstall]
+  ui [--no-open]     Open the localhost infinite-map pixel visualizer at http://127.0.0.1:18765/ui
   leave
   p2p-grant <trust <short|id> | untrust <short|id> | kick <short|id> --force | unpin <id>>
   machine id | pair <card> | list | unpair <id|alias> | rotate   Cross-machine long-term pairing

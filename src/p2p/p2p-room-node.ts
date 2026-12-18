@@ -3676,6 +3676,17 @@ export class P2PRoomNode extends EventEmitter {
     this.rememberMessageId(payload.messageId);
 
     const delivered = this.dispatchPayload(payload);
+    this.emit("messageSent", {
+      roomId: this.roomId,
+      messageId: payload.messageId,
+      originPeerId: payload.originPeerId,
+      originName: payload.originName,
+      originAgentType: payload.originAgentType,
+      text: payload.text,
+      mentions: payload.mentions ?? [],
+      ...(payload.dmTo ? { dmTo: payload.dmTo } : {}),
+      ts: payload.ts,
+    } satisfies P2PMessageSentEvent);
 
     // Queue per-peer offline outbox ONLY for offline/reconnecting peers this message is ACTUALLY addressed to:
     //  - DM (`dmTo`): only `dmTo`
@@ -4582,3 +4593,14 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
 
 export type P2PMessageEvent = PolicyEvaluation;
 export type P2PSystemNoticeEvent = SystemNoticeEvaluation;
+export interface P2PMessageSentEvent {
+  roomId: string;
+  messageId: string;
+  originPeerId: string;
+  originName: string;
+  originAgentType: P2PAgentType;
+  text: string;
+  mentions: string[];
+  dmTo?: string;
+  ts: number;
+}

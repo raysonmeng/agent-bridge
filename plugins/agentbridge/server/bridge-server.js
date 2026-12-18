@@ -15781,10 +15781,10 @@ function defineNumber(value, fallback) {
 }
 var BUILD_INFO = Object.freeze({
   version: defineString("0.2.0-alpha.5", "0.0.0-source"),
-  commit: defineString("b81aa54", "source"),
+  commit: defineString("ecf9832", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("3e8ca135935a", "source")
+  codeHash: defineString("0357828f10ec", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -19191,6 +19191,17 @@ class P2PRoomNode extends EventEmitter2 {
     }
     this.rememberMessageId(payload.messageId);
     const delivered = this.dispatchPayload(payload);
+    this.emit("messageSent", {
+      roomId: this.roomId,
+      messageId: payload.messageId,
+      originPeerId: payload.originPeerId,
+      originName: payload.originName,
+      originAgentType: payload.originAgentType,
+      text: payload.text,
+      mentions: payload.mentions ?? [],
+      ...payload.dmTo ? { dmTo: payload.dmTo } : {},
+      ts: payload.ts
+    });
     const queuedForPeers = [];
     if (dmTo) {
       if (!this.links.has(dmTo) && (this.reconnecting.has(dmTo) || this.offlinePeers.has(dmTo))) {
