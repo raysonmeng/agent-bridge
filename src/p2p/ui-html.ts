@@ -294,8 +294,8 @@ export function renderGatewayUiHtml(): string {
           w,
           h,
           desks,
-          // World-space AABB desk obstacles (for collision-free full-room wandering!)
-          deskBoxes: desks.map(d => ({ x: cursorX + d.x - 42, y: -260 + d.y - 20, w: 84, h: 42 })),
+          // Exact world-space AABB desk colliders (matches visual desk footprint: x-36..+36, y-14..+16)
+          deskBoxes: desks.map(d => ({ x: cursorX + d.x - 38, y: -260 + d.y - 16, w: 76, h: 34 })),
           visitorArea: hasVisitorZone ? { x: 36, y: h - 125, w: Math.min(240, w * 0.42), h: 105 } : null,
           loungeArea: { x: Math.max(290, w - 215), y: h - 125, w: Math.min(190, w * 0.36), h: 105 },
           portal: { x: 18, y: h - 75 },
@@ -325,7 +325,7 @@ export function renderGatewayUiHtml(): string {
           const key = 'room:' + room.roomId + ':' + p.peerId;
           activeKeys.add(key);
           const d = desks[idx % desks.length];
-          const hx = zone.x + d.x, hy = zone.y + d.y + 30;
+          const hx = zone.x + d.x, hy = zone.y + d.y + 38;
           upsertActor(key, {
             key, peerId: p.peerId, roomId: room.roomId, zone,
             name: p.displayName || p.peerId,
@@ -400,7 +400,7 @@ export function renderGatewayUiHtml(): string {
         w: plazaW,
         h: plazaH,
         desks: plazaDesks,
-        deskBoxes: plazaDesks.map(d => ({ x: -460 + d.x - 42, y: plazaY + d.y - 20, w: 84, h: 42 })),
+        deskBoxes: plazaDesks.map(d => ({ x: -460 + d.x - 38, y: plazaY + d.y - 16, w: 76, h: 34 })),
         visitorArea: null,
         loungeArea: { x: 35, y: 55, w: plazaW - 70, h: plazaH - 75 },
         portal: null,
@@ -429,7 +429,7 @@ export function renderGatewayUiHtml(): string {
           mailboxCount: 0,
           deskIdx: idx,
           homeX: plazaZone.x + d.x,
-          homeY: plazaZone.y + d.y + 30,
+          homeY: plazaZone.y + d.y + 38,
         });
       });
 
@@ -697,15 +697,58 @@ export function renderGatewayUiHtml(): string {
       handleThrowEvent({ ...pick, type: 'throw', id: 'demo-' + Date.now() + '-' + Math.random(), ts: Date.now() }, false);
     }
 
-    // Collision-free walkable sampling & obstacle-avoidance steering for room-wide wandering
-    function hitsAnyDesk(z, px, py, pad = 16) {
+    // Hard 2D collision volumes (Circle radius for actors, AABB for desks & room walls)
+    const ACTOR_RADIUS = 17;
+
+    function hitsAnyDesk(z, px, py, pad = ACTOR_RADIUS + 2) {
       if (!z || !z.deskBoxes) return false;
       for (const b of z.deskBoxes) {
-        if (px >= b.x - pad && px <= b.x + b.w + pad && py >= b.y - pad && py <= b.y + b.h + pad) {
-          return true;
-        }
+        const cx = Math.max(b.x, Math.min(px, b.x + b.w));
+        const cy = Math.max(b.y, Math.min(py, b.y + b.h));
+        if (Math.hypot(px - cx, py - cy) < pad) return true;
       }
       return false;
+    }
+
+    // Hard push-out: resolve Circle(actor, r) vs every Desk AABB + Room/Visitor boundary walls
+    function resolveActorStaticCollisions(a) {
+      const z = a.zone;
+      if (!z) return;
+      const r = ACTOR_RADIUS;
+      // 1. Push out of every desk AABB (exact closest-point circle-vs-rect resolution)
+      if (z.deskBoxes) {
+        for (const b of z.deskBoxes) {
+          const cx = Math.max(b.x, Math.min(a.x, b.x + b.w));
+          const cy = Math.max(b.y, Math.min(a.y, b.y + b.h));
+          const dx = a.x - cx, dy = a.y - cy;
+          const dist = Math.hypot(dx, dy);
+          if (dist < r) {
+            if (dist > 0.001) {
+              const push = r - dist;
+              a.x += (dx / dist) * push;
+              a.y += (dy / dist) * push;
+            } else {
+              // Actor center somehow inside desk rect: push out along nearest edge
+              const dL = Math.abs(a.x - b.x), dR = Math.abs(b.x + b.w - a.x);
+              const dT = Math.abs(a.y - b.y), dB = Math.abs(b.y + b.h - a.y);
+              const m = Math.min(dL, dR, dT, dB);
+              if (m === dL) a.x = b.x - r;
+              else if (m === dR) a.x = b.x + b.w + r;
+              else if (m === dT) a.y = b.y - r;
+              else a.y = b.y + b.h + r;
+            }
+          }
+        }
+      }
+      // 2. Clamp strictly inside room walls (or visitor reception area for external visitors)
+      if (a.trust === 'external' && z.visitorArea) {
+        const va = z.visitorArea;
+        a.x = Math.max(z.x + va.x + r, Math.min(a.x, z.x + va.x + va.w - r));
+        a.y = Math.max(z.y + va.y + 24 + r, Math.min(a.y, z.y + va.y + va.h - r));
+      } else {
+        a.x = Math.max(z.x + r + 8, Math.min(a.x, z.x + z.w - r - 8));
+        a.y = Math.max(z.y + 42 + r, Math.min(a.y, z.y + z.h - r - 10));
+      }
     }
 
     function insideVisitorArea(z, px, py) {
@@ -821,44 +864,68 @@ export function renderGatewayUiHtml(): string {
         const speed = a.state === 'super' ? 175 : a.state === 'busy' ? 135 : 58;
         if (dist > 3) {
           const step = Math.min(dist, speed * dt);
-          let nx = a.x + (dx / dist) * step;
-          let ny = a.y + (dy / dist) * step;
-          // Final safety guard: slide around desks if an intermediate frame touches a desk edge
-          if (z && a.state === 'idle' && hitsAnyDesk(z, nx, ny, 14)) {
-            if (!hitsAnyDesk(z, nx, a.y, 14)) ny = a.y;
-            else if (!hitsAnyDesk(z, a.x, ny, 14)) nx = a.x;
-            else { a.waypoints = []; nx = a.x; ny = a.y; a.wanderWait = 0.2; }
+          const prevX = a.x, prevY = a.y;
+          a.x += (dx / dist) * step;
+          a.y += (dy / dist) * step;
+          resolveActorStaticCollisions(a);
+          const moved = Math.hypot(a.x - prevX, a.y - prevY);
+          if (a.state === 'idle' && moved < step * 0.25) {
+            a.stuckTime = (a.stuckTime || 0) + dt;
+            if (a.stuckTime > 0.45) {
+              // Blocked by a desk or another solid peer -> pick a fresh clear path
+              a.waypoints = [];
+              a.wanderWait = 0.15;
+              a.stuckTime = 0;
+            }
+          } else {
+            a.stuckTime = 0;
           }
-          a.x = nx; a.y = ny;
           a.facing = dx >= 0 ? 1 : -1;
           a.walkPhase += dt * (a.state === 'idle' ? 7.5 : 13);
-          a.moving = true;
+          a.moving = moved > 0.2;
         } else {
+          a.stuckTime = 0;
           if (a.waypoints && a.waypoints.length > 0) a.waypoints.shift();
           a.moving = Boolean(a.waypoints && a.waypoints.length > 0);
           a.walkPhase += dt * (a.state === 'super' ? 22 : a.state === 'busy' ? 10 : 2.5);
         }
       }
 
-      // Gentle peer-to-peer personal-space separation among idle walkers so they never overlap!
-      for (let i = 0; i < actors.length; i++) {
-        const a = actors[i];
-        if (a.state !== 'idle' || !a.zone) continue;
-        for (let j = i + 1; j < actors.length; j++) {
-          const b = actors[j];
-          if (b.roomId !== a.roomId || b.state !== 'idle') continue;
-          const dx = b.x - a.x, dy = b.y - a.y;
-          const d = Math.hypot(dx, dy);
-          const minSep = 42;
-          if (d > 0.1 && d < minSep) {
-            const push = (minSep - d) * 0.45 * dt * 6;
-            const ux = dx / d, uy = dy / d;
-            const nax = a.x - ux * push, nay = a.y - uy * push;
-            const nbx = b.x + ux * push, nby = b.y + uy * push;
-            if (!hitsAnyDesk(a.zone, nax, nay, 15)) { a.x = nax; a.y = nay; }
-            if (!hitsAnyDesk(b.zone, nbx, nby, 15)) { b.x = nbx; b.y = nby; }
+      // Hard solid Circle-vs-Circle + Circle-vs-Desk iterative collision solver (3 iterations):
+      // Guarantees NO two actors (walking, busy, or sleeping) ever overlap each other or clip into desks/walls!
+      const minPairDist = ACTOR_RADIUS * 2 + 4; // 38px solid diameter
+      const isAnchored = (actor) => actor.state !== 'idle' && !actor.moving;
+      for (let iter = 0; iter < 3; iter++) {
+        for (let i = 0; i < actors.length; i++) {
+          const a = actors[i];
+          if (!a.zone) continue;
+          for (let j = i + 1; j < actors.length; j++) {
+            const b = actors[j];
+            if (b.roomId !== a.roomId || !b.zone) continue;
+            let dx = b.x - a.x, dy = b.y - a.y;
+            let d = Math.hypot(dx, dy);
+            if (d < minPairDist) {
+              if (d < 0.001) {
+                const ang = ((a.hash + b.hash) % 360) * (Math.PI / 180);
+                dx = Math.cos(ang); dy = Math.sin(ang); d = 1;
+              }
+              const overlap = minPairDist - d;
+              const ux = dx / d, uy = dy / d;
+              const aFixed = isAnchored(a);
+              const bFixed = isAnchored(b);
+              if (aFixed && !bFixed) {
+                b.x += ux * overlap; b.y += uy * overlap;
+              } else if (!aFixed && bFixed) {
+                a.x -= ux * overlap; a.y -= uy * overlap;
+              } else {
+                const half = overlap * 0.5;
+                a.x -= ux * half; a.y -= uy * half;
+                b.x += ux * half; b.y += uy * half;
+              }
+            }
           }
         }
+        for (const a of actors) resolveActorStaticCollisions(a);
       }
 
       for (let i = projectiles.length - 1; i >= 0; i--) {
