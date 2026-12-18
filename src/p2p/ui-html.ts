@@ -291,12 +291,17 @@ export function renderGatewayUiHtml(): string {
           }
         }
 
-        const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(Math.max(corePeers.length, 3)))));
-        const rows = Math.max(2, Math.ceil(corePeers.length / cols));
+        // Deterministic peer order so every peer keeps a stable 1-to-1 desk!
+        corePeers.sort((a, b) => (a.joinNumber ?? 9999) - (b.joinNumber ?? 9999) || a.peerId.localeCompare(b.peerId));
+        visitorPeers.sort((a, b) => (a.joinNumber ?? 9999) - (b.joinNumber ?? 9999) || a.peerId.localeCompare(b.peerId));
+
+        const peerN = Math.max(1, corePeers.length);
+        const cols = Math.max(1, Math.min(4, Math.ceil(Math.sqrt(peerN))));
+        const rows = Math.max(1, Math.ceil(corePeers.length / cols));
         const colPitch = 165;
         const rowPitch = 132;
-        const w = Math.max(460, cols * colPitch + 110);
-        const h = Math.max(390, rows * rowPitch + 205);
+        const w = Math.max(440, cols * colPitch + 120);
+        const h = Math.max(360, rows * rowPitch + 205);
 
         // Wrap to next campus row if this room would overflow horizontal budget
         if (cursorX > startX && (cursorX - startX) + w > maxRowWidth) {
@@ -306,12 +311,20 @@ export function renderGatewayUiHtml(): string {
         }
         currentRowH = Math.max(currentRowH, h);
 
-        const desks = [];
-        for (let r = 0; r < rows; r++) {
-          for (let c = 0; c < cols; c++) {
-            desks.push({ x: 105 + c * colPitch, y: 112 + r * rowPitch });
-          }
-        }
+        // Strict 1-to-1 desk creation: EXACTLY one desk per corePeer, stamped with owner metadata!
+        const desks = corePeers.map((p, idx) => {
+          const r = Math.floor(idx / cols);
+          const c = idx % cols;
+          const eng = (p.agentType === 'claude' || p.agentType === 'codex' || p.agentType === 'agy') ? p.agentType : 'unknown';
+          const shortLbl = (p.displayName || p.peerId).replace(/^#\d+\s+/, (m) => m).slice(0, 12);
+          return {
+            x: 110 + c * colPitch,
+            y: 112 + r * rowPitch,
+            ownerKey: 'room:' + room.roomId + ':' + p.peerId,
+            ownerLabel: shortLbl,
+            ownerColor: (AGENT_COLORS[eng] || AGENT_COLORS.unknown).body,
+          };
+        });
 
         const hasVisitorZone = visitorPeers.length > 0 || remoteBuckets.size > 0;
         const staleTag = isRoomStale(room) ? ' · 休眠>24h' : '';
@@ -443,11 +456,18 @@ export function renderGatewayUiHtml(): string {
       });
 
       // Solo roaming zone = the open courtyard INSIDE the local computer chassis (around & below all rooms!)
-      const plazaCols = Math.max(4, Math.min(6, solos.length || 4));
-      const plazaDesks = Array.from({ length: Math.max(4, solos.length) }, (_, i) => ({
-        x: 110 + (i % plazaCols) * 170,
-        y: (roomsMaxY - hostY) + 102 + Math.floor(i / plazaCols) * 108,
-      }));
+      const sortedSolos = [...solos].sort((a, b) => a.id.localeCompare(b.id));
+      const plazaCols = Math.max(1, Math.min(6, sortedSolos.length || 1));
+      const plazaDesks = sortedSolos.map((s, i) => {
+        const eng = (s.agentType === 'claude' || s.agentType === 'codex' || s.agentType === 'agy') ? s.agentType : 'unknown';
+        return {
+          x: 110 + (i % plazaCols) * 170,
+          y: (roomsMaxY - hostY) + 102 + Math.floor(i / plazaCols) * 108,
+          ownerKey: 'solo:' + s.id,
+          ownerLabel: (s.displayName || s.id).slice(0, 12),
+          ownerColor: (AGENT_COLORS[eng] || AGENT_COLORS.unknown).body,
+        };
+      });
       const roomObstacles = nextZones.map(rz => ({ x: rz.x - 10, y: rz.y - 10, w: rz.w + 20, h: rz.h + 20 }));
       const soloDeskBoxes = plazaDesks.map(d => ({ x: hostX + d.x - 38, y: hostY + d.y - 16, w: 76, h: 34 }));
       const plazaZone = {
@@ -468,10 +488,10 @@ export function renderGatewayUiHtml(): string {
       };
       nextZones.push(plazaZone);
 
-      solos.forEach((s, idx) => {
+      sortedSolos.forEach((s, idx) => {
         const key = 'solo:' + s.id;
         activeKeys.add(key);
-        const d = plazaZone.desks[idx % plazaZone.desks.length];
+        const d = plazaZone.desks[idx];
         upsertActor(key, {
           key, peerId: s.id, roomId: 'plaza', zone: plazaZone,
           name: s.displayName,
@@ -518,7 +538,17 @@ export function renderGatewayUiHtml(): string {
       const prev = actorMap.get(key);
       if (prev) {
         const wasSuper = prev.state === 'super' || prev.state === 'busy';
+        const homeMoved = Math.hypot((data.homeX ?? prev.homeX) - prev.homeX, (data.homeY ?? prev.homeY) - prev.homeY) > 4;
+        const zoneChanged = prev.roomId !== data.roomId;
         Object.assign(prev, data);
+        if (zoneChanged) {
+          prev.x = data.homeX; prev.y = data.homeY;
+          prev.tx = data.homeX; prev.ty = data.homeY;
+          prev.waypoints = [];
+        } else if (homeMoved && prev.state !== 'idle') {
+          // Layout shifted (e.g. room resized or stale toggle) -> re-path immediately to new own desk
+          prev.waypoints = [];
+        }
         if (wasSuper && data.state === 'idle') {
           prev.bubble = { text: '✨ 搞定！歇会', ttl: 2.2, kind: 'broadcast' };
         }
@@ -865,28 +895,83 @@ export function renderGatewayUiHtml(): string {
       return best;
     }
 
-    // Build a simple L-shaped aisle waypoint if direct line from (ax,ay) -> (tx,ty) crosses a desk
-    function segmentHitsDesk(z, x1, y1, x2, y2) {
-      const steps = 8;
-      for (let i = 1; i < steps; i++) {
-        const u = i / steps;
-        if (hitsAnyDesk(z, x1 + (x2 - x1) * u, y1 + (y2 - y1) * u, 13)) return true;
-      }
-      return false;
-    }
-
+    // Grid-BFS obstacle-aware pathfinder: routes cleanly around every desk & room box so
+    // agents ALWAYS reach their OWN assigned seat and never get stuck at someone else's desk!
     function planRoomPath(z, ax, ay, tx, ty) {
-      if (!segmentHitsDesk(z, ax, ay, tx, ty)) return [{ x: tx, y: ty }];
-      // Try horizontal-then-vertical corner or vertical-then-horizontal corner
-      if (!hitsAnyDesk(z, tx, ay, 14) && !segmentHitsDesk(z, ax, ay, tx, ay) && !segmentHitsDesk(z, tx, ay, tx, ty)) {
-        return [{ x: tx, y: ay }, { x: tx, y: ty }];
+      const cell = z.kind === 'plaza' ? 32 : 24;
+      const topPad = z.kind === 'plaza' ? 54 : 42;
+      const cols = Math.max(4, Math.floor((z.w - 24) / cell));
+      const rows = Math.max(4, Math.floor((z.h - topPad - 12) / cell));
+      const toCol = (wx) => Math.max(0, Math.min(cols - 1, Math.floor((wx - (z.x + 12)) / cell)));
+      const toRow = (wy) => Math.max(0, Math.min(rows - 1, Math.floor((wy - (z.y + topPad)) / cell)));
+      const toWx = (c) => z.x + 12 + (c + 0.5) * cell;
+      const toWy = (r) => z.y + topPad + (r + 0.5) * cell;
+
+      const sc = toCol(ax), sr = toRow(ay);
+      const gc = toCol(tx), gr = toRow(ty);
+      if (sc === gc && sr === gr) return [{ x: tx, y: ty }];
+
+      const total = cols * rows;
+      const blocked = new Uint8Array(total);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          if (hitsAnyDesk(z, toWx(c), toWy(r), ACTOR_RADIUS - 1)) {
+            blocked[r * cols + c] = 1;
+          }
+        }
       }
-      if (!hitsAnyDesk(z, ax, ty, 14) && !segmentHitsDesk(z, ax, ay, ax, ty) && !segmentHitsDesk(z, ax, ty, tx, ty)) {
-        return [{ x: ax, y: ty }, { x: tx, y: ty }];
+      // Always allow start and goal cells so docked agents can depart/arrive cleanly
+      blocked[sr * cols + sc] = 0;
+      blocked[gr * cols + gc] = 0;
+
+      const prev = new Int32Array(total).fill(-1);
+      const visited = new Uint8Array(total);
+      const queue = new Int32Array(total);
+      let head = 0, tail = 0;
+      const startIdx = sr * cols + sc;
+      const goalIdx = gr * cols + gc;
+      visited[startIdx] = 1;
+      queue[tail++] = startIdx;
+
+      const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      let found = false;
+      while (head < tail) {
+        const cur = queue[head++];
+        if (cur === goalIdx) { found = true; break; }
+        const cc = cur % cols, cr = (cur / cols) | 0;
+        for (let d = 0; d < 4; d++) {
+          const nc = cc + dirs[d][0], nr = cr + dirs[d][1];
+          if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
+          const ni = nr * cols + nc;
+          if (visited[ni] || blocked[ni]) continue;
+          visited[ni] = 1;
+          prev[ni] = cur;
+          queue[tail++] = ni;
+        }
       }
-      // Route via bottom corridor aisle (always clear between desks and bottom edge)
-      const aisleY = z.y + z.h - 46;
-      return [{ x: ax, y: aisleY }, { x: tx, y: aisleY }, { x: tx, y: ty }];
+
+      if (!found) return [{ x: tx, y: ty }];
+
+      const raw = [];
+      let cur = goalIdx;
+      while (cur !== -1 && cur !== startIdx) {
+        raw.push({ x: toWx(cur % cols), y: toWy((cur / cols) | 0) });
+        cur = prev[cur];
+      }
+      raw.reverse();
+      // Keep corner turn points only + exact target (tx, ty)
+      const simplified = [];
+      for (let i = 0; i < raw.length; i++) {
+        if (i === raw.length - 1) continue;
+        const p0 = i === 0 ? { x: ax, y: ay } : raw[i - 1];
+        const p1 = raw[i];
+        const p2 = raw[i + 1];
+        if ((p1.x - p0.x) !== (p2.x - p1.x) || (p1.y - p0.y) !== (p2.y - p1.y)) {
+          simplified.push(p1);
+        }
+      }
+      simplified.push({ x: tx, y: ty });
+      return simplified;
     }
 
     // Physics & animation tick
@@ -914,12 +999,19 @@ export function renderGatewayUiHtml(): string {
         if (a.hitFlash > 0) a.hitFlash = Math.max(0, a.hitFlash - dt * 1.8);
 
         const z = a.zone;
+        const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
         if (a.state === 'busy' || a.state === 'super' || a.state === 'sleep' || a.state === 'offline') {
-          if (Math.hypot(a.homeX - a.x, a.homeY - a.y) > 4 && (!a.waypoints || a.waypoints.length === 0)) {
+          if (distHome > 6 && (!a.waypoints || a.waypoints.length === 0)) {
             a.waypoints = z ? planRoomPath(z, a.x, a.y, a.homeX, a.homeY) : [{ x: a.homeX, y: a.homeY }];
-          } else if (Math.hypot(a.homeX - a.x, a.homeY - a.y) <= 4) {
-            a.waypoints = [];
+          } else if (distHome <= 6) {
+            // Cleanly dock into own assigned seat (never drift onto neighbor's desk!)
+            a.x = a.homeX; a.y = a.homeY;
             a.tx = a.homeX; a.ty = a.homeY;
+            a.waypoints = [];
+            a.moving = false;
+            a.stuckTime = 0;
+            a.walkPhase += dt * (a.state === 'super' ? 22 : a.state === 'busy' ? 10 : 2.5);
+            continue;
           }
         } else if (a.state === 'idle' && z) {
           if (!a.waypoints || a.waypoints.length === 0) {
@@ -944,13 +1036,13 @@ export function renderGatewayUiHtml(): string {
           a.y += (dy / dist) * step;
           resolveActorStaticCollisions(a);
           const moved = Math.hypot(a.x - prevX, a.y - prevY);
-          if (a.state === 'idle' && moved < step * 0.25) {
+          if (moved < step * 0.25) {
             a.stuckTime = (a.stuckTime || 0) + dt;
-            if (a.stuckTime > 0.45) {
-              // Blocked by a desk or another solid peer -> pick a fresh clear path
+            if (a.stuckTime > 0.5) {
+              // Re-plan cleanly around whatever blocked us (for BOTH idle walkers AND returning workers!)
               a.waypoints = [];
-              a.wanderWait = 0.15;
               a.stuckTime = 0;
+              if (a.state === 'idle') a.wanderWait = 0.15;
             }
           } else {
             a.stuckTime = 0;
@@ -1128,25 +1220,29 @@ export function renderGatewayUiHtml(): string {
         ctx.fillText('🌿 本机自由漫游区（未入房会话 · 可在计算机内绕房间自由走动）', h.x + 30, h.yardY + 20);
       }
 
-      // Draw courtyard desks for solo sessions directly on the host chassis floor
+      // Draw courtyard desks for solo sessions directly on the host chassis floor (each 1-to-1 with owner nameplate!)
       const plaza = zones.find(z => z.kind === 'plaza');
       if (plaza && plaza.desks) {
         plaza.desks.forEach((d, idx) => {
           const dx = plaza.x + d.x - 36, dy = plaza.y + d.y - 14;
-          let occupant = null;
-          for (const a of actorMap.values()) {
-            if (a.roomId === 'plaza' && a.deskIdx === idx && !a.moving && (a.state === 'busy' || a.state === 'super')) {
-              occupant = a; break;
-            }
-          }
+          const owner = d.ownerKey ? actorMap.get(d.ownerKey) : null;
+          const isDockedWorking = Boolean(owner && !owner.moving && (owner.state === 'busy' || owner.state === 'super'));
+          const isSelectedDesk = Boolean(owner && owner.key === selectedKey);
           ctx.fillStyle = mapTheme === 'dark' ? '#25324a' : '#a88c68';
           rr(ctx, dx + 26, dy + 30, 20, 12, 4); ctx.fill();
           ctx.fillStyle = pal.deskTop; ctx.fillRect(dx, dy, 72, 22);
           ctx.fillStyle = pal.deskSide; ctx.fillRect(dx, dy + 22, 72, 8);
+          if (d.ownerColor) { ctx.fillStyle = d.ownerColor; ctx.fillRect(dx, dy + 22, 72, 3); }
+          if (isSelectedDesk) { ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2; ctx.strokeRect(dx - 2, dy - 12, 76, 44); }
           ctx.fillStyle = '#0f172a'; ctx.fillRect(dx + 20, dy - 10, 32, 20);
-          ctx.fillStyle = occupant ? pal.monitorOn : pal.monitorOff;
+          ctx.fillStyle = isDockedWorking ? pal.monitorOn : pal.monitorOff;
           ctx.fillRect(dx + 23, dy - 7, 26, 14);
           ctx.fillStyle = '#334155'; ctx.fillRect(dx + 24, dy + 13, 24, 5);
+          if (d.ownerLabel) {
+            ctx.fillStyle = mapTheme === 'dark' ? 'rgba(226,232,240,0.68)' : 'rgba(30,41,59,0.72)';
+            ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'center';
+            ctx.fillText(d.ownerLabel, dx + 36, dy - 14, 76); ctx.textAlign = 'left';
+          }
         });
       }
 
@@ -1223,17 +1319,18 @@ export function renderGatewayUiHtml(): string {
 
       z.desks.forEach((d, idx) => {
         const dx = z.x + d.x - 36, dy = z.y + d.y - 14;
-        let occupant = null;
-        for (const a of actorMap.values()) {
-          if (a.roomId === z.id && a.deskIdx === idx && !a.moving && (a.state === 'busy' || a.state === 'super')) {
-            occupant = a; break;
-          }
-        }
+        // Strict 1-to-1 owner lookup: desk ONLY lights up for its OWN assigned peer docked in front of it!
+        const owner = d.ownerKey ? actorMap.get(d.ownerKey) : null;
+        const occupant = owner && !owner.moving && (owner.state === 'busy' || owner.state === 'super') ? owner : null;
+        const isSelectedDesk = Boolean(owner && owner.key === selectedKey);
         // Subtle chair tucked in front of each desk
         ctx.fillStyle = mapTheme === 'dark' ? '#25324a' : '#a88c68';
         rr(ctx, dx + 26, dy + 30, 20, 12, 4); ctx.fill();
         ctx.fillStyle = pal.deskTop; ctx.fillRect(dx, dy, 72, 22);
         ctx.fillStyle = pal.deskSide; ctx.fillRect(dx, dy + 22, 72, 8);
+        // Engine-colored front trim stripe matching this desk's owner
+        if (d.ownerColor) { ctx.fillStyle = d.ownerColor; ctx.fillRect(dx, dy + 22, 72, 3); }
+        if (isSelectedDesk) { ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2; ctx.strokeRect(dx - 2, dy - 12, 76, 44); }
         ctx.fillStyle = '#0f172a'; ctx.fillRect(dx + 20, dy - 10, 32, 20);
         ctx.fillStyle = occupant ? (occupant.state === 'super' ? pal.monitorHot : pal.monitorOn) : pal.monitorOff;
         ctx.fillRect(dx + 23, dy - 7, 26, 14);
@@ -1247,6 +1344,12 @@ export function renderGatewayUiHtml(): string {
           }
         }
         ctx.fillStyle = '#334155'; ctx.fillRect(dx + 24, dy + 13, 24, 5);
+        // Permanent 1-to-1 desk nameplate above monitor so you always know whose workstation it is!
+        if (d.ownerLabel) {
+          ctx.fillStyle = mapTheme === 'dark' ? 'rgba(226,232,240,0.68)' : 'rgba(30,41,59,0.72)';
+          ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'center';
+          ctx.fillText(d.ownerLabel, dx + 36, dy - 14, 76); ctx.textAlign = 'left';
+        }
       });
 
       ctx.restore();
