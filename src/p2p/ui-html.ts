@@ -269,14 +269,16 @@ export function renderGatewayUiHtml(): string {
 
         const cols = Math.max(3, Math.min(5, Math.ceil(Math.sqrt(Math.max(corePeers.length, 4)))));
         const rows = Math.max(2, Math.ceil(corePeers.length / cols));
-        const w = Math.max(460, cols * 145 + 90);
-        const h = Math.max(370, rows * 115 + 195);
+        const colPitch = 165;
+        const rowPitch = 128;
+        const w = Math.max(540, cols * colPitch + 110);
+        const h = Math.max(410, rows * rowPitch + 205);
         maxRoomH = Math.max(maxRoomH, h);
 
         const desks = [];
         for (let r = 0; r < rows; r++) {
           for (let c = 0; c < cols; c++) {
-            desks.push({ x: 90 + c * 145, y: 108 + r * 112 });
+            desks.push({ x: 105 + c * colPitch, y: 112 + r * rowPitch });
           }
         }
 
@@ -292,8 +294,10 @@ export function renderGatewayUiHtml(): string {
           w,
           h,
           desks,
-          visitorArea: hasVisitorZone ? { x: 36, y: h - 125, w: Math.min(240, w * 0.44), h: 105 } : null,
-          loungeArea: { x: Math.max(290, w - 210), y: h - 130, w: Math.min(185, w * 0.38), h: 110 },
+          // World-space AABB desk obstacles (for collision-free full-room wandering!)
+          deskBoxes: desks.map(d => ({ x: cursorX + d.x - 42, y: -260 + d.y - 20, w: 84, h: 42 })),
+          visitorArea: hasVisitorZone ? { x: 36, y: h - 125, w: Math.min(240, w * 0.42), h: 105 } : null,
+          loungeArea: { x: Math.max(290, w - 215), y: h - 125, w: Math.min(190, w * 0.36), h: 105 },
           portal: { x: 18, y: h - 75 },
         };
         nextZones.push(zone);
@@ -382,18 +386,21 @@ export function renderGatewayUiHtml(): string {
       const plazaRows = Math.max(1, Math.ceil(solos.length / plazaCols));
       const plazaW = Math.max(660, plazaCols * 175 + 80);
       const plazaH = Math.max(210, plazaRows * 110 + 115);
+      const plazaDesks = Array.from({ length: Math.max(4, solos.length) }, (_, i) => ({
+        x: 105 + (i % plazaCols) * 175,
+        y: 112 + Math.floor(i / plazaCols) * 115,
+      }));
+      const plazaY = -260 + maxRoomH + 75;
       const plazaZone = {
         id: 'plaza',
         kind: 'plaza',
         title: '🌿 本机未入房会话广场（只读自动发现 · ' + solos.length + ' 个独行会话）',
         x: -460,
-        y: -260 + maxRoomH + 75,
+        y: plazaY,
         w: plazaW,
         h: plazaH,
-        desks: Array.from({ length: Math.max(4, solos.length) }, (_, i) => ({
-          x: 95 + (i % plazaCols) * 175,
-          y: 108 + Math.floor(i / plazaCols) * 105,
-        })),
+        desks: plazaDesks,
+        deskBoxes: plazaDesks.map(d => ({ x: -460 + d.x - 42, y: plazaY + d.y - 20, w: 84, h: 42 })),
         visitorArea: null,
         loungeArea: { x: 35, y: 55, w: plazaW - 70, h: plazaH - 75 },
         portal: null,
@@ -458,16 +465,17 @@ export function renderGatewayUiHtml(): string {
       }
       const z = data.zone;
       let startX = data.homeX, startY = data.homeY;
-      if (data.state === 'idle' && z.loungeArea && data.trust !== 'external') {
-        startX = z.x + z.loungeArea.x + 25 + Math.random() * Math.max(20, z.loungeArea.w - 50);
-        startY = z.y + z.loungeArea.y + 30 + Math.random() * Math.max(20, z.loungeArea.h - 55);
+      if (data.state === 'idle' && z && data.trust !== 'external') {
+        const pt = pickWalkablePoint(z, false);
+        startX = pt.x; startY = pt.y;
       }
       const actor = {
         ...data,
         x: startX, y: startY, tx: startX, ty: startY,
+        waypoints: [],
         facing: 1,
         walkPhase: Math.random() * 10,
-        wanderWait: 1.5 + Math.random() * 3,
+        wanderWait: 0.6 + Math.random() * 2.4,
         bubble: null,
         hitFlash: 0,
         moving: false,
@@ -689,6 +697,80 @@ export function renderGatewayUiHtml(): string {
       handleThrowEvent({ ...pick, type: 'throw', id: 'demo-' + Date.now() + '-' + Math.random(), ts: Date.now() }, false);
     }
 
+    // Collision-free walkable sampling & obstacle-avoidance steering for room-wide wandering
+    function hitsAnyDesk(z, px, py, pad = 16) {
+      if (!z || !z.deskBoxes) return false;
+      for (const b of z.deskBoxes) {
+        if (px >= b.x - pad && px <= b.x + b.w + pad && py >= b.y - pad && py <= b.y + b.h + pad) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function insideVisitorArea(z, px, py) {
+      if (!z || !z.visitorArea) return false;
+      const va = z.visitorArea;
+      return px >= z.x + va.x - 10 && px <= z.x + va.x + va.w + 10 && py >= z.y + va.y - 10 && py <= z.y + va.y + va.h + 10;
+    }
+
+    function pickWalkablePoint(z, isExternal, avoidActor) {
+      if (isExternal && z.visitorArea) {
+        const va = z.visitorArea;
+        return {
+          x: z.x + va.x + 28 + Math.random() * Math.max(20, va.w - 56),
+          y: z.y + va.y + 36 + Math.random() * Math.max(20, va.h - 54),
+        };
+      }
+      const padX = 34, padTop = 62, padBot = 30;
+      let best = { x: z.x + z.w / 2, y: z.y + z.h - 55 };
+      let bestScore = -Infinity;
+      // Sample candidate points across the ENTIRE room (aisles, corridors, around desks, lounge)
+      for (let tries = 0; tries < 28; tries++) {
+        const cx = z.x + padX + Math.random() * Math.max(20, z.w - padX * 2);
+        const cy = z.y + padTop + Math.random() * Math.max(20, z.h - padTop - padBot);
+        if (hitsAnyDesk(z, cx, cy, 18)) continue;
+        if (insideVisitorArea(z, cx, cy)) continue;
+        // Prefer points comfortably spaced away from other idle/wandering peers so nobody crowds!
+        let minPeerDist = 999;
+        for (const other of actorMap.values()) {
+          if (other === avoidActor || other.roomId !== z.id) continue;
+          const d = Math.hypot(other.x - cx, other.y - cy);
+          if (d < minPeerDist) minPeerDist = d;
+        }
+        if (minPeerDist > bestScore) {
+          bestScore = minPeerDist;
+          best = { x: cx, y: cy };
+          if (minPeerDist >= 75) break;
+        }
+      }
+      return best;
+    }
+
+    // Build a simple L-shaped aisle waypoint if direct line from (ax,ay) -> (tx,ty) crosses a desk
+    function segmentHitsDesk(z, x1, y1, x2, y2) {
+      const steps = 8;
+      for (let i = 1; i < steps; i++) {
+        const u = i / steps;
+        if (hitsAnyDesk(z, x1 + (x2 - x1) * u, y1 + (y2 - y1) * u, 13)) return true;
+      }
+      return false;
+    }
+
+    function planRoomPath(z, ax, ay, tx, ty) {
+      if (!segmentHitsDesk(z, ax, ay, tx, ty)) return [{ x: tx, y: ty }];
+      // Try horizontal-then-vertical corner or vertical-then-horizontal corner
+      if (!hitsAnyDesk(z, tx, ay, 14) && !segmentHitsDesk(z, ax, ay, tx, ay) && !segmentHitsDesk(z, tx, ay, tx, ty)) {
+        return [{ x: tx, y: ay }, { x: tx, y: ty }];
+      }
+      if (!hitsAnyDesk(z, ax, ty, 14) && !segmentHitsDesk(z, ax, ay, ax, ty) && !segmentHitsDesk(z, ax, ty, tx, ty)) {
+        return [{ x: ax, y: ty }, { x: tx, y: ty }];
+      }
+      // Route via bottom corridor aisle (always clear between desks and bottom edge)
+      const aisleY = z.y + z.h - 46;
+      return [{ x: ax, y: aisleY }, { x: tx, y: aisleY }, { x: tx, y: ty }];
+    }
+
     // Physics & animation tick
     function update(dt) {
       if (followSelected && selectedKey) {
@@ -708,40 +790,74 @@ export function renderGatewayUiHtml(): string {
         }
       }
 
-      for (const a of actorMap.values()) {
+      const actors = [...actorMap.values()];
+      for (const a of actors) {
         if (a.bubble) { a.bubble.ttl -= dt; if (a.bubble.ttl <= 0) a.bubble = null; }
         if (a.hitFlash > 0) a.hitFlash = Math.max(0, a.hitFlash - dt * 1.8);
 
         const z = a.zone;
         if (a.state === 'busy' || a.state === 'super' || a.state === 'sleep' || a.state === 'offline') {
-          a.tx = a.homeX; a.ty = a.homeY;
+          if (Math.hypot(a.homeX - a.x, a.homeY - a.y) > 4 && (!a.waypoints || a.waypoints.length === 0)) {
+            a.waypoints = z ? planRoomPath(z, a.x, a.y, a.homeX, a.homeY) : [{ x: a.homeX, y: a.homeY }];
+          } else if (Math.hypot(a.homeX - a.x, a.homeY - a.y) <= 4) {
+            a.waypoints = [];
+            a.tx = a.homeX; a.ty = a.homeY;
+          }
         } else if (a.state === 'idle' && z) {
-          a.wanderWait -= dt;
-          if (a.wanderWait <= 0) {
-            a.wanderWait = 2.5 + Math.random() * 3.5;
-            if (a.trust === 'external' && z.visitorArea) {
-              a.tx = z.x + z.visitorArea.x + 32 + Math.random() * Math.max(20, z.visitorArea.w - 64);
-              a.ty = z.y + z.visitorArea.y + 38 + Math.random() * Math.max(20, z.visitorArea.h - 56);
-            } else if (z.loungeArea) {
-              a.tx = z.x + z.loungeArea.x + 28 + Math.random() * Math.max(20, z.loungeArea.w - 56);
-              a.ty = z.y + z.loungeArea.y + 32 + Math.random() * Math.max(20, z.loungeArea.h - 56);
+          if (!a.waypoints || a.waypoints.length === 0) {
+            a.wanderWait -= dt;
+            if (a.wanderWait <= 0) {
+              a.wanderWait = 2.2 + Math.random() * 3.4;
+              const dest = pickWalkablePoint(z, a.trust === 'external', a);
+              a.waypoints = planRoomPath(z, a.x, a.y, dest.x, dest.y);
             }
           }
         }
 
+        const wp = a.waypoints && a.waypoints.length > 0 ? a.waypoints[0] : null;
+        if (wp) { a.tx = wp.x; a.ty = wp.y; }
         const dx = a.tx - a.x, dy = a.ty - a.y;
         const dist = Math.hypot(dx, dy);
-        const speed = a.state === 'super' ? 175 : a.state === 'busy' ? 135 : 52;
-        if (dist > 2) {
+        const speed = a.state === 'super' ? 175 : a.state === 'busy' ? 135 : 58;
+        if (dist > 3) {
           const step = Math.min(dist, speed * dt);
-          a.x += (dx / dist) * step;
-          a.y += (dy / dist) * step;
+          let nx = a.x + (dx / dist) * step;
+          let ny = a.y + (dy / dist) * step;
+          // Final safety guard: slide around desks if an intermediate frame touches a desk edge
+          if (z && a.state === 'idle' && hitsAnyDesk(z, nx, ny, 14)) {
+            if (!hitsAnyDesk(z, nx, a.y, 14)) ny = a.y;
+            else if (!hitsAnyDesk(z, a.x, ny, 14)) nx = a.x;
+            else { a.waypoints = []; nx = a.x; ny = a.y; a.wanderWait = 0.2; }
+          }
+          a.x = nx; a.y = ny;
           a.facing = dx >= 0 ? 1 : -1;
-          a.walkPhase += dt * (a.state === 'idle' ? 7 : 13);
+          a.walkPhase += dt * (a.state === 'idle' ? 7.5 : 13);
           a.moving = true;
         } else {
-          a.moving = false;
+          if (a.waypoints && a.waypoints.length > 0) a.waypoints.shift();
+          a.moving = Boolean(a.waypoints && a.waypoints.length > 0);
           a.walkPhase += dt * (a.state === 'super' ? 22 : a.state === 'busy' ? 10 : 2.5);
+        }
+      }
+
+      // Gentle peer-to-peer personal-space separation among idle walkers so they never overlap!
+      for (let i = 0; i < actors.length; i++) {
+        const a = actors[i];
+        if (a.state !== 'idle' || !a.zone) continue;
+        for (let j = i + 1; j < actors.length; j++) {
+          const b = actors[j];
+          if (b.roomId !== a.roomId || b.state !== 'idle') continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const d = Math.hypot(dx, dy);
+          const minSep = 42;
+          if (d > 0.1 && d < minSep) {
+            const push = (minSep - d) * 0.45 * dt * 6;
+            const ux = dx / d, uy = dy / d;
+            const nax = a.x - ux * push, nay = a.y - uy * push;
+            const nbx = b.x + ux * push, nby = b.y + uy * push;
+            if (!hitsAnyDesk(a.zone, nax, nay, 15)) { a.x = nax; a.y = nay; }
+            if (!hitsAnyDesk(b.zone, nbx, nby, 15)) { b.x = nbx; b.y = nby; }
+          }
         }
       }
 
