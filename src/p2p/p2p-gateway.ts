@@ -23,6 +23,7 @@ import { formatBacklogItemLine, formatModeSummary, initialPolicyRequiresGrant, t
 import { p2pRuntimeRoot } from "./mode-grant";
 import type { P2PControlAction } from "./p2p-daemon";
 import { sanitizeInline, type P2PAgentType } from "./protocol";
+import { pickEnglishAgentName } from "./session-naming";
 import {
   extractRemoteHostHint,
   inspectCodexRolloutState,
@@ -31,6 +32,7 @@ import {
   type ClaudeBridgeRoomEnrichment,
   type UiClientSurface,
   type UiPeerSnapshot,
+  type UiPresenceEvent,
   type UiRoomSnapshot,
   type UiSoloSession,
   type UiThrowEvent,
@@ -250,6 +252,8 @@ export class P2PGatewayServer {
   /** Recent room throw events (deduped by messageId, ring buffer max 40, in-memory only). */
   private readonly uiRecentThrows: UiThrowEvent[] = [];
   private readonly uiSeenThrowIds = new Map<string, number>();
+  /** Dedup map for presence lifecycle animations (`join`/`leave`/`kicked`/`window_closed`/`timeout`). */
+  private readonly uiSeenPresenceKeys = new Map<string, number>();
   /** Per-peer recent message timestamps (60s rolling window for `super`-busy intensity). */
   private readonly peerMsgTimestamps = new Map<string, number[]>();
   private uiSnapshotPushTimer: ReturnType<typeof setInterval> | null = null;
@@ -754,6 +758,39 @@ export class P2PGatewayServer {
       streamCloseFns: new Set(),
       lastActivityAt: Date.now(),
     };
+
+    node.on("peerJoined", (peer: { peerId: string; displayName: string; agentType: string }) => {
+      if (!node.currentRoomId) return;
+      this.emitUiPresence({
+        kind: "join",
+        roomId: node.currentRoomId,
+        peerId: peer.peerId,
+        displayName: peer.displayName || peer.peerId,
+        agentType: peer.agentType || "unknown",
+        ts: Date.now(),
+      });
+    });
+
+    node.on("peerLeft", (ev: { peer: { peerId: string; displayName: string; agentType: string }; graceful: boolean; reason?: string }) => {
+      if (!node.currentRoomId || !ev?.peer) return;
+      const rawReason = ev.reason;
+      const kind: UiPresenceEvent["kind"] =
+        rawReason === "kicked"
+          ? "kicked"
+          : rawReason === "window_closed"
+            ? "window_closed"
+            : rawReason === "timeout" || !ev.graceful
+              ? "timeout"
+              : "leave";
+      this.emitUiPresence({
+        kind,
+        roomId: node.currentRoomId,
+        peerId: ev.peer.peerId,
+        displayName: ev.peer.displayName || ev.peer.peerId,
+        agentType: ev.peer.agentType || "unknown",
+        ts: Date.now(),
+      });
+    });
 
     node.on("messageSent", (ev: P2PMessageSentEvent) => {
       this.recordUiThrow({
@@ -1433,6 +1470,28 @@ export class P2PGatewayServer {
     return fresh.length;
   }
 
+  /** Broadcast a deduplicated presence lifecycle event (`join`/`leave`/`kicked`/`window_closed`/`timeout`) to `/ui/events`. */
+  private emitUiPresence(params: Omit<UiPresenceEvent, "type">): void {
+    const now = Date.now();
+    // Deduplicate across multiple local hosted sessions in the same room observing the same peer event (2.5s bucket)
+    const dedupKey = `${params.kind}\0${params.roomId}\0${params.peerId}`;
+    const prev = this.uiSeenPresenceKeys.get(dedupKey);
+    if (prev && now - prev < 2_500) return;
+    this.uiSeenPresenceKeys.set(dedupKey, now);
+    if (this.uiSeenPresenceKeys.size > 200) {
+      const oldest = this.uiSeenPresenceKeys.keys().next().value;
+      if (oldest) this.uiSeenPresenceKeys.delete(oldest);
+    }
+    const ev: UiPresenceEvent = { type: "presence", ...params };
+    for (const fn of [...this.uiSseListeners]) {
+      try {
+        fn("presence", ev);
+      } catch {
+        this.uiSseListeners.delete(fn);
+      }
+    }
+  }
+
   private recordUiThrow(params: Omit<UiThrowEvent, "type">): void {
     const now = Date.now();
     // Deduplicate across multiple local hosted sessions observing the same room message
@@ -1714,6 +1773,17 @@ export class P2PGatewayServer {
     }
 
     // Merge rich Claude bridge room rosters (upgrades proxy-only Claude rooms from bare peerId to real names/roles/activity!)
+    // CRITICAL: NEVER let a stale/cached peer view from another room resurrect a local peer that just moved to a different room!
+    const peerAuthoritativeRoom = new Map<string, string>();
+    for (const sess of this.sessions.values()) {
+      if (sess.node.active && sess.node.currentRoomId && sess.node.currentPeerId) {
+        peerAuthoritativeRoom.set(sess.node.currentPeerId, sess.node.currentRoomId);
+      }
+    }
+    for (const enriched of this.cachedClaudeRoomEnrichments) {
+      if (enriched.selfPeerId) peerAuthoritativeRoom.set(enriched.selfPeerId, enriched.roomId);
+    }
+
     for (const enriched of this.cachedClaudeRoomEnrichments) {
       let bucket = roomMap.get(enriched.roomId);
       if (!bucket) {
@@ -1721,6 +1791,8 @@ export class P2PGatewayServer {
         roomMap.set(enriched.roomId, bucket);
       }
       for (const p of enriched.peers) {
+        const authRoom = peerAuthoritativeRoom.get(p.peerId);
+        if (authRoom && authRoom !== enriched.roomId) continue;
         const existing = bucket.peers.get(p.peerId);
         const remoteHost = p.local ? undefined : extractRemoteHostHint(p.endpoints);
         const auth = hostedPeerAuthority.get(p.peerId);
@@ -1789,7 +1861,7 @@ export class P2PGatewayServer {
       }
     }
 
-    const rooms: UiRoomSnapshot[] = [...roomMap.entries()].map(([roomId, b]) => {
+      const rooms: UiRoomSnapshot[] = [...roomMap.entries()].map(([roomId, b]) => {
       const peers = [...b.peers.values()].sort((a, c) => (a.joinNumber ?? 9999) - (c.joinNumber ?? 9999));
       return {
         roomId,
@@ -2006,6 +2078,17 @@ export class P2PGatewayServer {
       // 1. Leave all gateway-hosted sessions in this room
       for (const [key, sess] of [...this.sessions.entries()]) {
         if (sess.node.currentRoomId !== roomId) continue;
+        const st = sess.node.getStatus();
+        if (st.peerId) {
+          this.emitUiPresence({
+            kind: "leave",
+            roomId,
+            peerId: st.peerId,
+            displayName: st.displayName || st.peerId,
+            agentType: sess.agentType,
+            ts: Date.now(),
+          });
+        }
         this.cleanupHostedSessionResources(sess);
         await sess.node.leave().catch(() => {});
         removeSessionToken(key, this.runtimeRoot);
@@ -2051,7 +2134,18 @@ export class P2PGatewayServer {
       // 1. Hosted session match
       for (const [key, sess] of [...this.sessions.entries()]) {
         if (sess.node.currentPeerId === peerId && (!fromRoomId || sess.node.currentRoomId === fromRoomId)) {
+          const leaveRoomId = sess.node.currentRoomId || fromRoomId;
           const name = sess.node.getStatus().displayName || peerId;
+          if (leaveRoomId) {
+            this.emitUiPresence({
+              kind: "leave",
+              roomId: leaveRoomId,
+              peerId,
+              displayName: name,
+              agentType: sess.agentType,
+              ts: Date.now(),
+            });
+          }
           this.cleanupHostedSessionResources(sess);
           await sess.node.leave().catch(() => {});
           removeSessionToken(key, this.runtimeRoot);
@@ -2073,6 +2167,14 @@ export class P2PGatewayServer {
           signal: AbortSignal.timeout(3_000),
         }).catch(() => null);
         if (res?.ok) {
+          // Immediately remove proxy route & wait briefly so sibling peers process `peer_leaving` before snapshot!
+          for (const [pk, reg] of [...this.proxyRoutes.entries()]) {
+            if (reg.peerId === peerId && (!fromRoomId || reg.roomId === fromRoomId)) {
+              this.proxyRoutes.delete(pk);
+              this.router.unregisterTarget(reg.roomId, reg.peerId);
+            }
+          }
+          await new Promise((r) => setTimeout(r, 80));
           const snapshot = await this.broadcastUiSnapshotNow();
           return Response.json({ ok: true, message: `已将 ${peerId} 移出房间回到庭院`, snapshot });
         }
@@ -2189,7 +2291,8 @@ export class P2PGatewayServer {
           );
           const res = await sess.node.join({
             ...joinOptsBase,
-            ...(solo?.displayName ? { name: solo.displayName, explicitName: false } : {}),
+            name: pickEnglishAgentName(sessKey),
+            explicitName: false,
           });
           writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
           this.notifyHostedSessionRoomJoined(sess, res);
@@ -2206,7 +2309,8 @@ export class P2PGatewayServer {
           sess.codexQueueContext = { threadId: tid, desktop: isGui, pathEnv: process.env.PATH };
           const res = await sess.node.join({
             ...joinOptsBase,
-            ...(solo?.displayName ? { name: solo.displayName, explicitName: false } : {}),
+            name: pickEnglishAgentName(sessKey),
+            explicitName: false,
           });
           writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
           this.notifyHostedSessionRoomJoined(sess, res);
@@ -2240,7 +2344,8 @@ export class P2PGatewayServer {
               );
               const res = await sess.node.join({
                 ...joinOptsBase,
-                ...(solo.displayName ? { name: solo.displayName, explicitName: false } : {}),
+                name: pickEnglishAgentName(sessKey),
+                explicitName: false,
               });
               writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
               this.notifyHostedSessionRoomJoined(sess, res);
@@ -2262,7 +2367,8 @@ export class P2PGatewayServer {
               sess.codexQueueContext = { threadId: tid, desktop: false, pathEnv: process.env.PATH };
               const res = await sess.node.join({
                 ...joinOptsBase,
-                ...(solo.displayName ? { name: solo.displayName, explicitName: false } : {}),
+                name: pickEnglishAgentName(sessKey),
+                explicitName: false,
               });
               writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
               this.notifyHostedSessionRoomJoined(sess, res);
@@ -3141,6 +3247,16 @@ export class P2PGatewayServer {
           try {
             const res = await node.join(body.options);
             writeSessionToken(sessionKey, sess.sessionToken, this.runtimeRoot);
+            if (res.roomId && res.peerId) {
+              this.emitUiPresence({
+                kind: "join",
+                roomId: res.roomId,
+                peerId: res.peerId,
+                displayName: res.displayName || res.peerId,
+                agentType: sess.agentType,
+                ts: Date.now(),
+              });
+            }
             return Response.json({ ok: true, data: res, sessionToken: sess.sessionToken });
           } catch (err) {
             if (isNewSession) {
@@ -3150,7 +3266,18 @@ export class P2PGatewayServer {
           }
         }
         case "leave": {
+          const st = node.getStatus();
           const res = await node.leave();
+          if (st.roomId && st.peerId) {
+            this.emitUiPresence({
+              kind: "leave",
+              roomId: st.roomId,
+              peerId: st.peerId,
+              displayName: st.displayName || st.peerId,
+              agentType: sess.agentType,
+              ts: Date.now(),
+            });
+          }
           this.cleanupHostedSessionResources(sess);
           removeSessionToken(sessionKey, this.runtimeRoot);
           this.parkedMailboxes.delete(sessionKey);
@@ -3472,6 +3599,17 @@ export class P2PGatewayServer {
           if (!res.ok) {
             return Response.json({ ok: false, data: res, error: res.info }, { status: 400 });
           }
+          // Emit `kicked` presence event for all kick outcomes (including remote_blocked or external local proxy)
+          if (node.currentRoomId && res.targetPeerId) {
+            this.emitUiPresence({
+              kind: "kicked",
+              roomId: node.currentRoomId,
+              peerId: res.targetPeerId,
+              displayName: res.targetName || res.targetPeerId,
+              agentType: hostedTarget?.agentType ?? "unknown",
+              ts: Date.now(),
+            });
+          }
           // If target was a locally hosted session (e.g. Agy/Codex/CLI or parked Claude mailbox — even offline/unlinked),
           // cleanly force it to leave and wipe its persisted snapshot so it never comes back as a zombie!
           if (hostedTarget && res.action === "local_kicked") {
@@ -3481,6 +3619,7 @@ export class P2PGatewayServer {
             removeSessionToken(targetKey, this.runtimeRoot);
             this.parkedMailboxes.delete(targetKey);
             this.sessions.delete(targetKey);
+            void this.broadcastUiSnapshotNow();
           }
           return Response.json({ ok: true, data: res });
         }

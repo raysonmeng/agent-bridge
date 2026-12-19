@@ -35,6 +35,7 @@ If the user runs bare `/abg` or `/abg help`, display this concise cheat-sheet im
 
 Otherwise route to the native MCP tools:
 - `join <room> [--key <key>|--public] [--peer <url,...>] [--name <name>] [--role <desc>] [--notify <short|id,...>] [--leader]` → `abg_room_join`
+  - If the user did not pass `--name`, either pick a crisp short English name / 2–4 char role nickname (never long directory paths or sentences) or omit `--name` to auto-assign a collision-free short English name (`#01 Maya`, `#02 Felix`).
   - If the returned summary includes a `Monitor` fallback `curl` command (window launched without native push channel), immediately arm the built-in `Monitor` tool with that exact command.
 - `rooms` / `list` → `abg_room_rooms`
 - `invite` → `abg_room_invite`

@@ -72,6 +72,7 @@ import {
   type RoomVisitLeaveReason,
   type RoomVisitRecord,
 } from "./room-history";
+import { pickEnglishAgentName } from "./session-naming";
 import type { GatewayInboundSocket, P2PPortRouter } from "./port-router";
 import {
   listGatewayRooms,
@@ -1750,7 +1751,21 @@ export class P2PRoomNode extends EventEmitter {
       }
       const otherCount = Math.max(0, this.knownPeers.size - 1);
       const nextNum = Math.max(maxNum, otherCount) + 1;
-      const baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+      let baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+      // Room-level collision avoidance for auto-assigned names (`explicitName === false`):
+      // if another peer in this room already has the same bare name, step to the next free
+      // English name from the 600+ pool so two sessions in one room never collide!
+      if (options.explicitName === false) {
+        const takenNames = new Set<string>();
+        for (const p of this.knownPeers.values()) {
+          if (p.peerId === peerId) continue;
+          const bare = p.displayName.replace(/^#\d+\s+/, "").trim().toLowerCase();
+          if (bare) takenNames.add(bare);
+        }
+        if (takenNames.has(baseName.toLowerCase())) {
+          baseName = pickEnglishAgentName(`${peerId}:${this.opts.snapshotKey ?? ""}:${nextNum}`, takenNames);
+        }
+      }
       const numberedName = sanitizeInline(`${formatJoinNumber(nextNum)} ${baseName}`, 40);
       this.selfPeer = {
         ...this.selfPeer,
@@ -4129,7 +4144,7 @@ export class P2PRoomNode extends EventEmitter {
 
     if (peer) {
       this.persistSnapshotNow();
-      this.emit("peerLeft", { peer, graceful: true });
+      this.emit("peerLeft", { peer, graceful: true, reason: leaveReason });
     }
   }
 
@@ -4210,7 +4225,7 @@ export class P2PRoomNode extends EventEmitter {
       }
       this.persistSnapshotNow();
       this.emit("peerOffline", entry.peer);
-      this.emit("peerLeft", { peer: entry.peer, graceful: false });
+      this.emit("peerLeft", { peer: entry.peer, graceful: false, reason: "timeout" });
       return;
     }
 

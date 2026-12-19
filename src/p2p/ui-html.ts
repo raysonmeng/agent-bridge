@@ -128,6 +128,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       <div class="controls">
         <button id="btnFocusAll" title="回到全景视角 (Esc)">全景</button>
         <button id="btnFocusPlaza" title="聚焦未入房庭院">庭院</button>
+        <button id="btnRecompact" title="整理工位与房间尺寸（消除离房空位）">整理工位</button>
         <button id="btnCurfew" title="宵禁模式：所有人回自己工位坐好（摸鱼也在工位上，仍可正常说话与聊天）">宵禁</button>
         <button id="btnHideStale" title="隐藏超过 24 小时无活动的旧房间">过滤旧房</button>
         <button id="btnMode" class="active">实时本机</button>
@@ -360,6 +361,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         showToast('演示模式下仅预览，切回「实时本机」即可执行真实操作', true);
         return false;
       }
+      actionInFlightCount++;
       try {
         const res = await fetch('/ui/action', {
           method: 'POST',
@@ -385,6 +387,8 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       } catch (err) {
         showToast('网络请求失败: ' + String(err), true);
         return false;
+      } finally {
+        actionInFlightCount = Math.max(0, actionInFlightCount - 1);
       }
     }
 
@@ -418,6 +422,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     let selectedId = null;
     let focusedRoomId = null;
     let hoveredTarget = null;
+    let lastHoveredActorId = null;
     let followSelected = false;
     let userHasCamera = false;
     let time = 0;
@@ -425,6 +430,25 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     let lastSnapshot = null;
     let viewW = 1200, viewH = 800, dpr = 1;
     let floorPatternCache = { theme: null, room: null, yard: null };
+    /** Stable room display order so rooms NEVER swap left/right positions mid-drag or when one peer turns busy! */
+    const roomOrderIndex = new Map();
+    let nextRoomOrderSeq = 0;
+    /**
+     * Sticky seat slots & monotonic layout bounds:
+     * - Existing peers/solos keep their exact slot index (col, row) when others join or leave.
+     * - New arrivals fill the first vacant slot freed by someone leaving, or append at the end.
+     * - Room cols/rows/width/height & plaza cols/rows only grow during a live session (never shrink and shift everyone!).
+     * - Clicking "整理工位" or refreshing the page resets sticky slots & compacts everything cleanly.
+     */
+    const roomSeatSlots = new Map();
+    const roomHighWater = new Map();
+    const plazaSeatSlots = new Map();
+    let plazaHighWaterCols = 0;
+    let plazaHighWaterRows = 0;
+    let plazaHighWaterInnerW = 0;
+    let plazaHighWaterY = 0;
+    /** Track in-flight UI drag action to avoid SSE snapshot race overwriting optimistic move mid-flight. */
+    let actionInFlightCount = 0;
 
     const cam = { x: 420, y: 260, zoom: 0.9, tx: 420, ty: 260, tzoom: 0.9 };
     const pointer = { dragging: false, moved: false, sx: 0, sy: 0, cx: 0, cy: 0 };
@@ -462,6 +486,11 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     const particles = [];
     const portalFlashes = new Map();
     const seenThrowIds = new Set();
+    /** Recent server-pushed leave reasons keyed by roomId+peerId (distinguishes kicked/killed vs graceful leave!). */
+    const recentLeaveKinds = new Map();
+    /** Active departure ghosts so leaving / kicked / window-closed actors play a distinct exit animation before vanishing! */
+    const departingEffects = [];
+    let hasLoadedInitialSnapshot = false;
 
     function hashStr(s) {
       let h = 2166136261;
@@ -605,26 +634,58 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       return score;
     }
 
+    function allocateStickySlots(slotMap, activeIds) {
+      const activeSet = new Set(activeIds);
+      for (const id of [...slotMap.keys()]) {
+        if (!activeSet.has(id)) slotMap.delete(id);
+      }
+      const used = new Set(slotMap.values());
+      for (const id of activeIds) {
+        if (slotMap.has(id)) continue;
+        let idx = 0;
+        while (used.has(idx)) idx++;
+        slotMap.set(id, idx);
+        used.add(idx);
+      }
+      let maxSlot = -1;
+      for (const idx of slotMap.values()) {
+        if (idx > maxSlot) maxSlot = idx;
+      }
+      return maxSlot + 1;
+    }
+
     function computeRoomLayout(room, nowMs) {
       const peers = room.peers || [];
       const regulars = peers.filter(p => p.local || p.pairedMachine);
       const visitors = peers.filter(p => !p.local && !p.pairedMachine);
       const hasRemote = peers.some(p => !p.local);
-      const n = Math.max(1, regulars.length);
-      const cols = n <= 2 ? n : n <= 6 ? 3 : n <= 12 ? 4 : 5;
-      const rows = Math.ceil(n / cols);
+      let slotMap = roomSeatSlots.get(room.roomId);
+      if (!slotMap) {
+        slotMap = new Map();
+        roomSeatSlots.set(room.roomId, slotMap);
+      }
+      const slotCount = Math.max(1, allocateStickySlots(slotMap, regulars.map(p => p.peerId)));
+      const prevHW = roomHighWater.get(room.roomId);
+      const targetCols = slotCount <= 2 ? slotCount : slotCount <= 6 ? 3 : slotCount <= 12 ? 4 : 5;
+      // Keep columns sticky once set so existing peers stay in the exact same (col, row) coordinates!
+      const cols = prevHW ? prevHW.cols : targetCols;
+      const neededRows = Math.max(1, Math.ceil(slotCount / cols));
+      const rows = prevHW ? Math.max(prevHW.rows, neededRows) : neededRows;
       const deskStepX = 116;
       const deskStepY = 98;
       const padX = 46;
-      const visitorW = visitors.length > 0 ? 128 : 0;
-      const minRoomW = n === 1 ? 260 : n === 2 ? 330 : 370;
+      const visitorW = visitors.length > 0 ? 128 : (prevHW ? prevHW.visitorW : 0);
+      const minRoomW = cols === 1 ? 260 : cols === 2 ? 330 : 370;
       const gridW = cols * deskStepX;
-      const w = Math.max(minRoomW, padX * 2 + gridW + visitorW + (visitors.length > 0 ? 22 : 0));
+      const rawW = Math.max(minRoomW, padX * 2 + gridW + visitorW + (visitorW > 0 ? 22 : 0));
+      const w = prevHW ? Math.max(prevHW.w, rawW) : rawW;
       const visitorMinH = visitors.length > 0 ? Math.max(130, 52 + visitors.length * 42) : 0;
       const mainH = WALL_H + 56 + rows * deskStepY + 66;
-      const h = Math.max(246, mainH, WALL_H + 46 + visitorMinH);
+      const rawH = Math.max(246, mainH, WALL_H + 46 + visitorMinH);
+      const h = prevHW ? Math.max(prevHW.h, rawH) : rawH;
+      roomHighWater.set(room.roomId, { cols, rows, w, h, visitorW });
       return {
-        regulars, visitors, hasRemote, cols, rows, deskStepX, deskStepY, visitorW, w, h,
+        regulars, visitors, hasRemote, cols, rows, deskStepX, deskStepY, visitorW, w, h, slotMap,
         stale: isRoomStale(room, nowMs),
       };
     }
@@ -673,11 +734,21 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       const nowMs = snap.ts || Date.now();
       const rawRooms = (snap.rooms || []).slice();
       const filteredRooms = hideStaleRooms ? rawRooms.filter(r => !isRoomStale(r, nowMs)) : rawRooms;
-      filteredRooms.sort((a, b) => {
-        const diff = roomActiveScore(b, nowMs) - roomActiveScore(a, nowMs);
-        if (diff !== 0) return diff;
-        return (b.peerCount || 0) - (a.peerCount || 0);
-      });
+      // Assign initial order by activity/size ONCE when first seen, then KEEP room positions STABLE!
+      // Otherwise dragging a busy agent into room B suddenly makes room B swap places with room A,
+      // causing every agent in room A/B to visually scatter across rooms!
+      const unseen = filteredRooms.filter(r => !roomOrderIndex.has(r.roomId));
+      if (unseen.length > 0) {
+        unseen.sort((a, b) => {
+          const diff = roomActiveScore(b, nowMs) - roomActiveScore(a, nowMs);
+          if (diff !== 0) return diff;
+          return (b.peerCount || 0) - (a.peerCount || 0) || a.roomId.localeCompare(b.roomId);
+        });
+        for (const r of unseen) {
+          roomOrderIndex.set(r.roomId, nextRoomOrderSeq++);
+        }
+      }
+      filteredRooms.sort((a, b) => (roomOrderIndex.get(a.roomId) ?? 9999) - (roomOrderIndex.get(b.roomId) ?? 9999));
       const solos = (snap.solos || []).slice();
 
       zones.length = 0;
@@ -691,6 +762,15 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       const roomGapX = 34;
       const roomGapY = 34;
       const maxRowW = 1120;
+
+      // Clean up sticky maps for rooms that completely disappeared from snapshot
+      const activeRoomIdSet = new Set(filteredRooms.map(r => r.roomId));
+      for (const rid of [...roomSeatSlots.keys()]) {
+        if (!activeRoomIdSet.has(rid)) {
+          roomSeatSlots.delete(rid);
+          roomHighWater.delete(rid);
+        }
+      }
 
       const roomRects = [];
       let curX = hostPadX;
@@ -713,20 +793,28 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
 
       const roomsBottom = roomRects.length > 0 ? (curY + rowH) : (hostHeadH + yardTopH);
 
-      // Compute solo courtyard layout so ZERO solo desks ever overflow hostFrame
+      // Compute solo courtyard layout with sticky slots & monotonic dimensions so joining/leaving NEVER shifts other solos!
       const soloStepX = 114;
       const soloStepY = 98;
       const soloCount = solos.length;
-      const desiredHostInnerW = Math.max(contentRight - hostPadX, soloCount > 0 ? Math.min(soloCount, 6) * soloStepX + 60 : 520);
-      const plazaInnerW = Math.max(460, desiredHostInnerW);
-      const plazaCols = Math.max(2, Math.floor((plazaInnerW - 56) / soloStepX));
-      const plazaRows = soloCount > 0 ? Math.ceil(soloCount / plazaCols) : 0;
-      const plazaH = soloCount > 0 ? Math.max(150, 56 + plazaRows * soloStepY + 46) : 96;
+      const soloSlotCount = allocateStickySlots(plazaSeatSlots, solos.map(s => s.id));
+      const rawHostInnerW = Math.max(contentRight - hostPadX, soloSlotCount > 0 ? Math.min(soloSlotCount, 6) * soloStepX + 60 : 520);
+      const plazaInnerW = Math.max(460, rawHostInnerW, plazaHighWaterInnerW);
+      plazaHighWaterInnerW = plazaInnerW;
+      const computedPlazaCols = Math.max(2, Math.floor((plazaInnerW - 56) / soloStepX));
+      const plazaCols = plazaHighWaterCols > 0 ? plazaHighWaterCols : computedPlazaCols;
+      plazaHighWaterCols = plazaCols;
+      const neededPlazaRows = soloSlotCount > 0 ? Math.ceil(soloSlotCount / plazaCols) : 0;
+      const plazaRows = Math.max(plazaHighWaterRows, neededPlazaRows);
+      plazaHighWaterRows = plazaRows;
+      const plazaH = plazaRows > 0 ? Math.max(150, 56 + plazaRows * soloStepY + 46) : 96;
 
       const hostX = 0;
       const hostY = 0;
       const hostW = plazaInnerW + hostPadX * 2;
-      const plazaY = roomsBottom + (roomRects.length > 0 ? 28 : 4);
+      const rawPlazaY = roomsBottom + (roomRects.length > 0 ? 28 : 4);
+      const plazaY = plazaHighWaterY > 0 ? Math.max(plazaHighWaterY, rawPlazaY) : rawPlazaY;
+      plazaHighWaterY = plazaY;
       const hostH = plazaY + plazaH + 26;
 
       hostFrame = {
@@ -747,7 +835,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       // Build rooms
       for (const rr of roomRects) {
         const { room, meta, x, y, w, h } = rr;
-        const mainAreaW = w - meta.visitorW - (meta.visitors.length > 0 ? 18 : 0);
+        const mainAreaW = w - meta.visitorW - (meta.visitorW > 0 ? 18 : 0);
         const gridW = meta.cols * meta.deskStepX;
         const gridOriginX = x + Math.max(28, (mainAreaW - gridW) / 2);
         const gridOriginY = y + WALL_H + 54;
@@ -756,11 +844,12 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         const deskByPeerId = new Map();
         for (let i = 0; i < meta.regulars.length; i++) {
           const p = meta.regulars[i];
-          const col = i % meta.cols;
-          const row = Math.floor(i / meta.cols);
+          const slotIdx = meta.slotMap.get(p.peerId) ?? i;
+          const col = slotIdx % meta.cols;
+          const row = Math.floor(slotIdx / meta.cols);
           const dx = Math.round(gridOriginX + col * meta.deskStepX + meta.deskStepX * 0.5);
           const dy = Math.round(gridOriginY + row * meta.deskStepY);
-          const desk = placeDeskSlot(null, { x: dx, y: dy }, i, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
+          const desk = placeDeskSlot(null, { x: dx, y: dy }, slotIdx, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
           desks.push(desk);
           deskByPeerId.set(p.peerId, desk);
         }
@@ -813,6 +902,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
             // Check if this peer just landed from a user drag-and-drop -> spawn at exact drop spot & walk to seat!
             let initX = homeX, initY = homeY;
             let dropBubble = null;
+            let spawnedFresh = false;
             for (const [key, drop] of [...pendingDrops.entries()]) {
               if (drop.targetRoomId === room.roomId && (Date.now() - drop.ts < 8000)) {
                 const matchName = drop.name && (p.displayName || '').includes(drop.name.replace(/^#\d+\s+/, ''));
@@ -822,9 +912,18 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
                   dropBubble = { text: '报到！', ttl: 2.2, maxTtl: 2.2, kind: 'task', ambient: false };
                   spawnParticles(initX, initY - 14, '#22c55e', 14);
                   pendingDrops.delete(key);
+                  spawnedFresh = true;
                   break;
                 }
               }
+            }
+            // Genuine new arrival into an already-loaded room -> crisp emerald warp-in beam + landing bounce!
+            let spawnBeam = 0;
+            if (!spawnedFresh && hasLoadedInitialSnapshot) {
+              spawnBeam = 1.0;
+              dropBubble = { text: '报到！', ttl: 2.2, maxTtl: 2.2, kind: 'chat', ambient: false };
+              rings.push({ x: initX, y: initY - 6, r: 6, maxR: 46, alpha: 0.9, color: '#22c55e' });
+              spawnParticles(initX, initY - 18, '#34d399', 14);
             }
             a = {
               id: aid,
@@ -872,6 +971,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
               chatTimer: 0,
               bubble: dropBubble,
               hitFlash: dropBubble ? 1.0 : 0,
+              spawnBeam,
+              selectPop: spawnBeam > 0 ? 0.9 : 0,
+              waveTimer: spawnBeam > 0 ? 1.2 : 0,
               mailboxCount: p.backlogCount || 0,
               stuckTime: 0,
               hash: hashStr(aid),
@@ -879,7 +981,10 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
             resolveActorStaticCollisions(a);
             actorById.set(aid, a);
           } else {
-            const layoutMoved = Math.hypot(a.homeX - homeX, a.homeY - homeY) > 6 || a.zone?.id !== z.id;
+            const prevZoneX = a.zone ? a.zone.x : z.x;
+            const prevZoneY = a.zone ? a.zone.y : z.y;
+            const zoneMoved = Math.abs(prevZoneX - z.x) > 2 || Math.abs(prevZoneY - z.y) > 2;
+            const layoutMoved = Math.hypot(a.homeX - homeX, a.homeY - homeY) > 6 || a.zone?.id !== z.id || zoneMoved;
             const prevState = a.state;
             a.zone = z;
             a.actorKind = 'peer';
@@ -920,6 +1025,11 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
             a.homeX = homeX; a.homeY = homeY;
             if (p.backlogCount) a.mailboxCount = Math.max(a.mailboxCount, p.backlogCount);
             if (layoutMoved) {
+              // Shift roaming actor by the exact zone delta so everyone rides smoothly with their room/courtyard!
+              if (zoneMoved) {
+                a.x += (z.x - prevZoneX);
+                a.y += (z.y - prevZoneY);
+              }
               a.waypoints = [];
               if (state !== 'idle' || a.x < z.x + 16 || a.x > z.x + z.w - 16 || a.y < z.floorY + 16 || a.y > z.y + z.h - 16) {
                 a.x = homeX; a.y = homeY; a.tx = homeX; a.ty = homeY;
@@ -935,18 +1045,19 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         }
       }
 
-      // Build solo courtyard inside hostFrame
+      // Build solo courtyard inside hostFrame (fixed-origin sticky grid so adding/removing a solo NEVER shifts others!)
       const plazaDesks = [];
-      const soloGridW = Math.min(soloCount, plazaCols) * soloStepX;
+      const soloGridW = plazaCols * soloStepX;
       const soloOriginX = hostX + hostPadX + Math.max(24, (plazaInnerW - soloGridW) / 2);
       const soloOriginY = plazaY + 54;
       for (let i = 0; i < solos.length; i++) {
         const s = solos[i];
-        const col = i % plazaCols;
-        const row = Math.floor(i / plazaCols);
+        const slotIdx = plazaSeatSlots.get(s.id) ?? i;
+        const col = slotIdx % plazaCols;
+        const row = Math.floor(slotIdx / plazaCols);
         const dx = Math.round(soloOriginX + col * soloStepX + soloStepX * 0.5);
         const dy = Math.round(soloOriginY + row * soloStepY);
-        plazaDesks.push(placeDeskSlot(null, { x: dx, y: dy }, i, s.id, s.displayName || s.id, s.agentType, s.surface || 'cli'));
+        plazaDesks.push(placeDeskSlot(null, { x: dx, y: dy }, slotIdx, s.id, s.displayName || s.id, s.agentType, s.surface || 'cli'));
       }
 
       const plazaZone = {
@@ -1047,7 +1158,10 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           resolveActorStaticCollisions(a);
           actorById.set(aid, a);
         } else {
-          const layoutMoved = Math.hypot(a.homeX - seat.x, a.homeY - seat.y) > 6 || a.zone?.id !== plazaZone.id;
+          const prevZoneX = a.zone ? a.zone.x : plazaZone.x;
+          const prevZoneY = a.zone ? a.zone.y : plazaZone.y;
+          const zoneMoved = Math.abs(prevZoneX - plazaZone.x) > 2 || Math.abs(prevZoneY - plazaZone.y) > 2;
+          const layoutMoved = Math.hypot(a.homeX - seat.x, a.homeY - seat.y) > 6 || a.zone?.id !== plazaZone.id || zoneMoved;
           a.zone = plazaZone;
           a.actorKind = 'solo';
           a.soloId = s.id;
@@ -1077,6 +1191,10 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           a.desk = myDesk;
           a.homeX = seat.x; a.homeY = seat.y;
           if (layoutMoved) {
+            if (zoneMoved) {
+              a.x += (plazaZone.x - prevZoneX);
+              a.y += (plazaZone.y - prevZoneY);
+            }
             a.waypoints = [];
             if (st !== 'idle' || a.x < plazaZone.x + 14 || a.x > plazaZone.x + plazaZone.w - 14 || a.y < plazaZone.floorY + 14 || a.y > plazaZone.y + plazaZone.h - 14) {
               a.x = seat.x; a.y = seat.y; a.tx = seat.x; a.ty = seat.y;
@@ -1088,9 +1206,20 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       }
 
       for (const id of [...actorById.keys()]) {
-        if (!seenIds.has(id)) actorById.delete(id);
+        if (!seenIds.has(id)) {
+          const gone = actorById.get(id);
+          if (gone && hasLoadedInitialSnapshot && gone.actorKind === 'peer' && gone.roomId !== '__plaza__') {
+            const lkKey = gone.roomId + '\0' + gone.peerId;
+            const rec = recentLeaveKinds.get(lkKey);
+            const leaveKind = (rec && Date.now() - rec.ts < 12000) ? rec.kind : 'leave';
+            recentLeaveKinds.delete(lkKey);
+            spawnDepartureEffect(gone, leaveKind);
+          }
+          actorById.delete(id);
+        }
       }
       actors = [...actorById.values()];
+      hasLoadedInitialSnapshot = true;
 
       // Build remote satellite machine islands (outside hostFrame, neatly aligned on the right)
       const remoteHostMap = new Map();
@@ -1548,6 +1677,76 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       while (feedEl.children.length > 50) feedEl.removeChild(feedEl.lastChild);
     }
 
+    function spawnDepartureEffect(actor, kind) {
+      const copy = {
+        ...actor,
+        bubble: null,
+        moving: false,
+        selectPop: 0,
+        hoverPop: 0,
+        waveTimer: kind === 'leave' ? 1.2 : 0,
+      };
+      if (kind === 'kicked') {
+        // Kicked / killed: dramatic crimson blast + shockwave + spin-knockout flying out!
+        rings.push({ x: actor.x, y: actor.y - 12, r: 8, maxR: 72, alpha: 0.95, color: '#f43f5e' });
+        spawnParticles(actor.x, actor.y - 16, '#f43f5e', 18);
+        spawnParticles(actor.x, actor.y - 16, '#fbbf24', 10);
+        departingEffects.push({
+          actor: copy,
+          kind: 'kicked',
+          t: 0,
+          dur: 1.05,
+          sx: actor.x,
+          sy: actor.y,
+          vx: (actor.hash % 2 === 0 ? 1 : -1) * 145,
+          vy: -195,
+          spin: (actor.hash % 2 === 0 ? 1 : -1) * 9.5,
+          text: '被踢出局！',
+        });
+      } else if (kind === 'window_closed' || kind === 'timeout') {
+        // Window closed / dropped offline: cool pixel dissolve & fade upward
+        spawnParticles(actor.x, actor.y - 16, '#94a3b8', 12);
+        departingEffects.push({
+          actor: copy,
+          kind: 'closed',
+          t: 0,
+          dur: 1.0,
+          sx: actor.x,
+          sy: actor.y,
+          text: kind === 'timeout' ? '信号断开…' : '关窗下线',
+        });
+      } else {
+        // Graceful self-leave (abg leave or dragged out): friendly wave goodbye + soft float out!
+        rings.push({ x: actor.x, y: actor.y - 8, r: 6, maxR: 42, alpha: 0.75, color: '#38bdf8' });
+        spawnParticles(actor.x, actor.y - 18, '#7dd3fc', 10);
+        departingEffects.push({
+          actor: copy,
+          kind: 'leave',
+          t: 0,
+          dur: 1.15,
+          sx: actor.x,
+          sy: actor.y,
+          text: '先撤啦，拜拜～',
+        });
+      }
+    }
+
+    function handlePresenceEvent(ev) {
+      if (!ev || !ev.roomId || !ev.peerId) return;
+      if (ev.kind === 'kicked' || ev.kind === 'leave' || ev.kind === 'window_closed' || ev.kind === 'timeout') {
+        recentLeaveKinds.set(ev.roomId + '\0' + ev.peerId, { kind: ev.kind, ts: Date.now() });
+        // If actor is currently on canvas, play immediate departure effect and remove so it feels instant!
+        const aid = 'peer:' + ev.roomId + ':' + ev.peerId;
+        const cur = actorById.get(aid);
+        if (cur) {
+          recentLeaveKinds.delete(ev.roomId + '\0' + ev.peerId);
+          spawnDepartureEffect(cur, ev.kind);
+          actorById.delete(aid);
+          actors = [...actorById.values()];
+        }
+      }
+    }
+
     // ------------------------------------------------------------
     // Simulation Tick
     // ------------------------------------------------------------
@@ -1588,6 +1787,11 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       for (const a of actors) {
         a._frameX = a.x; a._frameY = a.y;
         if (a.hitFlash > 0) a.hitFlash = Math.max(0, a.hitFlash - dt * 2.5);
+        if (a.spawnBeam > 0) a.spawnBeam = Math.max(0, a.spawnBeam - dt * 1.15);
+        if (a.selectPop > 0) a.selectPop = Math.max(0, a.selectPop - dt * 1.6);
+        if (a.hoverPop > 0) a.hoverPop = Math.max(0, a.hoverPop - dt * 3.2);
+        if (a.hoverTalkCooldown > 0) a.hoverTalkCooldown = Math.max(0, a.hoverTalkCooldown - dt);
+        if (a.waveTimer > 0) a.waveTimer = Math.max(0, a.waveTimer - dt);
         if (a.bubble) {
           a.bubble.ttl -= dt;
           if (a.bubble.ttl <= 0) a.bubble = null;
@@ -2053,6 +2257,11 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         const sb = snapBacks[i];
         sb.t += dt / sb.dur;
         if (sb.t >= 1) snapBacks.splice(i, 1);
+      }
+      for (let i = departingEffects.length - 1; i >= 0; i--) {
+        const de = departingEffects[i];
+        de.t += dt / de.dur;
+        if (de.t >= 1) departingEffects.splice(i, 1);
       }
     }
 
@@ -2599,7 +2808,11 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       const seated = (a.state !== 'idle' || slacking) && !a.moving && a.desk;
       const working = (a.state === 'busy' || a.state === 'super') && !a.moving;
       const isHolo = a.trust !== 'local';
-      const bob = a.moving
+      const selectPop = a.selectPop || 0;
+      const hoverPop = a.hoverPop || 0;
+      const jumpHop = (selectPop > 0 ? Math.sin(selectPop * Math.PI) * 9.5 : 0) + (hoverPop > 0 ? Math.sin(hoverPop * Math.PI) * 3.2 : 0);
+      const waveActive = (a.waveTimer || 0) > 0;
+      const bob = jumpHop + (a.moving
         ? Math.abs(Math.sin(a.walkPhase)) * 3.4
         : working
           ? Math.sin(time * 16 + a.hash) * 0.9
@@ -2607,28 +2820,80 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
             ? Math.abs(Math.sin(time * 6 + a.hash)) * 1.4
             : slacking
               ? Math.sin(time * 2.2 + a.hash) * 1.2
-              : Math.sin(time * 2.5 + a.hash) * 0.7;
+              : Math.sin(time * 2.5 + a.hash) * 0.7);
       const outline = mapTheme === 'warm' ? 'rgba(30,41,59,0.55)' : 'rgba(226,232,240,0.22)';
 
       ctx.save();
       ctx.translate(a.x, a.y);
+      if (isHovered && !isSelected) {
+        ctx.scale(1.045, 1.045);
+      }
 
       if (a.state === 'offline') ctx.globalAlpha = 0.50;
       else if (isHolo) ctx.globalAlpha = 0.88;
 
-      // Ground shadow
+      // Ground shadow (shrinks subtly while jumping on select!)
+      const shadowScale = Math.max(0.65, 1 - jumpHop * 0.032);
       ctx.fillStyle = mapTheme === 'warm' ? 'rgba(30,25,18,0.22)' : 'rgba(0,0,0,0.42)';
       ctx.beginPath();
-      ctx.ellipse(0, 5, 11.5, 4.5, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 5, 11.5 * shadowScale, 4.5 * shadowScale, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Selection / Hover ring
-      if (isSelected || isHovered) {
-        ctx.strokeStyle = isSelected ? '#38bdf8' : 'rgba(125,211,252,0.8)';
-        ctx.lineWidth = isSelected ? 2.2 : 1.5;
+      // Selection / Hover ring (animated rotating dashed aura + pulsing spotlight when selected!)
+      if (isSelected) {
+        const pulse = 1 + Math.sin(time * 5) * 0.07;
+        // Soft cyan spotlight glow on floor
+        const sp = ctx.createRadialGradient(0, 3, 2, 0, 3, 24 * pulse);
+        sp.addColorStop(0, 'rgba(56,189,248,0.34)');
+        sp.addColorStop(1, 'rgba(56,189,248,0)');
+        ctx.fillStyle = sp;
+        ctx.beginPath();
+        ctx.ellipse(0, 3, 24 * pulse, 11 * pulse, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Inner solid ring
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.2;
         ctx.beginPath();
         ctx.ellipse(0, 4, 15.5, 7, 0, 0, Math.PI * 2);
         ctx.stroke();
+
+        // Outer animated dashed ring
+        ctx.save();
+        ctx.strokeStyle = 'rgba(125,211,252,0.85)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = -time * 22;
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 19.5 * pulse, 8.8 * pulse, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else if (isHovered) {
+        const hp = 1 + Math.sin(time * 4) * 0.04;
+        const hsp = ctx.createRadialGradient(0, 3, 2, 0, 3, 19 * hp);
+        hsp.addColorStop(0, 'rgba(125,211,252,0.22)');
+        hsp.addColorStop(1, 'rgba(125,211,252,0)');
+        ctx.fillStyle = hsp;
+        ctx.beginPath();
+        ctx.ellipse(0, 3, 19 * hp, 8.5 * hp, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(125,211,252,0.85)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 15.5 * hp, 7 * hp, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Arrival warp-in light pillar when a new agent enters the room!
+      if (a.spawnBeam > 0) {
+        const ba = Math.min(1, a.spawnBeam);
+        const beamGrad = ctx.createLinearGradient(0, -68, 0, 8);
+        beamGrad.addColorStop(0, 'rgba(52,211,153,0)');
+        beamGrad.addColorStop(0.5, 'rgba(52,211,153,' + (ba * 0.34).toFixed(2) + ')');
+        beamGrad.addColorStop(1, 'rgba(56,189,248,' + (ba * 0.45).toFixed(2) + ')');
+        ctx.fillStyle = beamGrad;
+        ctx.fillRect(-14 * ba, -68, 28 * ba, 76);
       }
 
       // Antigravity subtle rear halo (behind head/body)
@@ -2760,9 +3025,18 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         ctx.fillRect(-3.5, torsoY + 4, 7, 2);
       }
 
-      // Arms (typing when working, relaxed coffee/sway when slacking, gesturing when chatting, swinging when walking)
+      // Arms (waving cheerfully when clicked/selected, typing when working, relaxed coffee when slacking, gesturing when chatting)
       const armSwing = a.moving ? Math.sin(a.walkPhase) * 3.2 : 0;
-      if (working && seated) {
+      if (waveActive && !working) {
+        const wv = Math.sin(time * 18) * 2.4;
+        ctx.fillStyle = style.jacket;
+        ctx.fillRect(-10.5, torsoY + 1.5, 3.2, 6.5);
+        // Right arm raised high waving hello!
+        ctx.fillRect(7.3, torsoY - 5.5 + wv * 0.4, 3.2, 7.5);
+        ctx.fillStyle = style.skin;
+        ctx.fillRect(-10.2, torsoY + 7.5, 2.6, 2.4);
+        ctx.fillRect(7.6, torsoY - 7.5 + wv * 0.4, 2.8, 2.6);
+      } else if (working && seated) {
         const tapL = Math.sin(time * 22 + a.hash) > 0 ? -1.2 : 1;
         const tapR = -tapL;
         ctx.fillStyle = style.jacket;
@@ -2985,6 +3259,21 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         drawPixelCrown(ctx, 0, headY - 7.5 + crownFloat, 0.95);
       }
 
+      // Bouncing cyan pointer chevron above selected character so you never lose track of who is selected!
+      if (isSelected) {
+        const ptrY = headY - (a.isLeader ? 18 : 11) + Math.sin(time * 6) * 2.2;
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.moveTo(0, ptrY + 4.5);
+        ctx.lineTo(-4.5, ptrY - 1);
+        ctx.lineTo(4.5, ptrY - 1);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+
       // Status indicators (pixel icons, zero emojis!)
       if (a.state === 'super') {
         drawPixelFlame(ctx, 11, headY - 2, time * 10 + a.hash);
@@ -3185,8 +3474,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
 
     function drawProjectiles() {
       for (const r of rings) {
-        ctx.strokeStyle = 'rgba(16,185,129,' + r.alpha.toFixed(2) + ')';
-        ctx.lineWidth = 2;
+        const base = r.color === '#f43f5e' ? '244,63,94' : r.color === '#38bdf8' ? '56,189,248' : r.color === '#22c55e' ? '34,197,94' : '16,185,129';
+        ctx.strokeStyle = 'rgba(' + base + ',' + r.alpha.toFixed(2) + ')';
+        ctx.lineWidth = r.color === '#f43f5e' ? 3 : 2;
         ctx.beginPath();
         ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
         ctx.stroke();
@@ -3304,6 +3594,92 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       }
 
       drawProjectiles();
+
+      // Render departure effects (kicked/killed spin-knockout vs graceful wave goodbye vs window-closed dissolve)
+      for (const de of departingEffects) {
+        const u = Math.min(1, de.t);
+        ctx.save();
+        if (de.kind === 'kicked') {
+          // Comic knockout: red flash + spin + parabolic launch upward & out + shrinking fade!
+          const curX = de.sx + de.vx * u;
+          const curY = de.sy + de.vy * u + 260 * u * u;
+          const alpha = Math.max(0, 1 - Math.max(0, u - 0.35) / 0.65);
+          const sc = Math.max(0.3, 1 - u * 0.55);
+          ctx.globalAlpha = alpha;
+          ctx.translate(curX, curY - 12);
+          ctx.rotate(de.spin * u);
+          ctx.scale(sc, sc);
+          de.actor.x = 0; de.actor.y = 12;
+          drawActor(de.actor, P);
+          // Red X knockout overlay flash
+          if (u < 0.45) {
+            ctx.strokeStyle = '#f43f5e';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(-14, -14); ctx.lineTo(14, 14);
+            ctx.moveTo(14, -14); ctx.lineTo(-14, 14);
+            ctx.stroke();
+          }
+          ctx.restore();
+          // Floating knockout banner at origin
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, 1 - u);
+          ctx.font = '700 10px -apple-system, system-ui, sans-serif';
+          const tw = ctx.measureText(de.text).width + 14;
+          ctx.fillStyle = '#881337';
+          drawRoundRect(ctx, de.sx - tw * 0.5, de.sy - 46 - u * 22, tw, 18, 6);
+          ctx.fill();
+          ctx.strokeStyle = '#f43f5e';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.fillStyle = '#ffe4e6';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(de.text, de.sx, de.sy - 37 - u * 22);
+          ctx.restore();
+        } else if (de.kind === 'closed') {
+          // Window closed / disconnect: vertical pixel scanline dissolve
+          const alpha = Math.max(0, 1 - u);
+          ctx.globalAlpha = alpha * 0.85;
+          de.actor.x = de.sx; de.actor.y = de.sy - u * 16;
+          drawActor(de.actor, P);
+          ctx.restore();
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
+          const tw = ctx.measureText(de.text).width + 12;
+          ctx.fillStyle = mapTheme === 'warm' ? '#f1f5f9' : '#1e293b';
+          drawRoundRect(ctx, de.sx - tw * 0.5, de.sy - 48 - u * 18, tw, 17, 5);
+          ctx.fill();
+          ctx.fillStyle = '#94a3b8';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(de.text, de.sx, de.sy - 39.5 - u * 18);
+          ctx.restore();
+        } else {
+          // Graceful self-leave: gentle wave goodbye + soft blue fade out
+          const alpha = Math.max(0, 1 - Math.max(0, u - 0.25) / 0.75);
+          ctx.globalAlpha = alpha;
+          de.actor.x = de.sx + u * 14; de.actor.y = de.sy - u * 10;
+          drawActor(de.actor, P);
+          ctx.restore();
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
+          const tw = ctx.measureText(de.text).width + 14;
+          ctx.fillStyle = mapTheme === 'warm' ? '#ffffff' : '#0f172a';
+          drawRoundRect(ctx, de.sx - tw * 0.5, de.sy - 50 - u * 16, tw, 18, 6);
+          ctx.fill();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+          ctx.fillStyle = mapTheme === 'warm' ? '#0f172a' : '#e0f2fe';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(de.text, de.sx, de.sy - 41 - u * 16);
+          ctx.restore();
+        }
+      }
 
       // Spring snap-back animation when dropped on invalid empty canvas space
       for (const sb of snapBacks) {
@@ -3705,21 +4081,41 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           hoverTip.style.display = 'block';
         } else if (hoveredTarget && hoveredTarget.type === 'actor') {
           const a = hoveredTarget.actor;
-          const dragNote = a.movable ? ' · 可拖拽进出房间' : '';
-          const idleNote = (a.state !== 'busy' && a.state !== 'super' && a.lastWorkedAt) ? formatIdleDuration(a.lastWorkedAt, false) : '';
-          hoverTip.textContent = a.name + ' · ' + a.surface.toUpperCase() + (idleNote ? ' · ' + idleNote : '') + dragNote + (a.activitySummary ? ' · ' + shortLabel(a.activitySummary, 20) : '');
-          hoverTip.style.left = Math.min(rect.width - 220, sx + 14) + 'px';
-          hoverTip.style.top = Math.max(8, sy - 26) + 'px';
-          hoverTip.style.display = 'block';
+          if (lastHoveredActorId !== a.id) {
+            lastHoveredActorId = a.id;
+            // Subtle hover perk-up + glance toward cursor + light casual remark (with 6s cooldown)
+            if (!a.selectPop) a.hoverPop = 1.0;
+            if (!a.moving && a.state === 'idle' && a.idleMode !== 'slack') {
+              a.facing = w.x >= a.x ? 1 : -1;
+            }
+            if ((!a.hoverTalkCooldown || a.hoverTalkCooldown <= 0) && (!a.bubble || a.bubble.ambient)) {
+              const isSlackingNow = a.state === 'idle' && (a.idleMode === 'slack' || curfewMode) && !a.moving;
+              const lines =
+                a.state === 'busy' || a.state === 'super'
+                  ? ['嗯？正忙着呢', '看我干活？', '马上弄好～', '别催别催']
+                  : a.state === 'sleep'
+                    ? ['zZ 别吵…', '呼呼…未连线']
+                    : a.isLeader
+                      ? ['有事直说', '团队稳稳的', '全局正常']
+                      : isSlackingNow
+                        ? ['嘘…别被发现', '咳，刚想干活', '摸鱼被抓包了', '老板来了？']
+                        : ['嗯？找我？', '看我干嘛～', '点我一下？', '哈喽呀'];
+              const msg = lines[(a.hash + Math.floor(time * 3)) % lines.length];
+              a.bubble = { text: msg, ttl: 1.8, maxTtl: 1.8, kind: isSlackingNow ? 'slack' : 'idle', ambient: true };
+              a.hoverTalkCooldown = 6.0;
+            }
+          }
+          // Keep actor hover clean: only show the small speech bubble on canvas (click to view full details in side panel)
+          hoverTip.style.display = 'none';
         } else if (hoveredTarget && hoveredTarget.type === 'desk' && hoveredTarget.desk.ownerName) {
-          hoverTip.textContent = '工位: ' + hoveredTarget.desk.ownerName + ' (' + hoveredTarget.desk.surface.toUpperCase() + ')';
-          hoverTip.style.left = Math.min(rect.width - 200, sx + 14) + 'px';
-          hoverTip.style.top = Math.max(8, sy - 26) + 'px';
-          hoverTip.style.display = 'block';
+          lastHoveredActorId = null;
+          hoverTip.style.display = 'none';
         } else {
+          lastHoveredActorId = null;
           hoverTip.style.display = 'none';
         }
       } else {
+        lastHoveredActorId = null;
         hoveredTarget = null;
         hoverTip.style.display = 'none';
       }
@@ -3756,8 +4152,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
 
         if (mode === 'leave' && dz.type === 'plaza' && da.actorKind === 'peer') {
           // True WYSIWYG drag-out to courtyard (immediate optimistic move + smooth landing!)
-          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone;
-          da.x = dropX; da.y = dropY; da.waypoints = []; da.moving = false;
+          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone, prevDesk = da.desk;
+          da.x = dropX; da.y = dropY; da.homeX = dropX; da.homeY = dropY; da.desk = null;
+          da.waypoints = []; da.moving = false;
           da.roomId = '__plaza__'; da.zone = dz;
           pendingDrops.set('drop-' + Date.now(), {
             targetRoomId: '__plaza__',
@@ -3771,15 +4168,17 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           spawnParticles(dropX, dropY - 12, '#34d399', 12);
           void callUiAction({ action: 'leave_room', peerId: da.peerId, fromRoomId: prevRoom }).then((ok) => {
             if (!ok) {
-              da.roomId = prevRoom; da.zone = prevZone; da.x = prevX; da.y = prevY;
+              da.roomId = prevRoom; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
+              if (prevDesk) { const s = seatPosForDesk(prevDesk); da.homeX = s.x; da.homeY = s.y; }
               snapBacks.push({ actor: da, fx: dropX, fy: dropY, t: 0, dur: 0.28 });
             }
           });
         } else if (mode === 'join' && dz.type === 'room') {
           // True WYSIWYG drag-in to room: immediately place actor at drop point while backend joins!
-          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone;
+          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone, prevDesk = da.desk;
           da.x = Math.max(dz.x + 20, Math.min(dz.x + dz.w - 20, dropX));
           da.y = Math.max(dz.floorY + 20, Math.min(dz.y + dz.h - 20, dropY));
+          da.homeX = da.x; da.homeY = da.y; da.desk = null;
           da.waypoints = []; da.moving = false;
           da.roomId = dz.id; da.zone = dz;
           da.bubble = { text: '进房中…', ttl: 2.2, maxTtl: 2.2, kind: 'task', ambient: false };
@@ -3802,7 +4201,8 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
             targetRoomId: dz.id,
           }).then((ok) => {
             if (!ok) {
-              da.roomId = prevRoom; da.zone = prevZone; da.x = prevX; da.y = prevY;
+              da.roomId = prevRoom; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
+              if (prevDesk) { const s = seatPosForDesk(prevDesk); da.homeX = s.x; da.homeY = s.y; }
               snapBacks.push({ actor: da, fx: dropX, fy: dropY, t: 0, dur: 0.28 });
             }
           });
@@ -3820,14 +4220,33 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       const w = screenToWorld(sx, sy);
       const hit = hitTestWorld(w.x, w.y);
 
+      function selectActorWithFeedback(actor) {
+        selectedId = actor.id;
+        actor.selectPop = 1.0;
+        actor.waveTimer = 1.1;
+        rings.push({ x: actor.x, y: actor.y - 6, r: 8, maxR: 38, alpha: 0.9, color: '#38bdf8' });
+        spawnParticles(actor.x, actor.y - 24, '#38bdf8', 8);
+        if (!actor.bubble || actor.bubble.ambient) {
+          const reply =
+            actor.state === 'busy' || actor.state === 'super'
+              ? '正忙着呢！'
+              : actor.state === 'sleep'
+                ? 'zZ 窗口未连'
+                : actor.isLeader
+                  ? '在的，统筹中！'
+                  : '在的！有啥吩咐？';
+          actor.bubble = { text: reply, ttl: 1.9, maxTtl: 1.9, kind: 'ask', ambient: false };
+        }
+        renderInspector();
+      }
+
       if (hit && hit.type === 'room_close') {
         requestCloseRoom(hit.zone.id);
       } else if (hit && hit.type === 'actor') {
-        selectedId = hit.actor.id;
-        renderInspector();
+        selectActorWithFeedback(hit.actor);
       } else if (hit && hit.type === 'desk') {
         const owner = actors.find(a => a.desk === hit.desk);
-        if (owner) { selectedId = owner.id; renderInspector(); }
+        if (owner) selectActorWithFeedback(owner);
       } else if (hit && hit.type === 'zone') {
         if (focusedRoomId === hit.zone.id) {
           focusAll(false);
@@ -3906,6 +4325,23 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     // ------------------------------------------------------------
     document.getElementById('btnFocusAll').onclick = () => { userHasCamera = true; focusAll(false); };
     document.getElementById('btnFocusPlaza').onclick = () => focusRoom('__plaza__');
+    const btnRecompact = document.getElementById('btnRecompact');
+    if (btnRecompact) {
+      btnRecompact.onclick = () => {
+        roomSeatSlots.clear();
+        roomHighWater.clear();
+        plazaSeatSlots.clear();
+        plazaHighWaterCols = 0;
+        plazaHighWaterRows = 0;
+        plazaHighWaterInnerW = 0;
+        plazaHighWaterY = 0;
+        if (lastSnapshot) {
+          rebuildWorldFromSnapshot(lastSnapshot);
+          if (!userHasCamera) focusAll(false);
+          showToast('已重新整理工位布局与房间尺寸', false);
+        }
+      };
+    }
     document.getElementById('btnZoomIn').onclick = () => { userHasCamera = true; cam.tzoom = Math.min(2.4, cam.tzoom * 1.18); };
     document.getElementById('btnZoomOut').onclick = () => { userHasCamera = true; cam.tzoom = Math.max(0.28, cam.tzoom / 1.18); };
     document.getElementById('btnTheme').onclick = () => {
@@ -3993,9 +4429,23 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         if (es) { es.close(); es = null; }
         connDot.classList.remove('offline');
         connLabel.textContent = '演示沙盒';
+        roomSeatSlots.clear();
+        roomHighWater.clear();
+        plazaSeatSlots.clear();
+        plazaHighWaterCols = 0;
+        plazaHighWaterRows = 0;
+        plazaHighWaterInnerW = 0;
+        plazaHighWaterY = 0;
         userHasCamera = false;
         rebuildWorldFromSnapshot(buildDemoSnapshot());
       } else {
+        roomSeatSlots.clear();
+        roomHighWater.clear();
+        plazaSeatSlots.clear();
+        plazaHighWaterCols = 0;
+        plazaHighWaterRows = 0;
+        plazaHighWaterInnerW = 0;
+        plazaHighWaterY = 0;
         userHasCamera = false;
         connectLive();
       }
@@ -4042,11 +4492,17 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       });
       es.addEventListener('snapshot', (e) => {
         if (demoMode) return;
+        // Skip periodic SSE snapshots while a drag/move action is mid-flight so optimistic state never flickers back!
+        if (dragActor.active || actionInFlightCount > 0) return;
         try { rebuildWorldFromSnapshot(JSON.parse(e.data)); } catch {}
       });
       es.addEventListener('throw', (e) => {
         if (demoMode) return;
         try { triggerThrowEvent(JSON.parse(e.data)); } catch {}
+      });
+      es.addEventListener('presence', (e) => {
+        if (demoMode) return;
+        try { handlePresenceEvent(JSON.parse(e.data)); } catch {}
       });
     }
 

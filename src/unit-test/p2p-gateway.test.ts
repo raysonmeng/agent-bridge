@@ -1552,24 +1552,27 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect((obsRes.data as any).watchedPeers).toEqual([peerB]);
   });
 
-  test("resolveSessionDisplayName derives human-readable session-relevant names across agent types", async () => {
-    const { resolveSessionDisplayName } = await import("../p2p/session-naming");
+  test("resolveSessionDisplayName derives crisp English names from a large 600+ pool with collision avoidance across agent types", async () => {
+    const { ENGLISH_AGENT_NAMES, pickEnglishAgentName, resolveSessionDisplayName } = await import("../p2p/session-naming");
+    expect(ENGLISH_AGENT_NAMES.length).toBeGreaterThanOrEqual(600);
+    expect(new Set(ENGLISH_AGENT_NAMES.map((n) => n.toLowerCase())).size).toBe(ENGLISH_AGENT_NAMES.length);
+
     const claudeName = resolveSessionDisplayName({
       agentType: "claude",
       cwd: "/tmp/my-cool-app",
+      sessionKey: "claude:sess-a",
       env: {},
     });
-    expect(claudeName).toContain("Claude");
-    expect(claudeName).toContain("my-cool-app");
+    expect(ENGLISH_AGENT_NAMES).toContain(claudeName);
 
     const deskName = resolveSessionDisplayName({
       agentType: "codex",
       cwd: "/tmp/demo-proj",
+      threadId: "11111111-2222-3333-4444-555555555555",
       desktop: true,
       env: {},
     });
-    expect(deskName).toContain("CodexDesk");
-    expect(deskName).toContain("demo-proj");
+    expect(ENGLISH_AGENT_NAMES).toContain(deskName);
 
     const agyName = resolveSessionDisplayName({
       agentType: "agy",
@@ -1577,8 +1580,23 @@ describe("Restart persistence with exact authorization restoration", () => {
       conversationId: "abcdef12-3456-7890-abcd-ef1234567890",
       env: {},
     });
-    expect(agyName).toContain("Agy");
-    expect(agyName).toContain("demo-proj");
+    expect(ENGLISH_AGENT_NAMES).toContain(agyName);
+
+    // Deterministic for same seed, and steps cleanly past colliding names in the same room!
+    expect(pickEnglishAgentName("same-seed")).toBe(pickEnglishAgentName("same-seed"));
+    const first = pickEnglishAgentName("same-seed");
+    const second = pickEnglishAgentName("same-seed", [`#01 ${first}`]);
+    expect(second).not.toBe(first);
+    expect(ENGLISH_AGENT_NAMES).toContain(second);
+
+    // Explicit AGENTBRIDGE_CLAUDE_NAME is still honored when clean
+    expect(
+      resolveSessionDisplayName({
+        agentType: "claude",
+        cwd: "/tmp/my-cool-app",
+        env: { AGENTBRIDGE_CLAUDE_NAME: "Architect" },
+      }),
+    ).toBe("Architect");
   });
 
   test("orthogonal wakeScope (`--all` vs `--mention-only`) works across observe and full-trust, persists across restart, and blocks silent conflict", async () => {
@@ -1906,15 +1924,15 @@ describe("Restart persistence with exact authorization restoration", () => {
       return inbox?.items?.some((i: any) => i.text === "fuzzy-dm-ok" && i.dmTo === peerA);
     });
 
-    // 4. Session naming filters polluted titles containing `✅[房间协作指令]` or URLs
-    const { resolveSessionDisplayName } = await import("../p2p/session-naming");
+    // 4. Session naming filters polluted titles containing `✅[房间协作指令]` or URLs and falls back to clean English name
+    const { ENGLISH_AGENT_NAMES, resolveSessionDisplayName } = await import("../p2p/session-naming");
     const clean = resolveSessionDisplayName({
       agentType: "claude",
       cwd: "/tmp/tsdlc",
       env: { AGENTBRIDGE_CLAUDE_NAME: "✅[房间协作指令] [tsdlc] foo" },
     });
     expect(clean).not.toContain("房间协作指令");
-    expect(clean).toContain("Claude·tsdlc");
+    expect(ENGLISH_AGENT_NAMES).toContain(clean);
   });
 
   test("local-trust security red-team: same-machine peer executes on @me (not ambient), remote peer with different machine secret NEVER spoofs local even on loopback or 1-hop relay, and DLP blocks secret leak", async () => {
@@ -3038,7 +3056,10 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-2" })).toBeNull();
     expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-1" })?.action).toBe("full-trust");
     expect(consumeHumanModeGrant("/tmp/proj-r3", gDir, { sessionId: "sess-1" })).toBeNull();
-    expect(resolveSessionDisplayName({ agentType: "agy", cwd: "/tmp/demo", conversationId: "../../etc/passwd" })).toBe("Agy·demo");
+    const travName = resolveSessionDisplayName({ agentType: "agy", cwd: "/tmp/demo", conversationId: "../../etc/passwd" });
+    expect(travName).not.toContain("etc");
+    expect(travName).not.toContain("..");
+    expect(travName).toMatch(/^[A-Z][a-z]+$/);
   });
 
   test("targeted offline outbox, bystander inbox filtering, reconnecting queue, 24h offline TTL preserving TOFU keys, and seenMessages warmup", async () => {
@@ -4682,6 +4703,22 @@ describe("Restart persistence with exact authorization restoration", () => {
     );
     const cDone = inspectCodexRolloutState(fCodexDone, Date.now() + 1_000);
     expect(cDone?.state).toBe("idle");
+
+    // 5. Codex Desktop GUI (`custom_tool_call` / `item_completed` / `custom_tool_call_output` / `token_count`) -> busy!
+    const fCodexGui = join(tmp, "codex-gui-busy.jsonl");
+    writeFileSync(
+      fCodexGui,
+      [
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", name: "exec" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "item_completed", item: { type: "CommandExecution" } } }),
+        JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "token_count" } }),
+      ].join("\n") + "\n",
+    );
+    const cGui = inspectCodexRolloutState(fCodexGui, Date.now() + 5_000);
+    expect(cGui?.state).toBe("busy");
+    expect(cGui?.lastToolName).toBe("CommandExecution");
   });
 
   test("POST /ui/action move_to_room joins busy solo AGY & Codex sessions in background and queues async UI notice without interrupting them", async () => {
@@ -4779,5 +4816,111 @@ describe("Restart persistence with exact authorization restoration", () => {
 
     await waitFor(() => agyNotices.some((n) => n.cid === busyAgyCid && n.text.includes("bg-join-room")));
     await waitFor(() => codexNotices.some((n) => n.threadId === busyCodexTid && n.text.includes("bg-join-room")));
+  });
+
+  test("/ui/events SSE emits distinct presence lifecycle events for join, graceful leave, and kicked", async () => {
+    const runtimeRoot = mkTemp("abg-presence-rt-");
+    const snapshotDir = mkTemp("abg-presence-snap-");
+    const indexDir = mkTemp("abg-presence-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      log: () => {},
+    });
+    gateways.push(gw);
+    const { lanPort } = await gw.start();
+
+    const jHost = await gwControl(
+      gw,
+      "cli:pres-host",
+      { action: "join", options: { room: "pres-room", public: true, name: "Host" } },
+      { agentType: "codex" },
+    );
+    expect(jHost.ok).toBe(true);
+
+    // Subscribe to /ui/events SSE before new peers join, leave, and get kicked
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`http://127.0.0.1:${lanPort}/ui/events`, { signal: sseAbort.signal });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const dec = new TextDecoder();
+    let sseBuf = "";
+    const readUntil = async (pred: (buf: string) => boolean, ms = 4000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline && !pred(sseBuf)) {
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value: undefined }>((r) => setTimeout(() => r({ done: true, value: undefined }), 400)),
+        ]);
+        if (next.value) sseBuf += dec.decode(next.value, { stream: true });
+        else break;
+      }
+    };
+
+    const jLeaver = await gwControl(
+      gw,
+      "cli:pres-leaver",
+      { action: "join", options: { room: "pres-room", name: "Leaver" } },
+      { agentType: "agy" },
+    );
+    const jKicked = await gwControl(
+      gw,
+      "cli:pres-kicked",
+      { action: "join", options: { room: "pres-room", name: "Target" } },
+      { agentType: "cli" },
+    );
+    expect(jLeaver.ok && jKicked.ok).toBe(true);
+    const leaverPeerId = (jLeaver.data as any).peerId as string;
+    const kickedPeerId = (jKicked.data as any).peerId as string;
+
+    // 1. Self-leave
+    const rLeave = await gwControl(gw, "cli:pres-leaver", { action: "leave" });
+    expect(rLeave.ok).toBe(true);
+
+    // 2. Kicked via grantChannel (`--force`)
+    const kickJson = await gwControl(
+      gw,
+      "cli:pres-host",
+      { action: "kick", peerId: kickedPeerId, force: true, reason: "test kick" },
+      { agentType: "codex", grantChannel: true },
+    );
+    expect(kickJson.ok).toBe(true);
+
+    const parsePresence = (buf: string): Array<{ kind: string; peerId: string; roomId: string }> => {
+      const out: Array<{ kind: string; peerId: string; roomId: string }> = [];
+      for (const chunk of buf.split("\n\n")) {
+        if (!chunk.includes("event: presence")) continue;
+        const dataLine = chunk.split("\n").find((l) => l.startsWith("data: "));
+        if (!dataLine) continue;
+        try {
+          out.push(JSON.parse(dataLine.slice(6)));
+        } catch {
+          /* ignore */
+        }
+      }
+      return out;
+    };
+
+    await readUntil((buf) => {
+      const evs = parsePresence(buf);
+      return (
+        evs.some((e) => e.kind === "join" && e.peerId === leaverPeerId) &&
+        evs.some((e) => e.kind === "leave" && e.peerId === leaverPeerId) &&
+        evs.some((e) => e.kind === "kicked" && e.peerId === kickedPeerId)
+      );
+    });
+    sseAbort.abort();
+
+    const presenceEvents = parsePresence(sseBuf);
+    expect(presenceEvents.some((e) => e.kind === "join" && e.peerId === leaverPeerId)).toBe(true);
+    expect(presenceEvents.some((e) => e.kind === "join" && e.peerId === kickedPeerId)).toBe(true);
+    expect(presenceEvents.some((e) => e.kind === "leave" && e.peerId === leaverPeerId)).toBe(true);
+    expect(presenceEvents.some((e) => e.kind === "kicked" && e.peerId === kickedPeerId)).toBe(true);
+    expect(presenceEvents.some((e) => e.kind === "kicked" && e.peerId === leaverPeerId)).toBe(false);
   });
 });

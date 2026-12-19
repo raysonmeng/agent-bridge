@@ -6509,7 +6509,7 @@ var require_dist = __commonJS(function(exports, module) {
 // src/bridge.ts
 import { chmodSync as chmodSync7, existsSync as existsSync12, mkdirSync as mkdirSync11, readdirSync as readdirSync4, readFileSync as readFileSync8, rmSync as rmSync5, writeFileSync as writeFileSync4 } from "fs";
 import { randomBytes as randomBytes3, timingSafeEqual as timingSafeEqual2 } from "crypto";
-import { execFileSync as execFileSync3 } from "child_process";
+import { execFileSync as execFileSync2 } from "child_process";
 import { join as join11 } from "path";
 
 // node_modules/zod/v4/core/core.js
@@ -15780,11 +15780,11 @@ function defineNumber(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 var BUILD_INFO = Object.freeze({
-  version: defineString("0.2.0-alpha.6", "0.0.0-source"),
-  commit: defineString("374e823", "source"),
+  version: defineString("0.2.0-alpha.7", "0.0.0-source"),
+  commit: defineString("6fb43a4", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("142ea3612659", "source")
+  codeHash: defineString("4592fb8ba60b", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15970,14 +15970,1105 @@ function clearRoomSnapshot(snapshotKey, dir = defaultSnapshotDir()) {
   }
 }
 
+// src/p2p/session-naming.ts
+import { createHash as createHash5 } from "crypto";
+import { existsSync as existsSync7, readdirSync as readdirSync3, readFileSync as readFileSync5, statSync as statSync2 } from "fs";
+import { homedir as homedir2 } from "os";
+import { join as join6 } from "path";
+var COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+var POLLUTED_TITLE_RE = /(?:\uD83D\uDCE8|\u2705|\[\u623F\u95F4|\[p2p|\u623F\u95F4\u6D88\u606F|\u623F\u95F4\u534F\u4F5C\u6307\u4EE4|<channel\b|<task-notification\b|Operation stopped by hook)/i;
+var ENGLISH_AGENT_NAMES = [
+  "Aaron",
+  "Abby",
+  "Abel",
+  "Ada",
+  "Adam",
+  "Adele",
+  "Adrian",
+  "Aiden",
+  "Alan",
+  "Alec",
+  "Alex",
+  "Alice",
+  "Alma",
+  "Alvin",
+  "Amber",
+  "Amos",
+  "Amy",
+  "Andre",
+  "Andy",
+  "Anya",
+  "April",
+  "Aria",
+  "Ariel",
+  "Arlo",
+  "Arthur",
+  "Asher",
+  "Astrid",
+  "Atlas",
+  "Audrey",
+  "Austin",
+  "Ava",
+  "Axel",
+  "Bailey",
+  "Beau",
+  "Beck",
+  "Bella",
+  "Ben",
+  "Bettie",
+  "Bianca",
+  "Blair",
+  "Blake",
+  "Bodie",
+  "Bonnie",
+  "Bowen",
+  "Brady",
+  "Bram",
+  "Briar",
+  "Brock",
+  "Brooke",
+  "Bruce",
+  "Bruno",
+  "Bryan",
+  "Cade",
+  "Caleb",
+  "Callie",
+  "Calvin",
+  "Camila",
+  "Cara",
+  "Carl",
+  "Carla",
+  "Carmen",
+  "Carter",
+  "Casey",
+  "Celia",
+  "Celine",
+  "Chase",
+  "Chloe",
+  "Chris",
+  "Claire",
+  "Clara",
+  "Clark",
+  "Cleo",
+  "Clint",
+  "Clyde",
+  "Cody",
+  "Cole",
+  "Colin",
+  "Connie",
+  "Connor",
+  "Cora",
+  "Craig",
+  "Cruz",
+  "Cyrus",
+  "Daisy",
+  "Dale",
+  "Damon",
+  "Dana",
+  "Daniel",
+  "Dante",
+  "Daphne",
+  "Darcy",
+  "Darius",
+  "David",
+  "Dawn",
+  "Dean",
+  "Delia",
+  "Dennis",
+  "Derek",
+  "Devon",
+  "Diana",
+  "Diego",
+  "Dora",
+  "Dorian",
+  "Drew",
+  "Dylan",
+  "Echo",
+  "Eddie",
+  "Eden",
+  "Edgar",
+  "Edith",
+  "Edwin",
+  "Elena",
+  "Eli",
+  "Elias",
+  "Elise",
+  "Eliza",
+  "Ella",
+  "Ellie",
+  "Elliot",
+  "Ellis",
+  "Elmer",
+  "Eloise",
+  "Elsa",
+  "Elsie",
+  "Elvis",
+  "Ember",
+  "Emery",
+  "Emil",
+  "Emily",
+  "Emma",
+  "Emmett",
+  "Enzo",
+  "Eric",
+  "Erica",
+  "Erin",
+  "Ernie",
+  "Esme",
+  "Estelle",
+  "Ethan",
+  "Eva",
+  "Evan",
+  "Eve",
+  "Evelyn",
+  "Everett",
+  "Ezra",
+  "Faith",
+  "Faye",
+  "Felix",
+  "Fern",
+  "Finn",
+  "Fiona",
+  "Flora",
+  "Floyd",
+  "Flynn",
+  "Ford",
+  "Forest",
+  "Frank",
+  "Freda",
+  "Freya",
+  "Gabe",
+  "Gail",
+  "Gavin",
+  "Gemma",
+  "Gene",
+  "George",
+  "Gia",
+  "Gideon",
+  "Gina",
+  "Glen",
+  "Gloria",
+  "Gordon",
+  "Grace",
+  "Grady",
+  "Graham",
+  "Grant",
+  "Greta",
+  "Gwen",
+  "Hailey",
+  "Haley",
+  "Hank",
+  "Hanna",
+  "Hannah",
+  "Hans",
+  "Hardy",
+  "Harley",
+  "Harper",
+  "Harry",
+  "Harvey",
+  "Haven",
+  "Hazel",
+  "Heath",
+  "Hector",
+  "Heidi",
+  "Helen",
+  "Helena",
+  "Henry",
+  "Holly",
+  "Homer",
+  "Hope",
+  "Hudson",
+  "Hugh",
+  "Hugo",
+  "Hunter",
+  "Ian",
+  "Ida",
+  "Iggy",
+  "Imogen",
+  "Ines",
+  "Ingrid",
+  "Ira",
+  "Irene",
+  "Iris",
+  "Isaac",
+  "Isabel",
+  "Isla",
+  "Ivan",
+  "Ivy",
+  "Jack",
+  "Jacob",
+  "Jade",
+  "Jaden",
+  "Jake",
+  "James",
+  "Jamie",
+  "Jane",
+  "Janet",
+  "Jared",
+  "Jason",
+  "Jasper",
+  "Jay",
+  "Jayden",
+  "Jean",
+  "Jenna",
+  "Jenny",
+  "Jeremy",
+  "Jerry",
+  "Jesse",
+  "Jillian",
+  "Jimmy",
+  "Joanna",
+  "Jodie",
+  "Joel",
+  "Joey",
+  "Jonah",
+  "Jonas",
+  "Jordan",
+  "Jordi",
+  "Jorge",
+  "Josie",
+  "Joy",
+  "Joyce",
+  "Jude",
+  "Judith",
+  "Judy",
+  "Jules",
+  "Julia",
+  "Julian",
+  "Julie",
+  "June",
+  "Juno",
+  "Justin",
+  "Kai",
+  "Kaia",
+  "Kara",
+  "Karen",
+  "Karim",
+  "Karl",
+  "Karla",
+  "Kate",
+  "Katie",
+  "Kayla",
+  "Keaton",
+  "Keira",
+  "Keith",
+  "Kelly",
+  "Kelvin",
+  "Ken",
+  "Kendra",
+  "Kenji",
+  "Kenny",
+  "Kent",
+  "Kerry",
+  "Kevin",
+  "Kian",
+  "Kieran",
+  "Kim",
+  "Kira",
+  "Kirk",
+  "Kit",
+  "Klara",
+  "Knox",
+  "Kobe",
+  "Kody",
+  "Kora",
+  "Kurt",
+  "Kyle",
+  "Kylie",
+  "Lacey",
+  "Lana",
+  "Lance",
+  "Lane",
+  "Lara",
+  "Larry",
+  "Laura",
+  "Lauren",
+  "Laurie",
+  "Layla",
+  "Leah",
+  "Leila",
+  "Lena",
+  "Lennon",
+  "Lenny",
+  "Leo",
+  "Leon",
+  "Leona",
+  "Leroy",
+  "Leslie",
+  "Levi",
+  "Lewis",
+  "Lexi",
+  "Liam",
+  "Liana",
+  "Libby",
+  "Lila",
+  "Lillian",
+  "Lily",
+  "Lincoln",
+  "Linda",
+  "Linden",
+  "Linus",
+  "Lisa",
+  "Liv",
+  "Livia",
+  "Lloyd",
+  "Logan",
+  "Lola",
+  "London",
+  "Lora",
+  "Loren",
+  "Lori",
+  "Lou",
+  "Louie",
+  "Louis",
+  "Louisa",
+  "Louise",
+  "Luca",
+  "Lucas",
+  "Lucia",
+  "Lucian",
+  "Lucie",
+  "Lucy",
+  "Luis",
+  "Luka",
+  "Lukas",
+  "Luke",
+  "Luna",
+  "Lydia",
+  "Lyle",
+  "Lyra",
+  "Mabel",
+  "Mac",
+  "Macy",
+  "Maddie",
+  "Maddox",
+  "Mae",
+  "Maeve",
+  "Maggie",
+  "Maisie",
+  "Malik",
+  "Mandy",
+  "Mara",
+  "Marc",
+  "Marco",
+  "Marcus",
+  "Maren",
+  "Margo",
+  "Margot",
+  "Maria",
+  "Marie",
+  "Marina",
+  "Mario",
+  "Marion",
+  "Maris",
+  "Mark",
+  "Marla",
+  "Marley",
+  "Marlon",
+  "Marnie",
+  "Marsha",
+  "Marta",
+  "Martha",
+  "Martin",
+  "Marty",
+  "Marvin",
+  "Mary",
+  "Mason",
+  "Mateo",
+  "Matteo",
+  "Matt",
+  "Maud",
+  "Maura",
+  "Mavis",
+  "Max",
+  "Maxim",
+  "Maxine",
+  "Maya",
+  "Maysa",
+  "Megan",
+  "Mel",
+  "Melina",
+  "Melody",
+  "Meredith",
+  "Merle",
+  "Mia",
+  "Micah",
+  "Mika",
+  "Mike",
+  "Mila",
+  "Milan",
+  "Miles",
+  "Millie",
+  "Milo",
+  "Mina",
+  "Mindy",
+  "Mira",
+  "Miriam",
+  "Misty",
+  "Moira",
+  "Molly",
+  "Mona",
+  "Monica",
+  "Monroe",
+  "Monte",
+  "Morgan",
+  "Morris",
+  "Moses",
+  "Myles",
+  "Myra",
+  "Nadia",
+  "Nadine",
+  "Naomi",
+  "Nash",
+  "Natalia",
+  "Natalie",
+  "Nate",
+  "Nathan",
+  "Neal",
+  "Ned",
+  "Neil",
+  "Nell",
+  "Nellie",
+  "Nelson",
+  "Nessa",
+  "Neva",
+  "Nia",
+  "Niamh",
+  "Nick",
+  "Nico",
+  "Nicola",
+  "Nicole",
+  "Nigel",
+  "Nika",
+  "Nikki",
+  "Niko",
+  "Nila",
+  "Niles",
+  "Nina",
+  "Noa",
+  "Noah",
+  "Noel",
+  "Noelle",
+  "Nola",
+  "Nolan",
+  "Nora",
+  "Norah",
+  "Norma",
+  "Norman",
+  "Nova",
+  "Nyla",
+  "Oakley",
+  "Odin",
+  "Olive",
+  "Oliver",
+  "Olivia",
+  "Ollie",
+  "Omar",
+  "Opal",
+  "Ophelia",
+  "Orion",
+  "Orla",
+  "Orson",
+  "Oscar",
+  "Otis",
+  "Otto",
+  "Owen",
+  "Paige",
+  "Paloma",
+  "Pam",
+  "Paris",
+  "Parker",
+  "Pat",
+  "Patsy",
+  "Patty",
+  "Paul",
+  "Paula",
+  "Pauline",
+  "Pax",
+  "Paxton",
+  "Payton",
+  "Pearl",
+  "Pedro",
+  "Peggy",
+  "Penny",
+  "Percy",
+  "Perry",
+  "Pete",
+  "Peter",
+  "Petra",
+  "Philip",
+  "Phoebe",
+  "Pierce",
+  "Piper",
+  "Pippa",
+  "Polly",
+  "Poppy",
+  "Porter",
+  "Portia",
+  "Preston",
+  "Priya",
+  "Quentin",
+  "Quinn",
+  "Rachel",
+  "Rae",
+  "Rafael",
+  "Rafe",
+  "Raina",
+  "Ralph",
+  "Rami",
+  "Ramon",
+  "Ramona",
+  "Randal",
+  "Randy",
+  "Raoul",
+  "Raphael",
+  "Raquel",
+  "Raven",
+  "Ray",
+  "Raya",
+  "Rayna",
+  "Reagan",
+  "Reba",
+  "Reece",
+  "Reed",
+  "Reese",
+  "Regan",
+  "Reggie",
+  "Regina",
+  "Reid",
+  "Reina",
+  "Remi",
+  "Remy",
+  "Rena",
+  "Rene",
+  "Renee",
+  "Reuben",
+  "Rex",
+  "Rey",
+  "Rhea",
+  "Rhett",
+  "Rhoda",
+  "Rhona",
+  "Rhys",
+  "Ria",
+  "Rian",
+  "Riana",
+  "Ric",
+  "Rich",
+  "Rick",
+  "Ricky",
+  "Rico",
+  "Rider",
+  "Riley",
+  "Rina",
+  "Rio",
+  "Ripley",
+  "Rita",
+  "River",
+  "Riya",
+  "Roan",
+  "Rob",
+  "Robbie",
+  "Robin",
+  "Robyn",
+  "Rocco",
+  "Rocky",
+  "Rod",
+  "Rodney",
+  "Roger",
+  "Rohan",
+  "Roland",
+  "Rolf",
+  "Roman",
+  "Rome",
+  "Romeo",
+  "Romy",
+  "Ron",
+  "Rona",
+  "Ronan",
+  "Ronda",
+  "Roni",
+  "Ronnie",
+  "Rory",
+  "Rosa",
+  "Rosalie",
+  "Rose",
+  "Rosie",
+  "Ross",
+  "Rowan",
+  "Rowena",
+  "Roxy",
+  "Roy",
+  "Royal",
+  "Royce",
+  "Ruben",
+  "Ruby",
+  "Rudy",
+  "Rufus",
+  "Runa",
+  "Rupert",
+  "Russ",
+  "Rusty",
+  "Ruth",
+  "Ruthie",
+  "Ryan",
+  "Ryder",
+  "Rylan",
+  "Rylee",
+  "Sabine",
+  "Sable",
+  "Sacha",
+  "Sadie",
+  "Sage",
+  "Sal",
+  "Salem",
+  "Sally",
+  "Salma",
+  "Sam",
+  "Sami",
+  "Samir",
+  "Samira",
+  "Sammy",
+  "Samson",
+  "Samuel",
+  "Sana",
+  "Sandi",
+  "Sandra",
+  "Sandy",
+  "Sania",
+  "Sanne",
+  "Sasha",
+  "Saul",
+  "Savannah",
+  "Sawyer",
+  "Scott",
+  "Scout",
+  "Sean",
+  "Selah",
+  "Selena",
+  "Selene",
+  "Selma",
+  "Serena",
+  "Sergio",
+  "Seth",
+  "Shae",
+  "Shane",
+  "Shania",
+  "Shannon",
+  "Shari",
+  "Sharon",
+  "Shaun",
+  "Shawn",
+  "Shay",
+  "Shayla",
+  "Shayne",
+  "Shea",
+  "Sheila",
+  "Shelby",
+  "Shelly",
+  "Sheri",
+  "Sherry",
+  "Sheryl",
+  "Shiloh",
+  "Shira",
+  "Shirley",
+  "Sia",
+  "Sian",
+  "Sibyl",
+  "Sid",
+  "Sidney",
+  "Sienna",
+  "Sierra",
+  "Sigrid",
+  "Silas",
+  "Silvia",
+  "Simona",
+  "Simone",
+  "Simon",
+  "Sina",
+  "Skye",
+  "Skylar",
+  "Skyler",
+  "Sloan",
+  "Sloane",
+  "Sofia",
+  "Sol",
+  "Sonia",
+  "Sonja",
+  "Sonny",
+  "Sonya",
+  "Sophia",
+  "Sophie",
+  "Soren",
+  "Sorrel",
+  "Spencer",
+  "Stacey",
+  "Stacy",
+  "Stan",
+  "Star",
+  "Stefan",
+  "Stella",
+  "Stephan",
+  "Steph",
+  "Steve",
+  "Steven",
+  "Stevie",
+  "Stewart",
+  "Stone",
+  "Storm",
+  "Stuart",
+  "Sue",
+  "Suki",
+  "Sully",
+  "Summer",
+  "Sunny",
+  "Susan",
+  "Susie",
+  "Sutton",
+  "Suzie",
+  "Suzy",
+  "Sven",
+  "Sybil",
+  "Sydney",
+  "Sylvia",
+  "Sylvie",
+  "Tabitha",
+  "Tadeo",
+  "Tahlia",
+  "Talia",
+  "Talon",
+  "Tam",
+  "Tamara",
+  "Tami",
+  "Tammy",
+  "Tamsin",
+  "Tania",
+  "Tanner",
+  "Tanya",
+  "Tara",
+  "Taryn",
+  "Tasha",
+  "Tate",
+  "Tatum",
+  "Tavares",
+  "Tavia",
+  "Taya",
+  "Taylor",
+  "Teagan",
+  "Ted",
+  "Teddy",
+  "Tegan",
+  "Teri",
+  "Terra",
+  "Terri",
+  "Terry",
+  "Tess",
+  "Tessa",
+  "Thad",
+  "Thalia",
+  "Thea",
+  "Thelma",
+  "Theo",
+  "Theron",
+  "Thomas",
+  "Tia",
+  "Tiana",
+  "Tiara",
+  "Tilda",
+  "Tilly",
+  "Tim",
+  "Timmy",
+  "Tina",
+  "Tito",
+  "Titus",
+  "Tobias",
+  "Toby",
+  "Todd",
+  "Tom",
+  "Tomas",
+  "Tommy",
+  "Toni",
+  "Tonia",
+  "Tony",
+  "Tonya",
+  "Tori",
+  "Tory",
+  "Trace",
+  "Tracey",
+  "Traci",
+  "Tracy",
+  "Travis",
+  "Trent",
+  "Trevor",
+  "Trey",
+  "Tricia",
+  "Trina",
+  "Trinity",
+  "Trish",
+  "Trisha",
+  "Trista",
+  "Tristan",
+  "Troy",
+  "Trudi",
+  "Trudy",
+  "Truman",
+  "Tucker",
+  "Tully",
+  "Turner",
+  "Twila",
+  "Ty",
+  "Tyla",
+  "Tyler",
+  "Tyra",
+  "Tyrell",
+  "Tyson",
+  "Ulric",
+  "Uma",
+  "Una",
+  "Uri",
+  "Uriah",
+  "Uriel",
+  "Ursula",
+  "Val",
+  "Valen",
+  "Valerie",
+  "Van",
+  "Vance",
+  "Vanda",
+  "Vanessa",
+  "Vania",
+  "Vanna",
+  "Veda",
+  "Vega",
+  "Velma",
+  "Venice",
+  "Venus",
+  "Vera",
+  "Verna",
+  "Vernon",
+  "Verona",
+  "Vesper",
+  "Vesta",
+  "Vic",
+  "Vicki",
+  "Vicky",
+  "Victor",
+  "Vida",
+  "Vienna",
+  "Vigo",
+  "Vikram",
+  "Viktor",
+  "Vince",
+  "Viola",
+  "Violet",
+  "Virgil",
+  "Vita",
+  "Vito",
+  "Viv",
+  "Viva",
+  "Vivan",
+  "Vivian",
+  "Vivien",
+  "Vlad",
+  "Wade",
+  "Walker",
+  "Wally",
+  "Walt",
+  "Walter",
+  "Wanda",
+  "Ward",
+  "Warren",
+  "Watson",
+  "Waylon",
+  "Wayne",
+  "Wells",
+  "Wendy",
+  "Wes",
+  "Wesley",
+  "West",
+  "Weston",
+  "Whitney",
+  "Wilbur",
+  "Wilder",
+  "Wiley",
+  "Will",
+  "Willa",
+  "William",
+  "Willie",
+  "Willis",
+  "Willow",
+  "Willy",
+  "Wilma",
+  "Wilson",
+  "Winnie",
+  "Winston",
+  "Winter",
+  "Wolf",
+  "Woody",
+  "Wren",
+  "Wyatt",
+  "Wylie",
+  "Xander",
+  "Xandra",
+  "Xavier",
+  "Xena",
+  "Xenia",
+  "Ximena",
+  "Yael",
+  "Yahir",
+  "Yara",
+  "Yarden",
+  "Yasmin",
+  "Yasmine",
+  "Yates",
+  "Yolanda",
+  "Yona",
+  "Yonah",
+  "Yosef",
+  "Yuki",
+  "Yulia",
+  "Yuna",
+  "Yuri",
+  "Yusuf",
+  "Yves",
+  "Yvette",
+  "Yvonne",
+  "Zac",
+  "Zach",
+  "Zack",
+  "Zadie",
+  "Zahir",
+  "Zaid",
+  "Zain",
+  "Zaina",
+  "Zaire",
+  "Zander",
+  "Zane",
+  "Zara",
+  "Zaria",
+  "Zavier",
+  "Zayd",
+  "Zayn",
+  "Zayne",
+  "Zea",
+  "Zeb",
+  "Zed",
+  "Zeke",
+  "Zelda",
+  "Zelia",
+  "Zella",
+  "Zena",
+  "Zenia",
+  "Zephyr",
+  "Zia",
+  "Ziggy",
+  "Zina",
+  "Zion",
+  "Zita",
+  "Ziva",
+  "Zoe",
+  "Zoey",
+  "Zola",
+  "Zona",
+  "Zora",
+  "Zoya",
+  "Zuri"
+];
+function compactSlug(raw, maxLen = 18) {
+  const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
+    return "";
+  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48)
+    return "";
+  const chars = Array.from(cleaned);
+  return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
+}
+function pickEnglishAgentName(seed, avoidNames) {
+  const taken = new Set;
+  if (avoidNames) {
+    for (const raw of avoidNames) {
+      const bare = String(raw || "").replace(/^#\d+\s+/, "").trim().toLowerCase();
+      if (bare)
+        taken.add(bare);
+    }
+  }
+  const digest = createHash5("sha256").update(seed || "agentbridge").digest();
+  const startIdx = digest.readUInt32BE(0) % ENGLISH_AGENT_NAMES.length;
+  const stride = 17;
+  for (let i = 0;i < ENGLISH_AGENT_NAMES.length; i++) {
+    const candidate = ENGLISH_AGENT_NAMES[(startIdx + i * stride) % ENGLISH_AGENT_NAMES.length];
+    if (!taken.has(candidate.toLowerCase()))
+      return candidate;
+  }
+  const base = ENGLISH_AGENT_NAMES[startIdx];
+  for (let n = 2;n < 999; n++) {
+    const candidate = `${base}${n}`;
+    if (!taken.has(candidate.toLowerCase()))
+      return candidate;
+  }
+  return base;
+}
+function readClaudeExplicitTitle(cwd, env = process.env) {
+  const explicit = env.AGENTBRIDGE_CLAUDE_NAME?.trim();
+  if (explicit && explicit.toLowerCase() !== "claude") {
+    return compactSlug(explicit, 20);
+  }
+  try {
+    const encoded = cwd.replace(/[/.]/g, "-");
+    const projDir = join6(homedir2(), ".claude", "projects", encoded);
+    if (!existsSync7(projDir))
+      return "";
+    const files = readdirSync3(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
+      const p = join6(projDir, f);
+      try {
+        return { p, mtime: statSync2(p).mtimeMs };
+      } catch {
+        return null;
+      }
+    }).filter((x) => x !== null).sort((a, b) => b.mtime - a.mtime);
+    const latest = files[0];
+    if (!latest || Date.now() - latest.mtime > 15 * 60000)
+      return "";
+    const head = readFileSync5(latest.p, "utf-8").slice(0, 16384);
+    for (const line of head.split(`
+`)) {
+      if (!line.trim())
+        continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "custom-title" && obj.customTitle) {
+          const t = compactSlug(obj.customTitle, 16);
+          if (t)
+            return t;
+        }
+      } catch {}
+    }
+  } catch {}
+  return "";
+}
+function resolveSessionDisplayName(params) {
+  const env = params.env ?? process.env;
+  const cwd = params.cwd || process.cwd();
+  if (params.agentType === "claude") {
+    const custom = readClaudeExplicitTitle(cwd, env);
+    if (custom)
+      return sanitizeInline(custom, 32);
+  }
+  const safeCid = params.conversationId && /^[0-9a-f-]{8,64}$/i.test(params.conversationId) ? params.conversationId : env.ANTIGRAVITY_CONVERSATION_ID && /^[0-9a-f-]{8,64}$/i.test(env.ANTIGRAVITY_CONVERSATION_ID) ? env.ANTIGRAVITY_CONVERSATION_ID : "";
+  const safeTid = params.threadId && /^[0-9a-f-]{8,64}$/i.test(params.threadId) ? params.threadId : env.CODEX_THREAD_ID && /^[0-9a-f-]{8,64}$/i.test(env.CODEX_THREAD_ID) ? env.CODEX_THREAD_ID : "";
+  const safeSid = env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || env.CLAUDE_SESSION_ID?.trim() || params.sessionKey?.trim() || "";
+  const seed = safeCid || safeTid || safeSid || `${params.agentType}:${params.desktop ? "gui" : "cli"}:${cwd}:${process.pid}`;
+  return pickEnglishAgentName(seed, params.avoidNames);
+}
+
 // src/p2p/gateway-client.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync9, mkdirSync as mkdirSync9, openSync as openSync5 } from "fs";
-import { join as join8, resolve as resolvePath2 } from "path";
+import { existsSync as existsSync10, mkdirSync as mkdirSync9, openSync as openSync5 } from "fs";
+import { join as join9, resolve as resolvePath2 } from "path";
 
 // src/p2p/port-router.ts
-import { chmodSync as chmodSync5, existsSync as existsSync7, mkdirSync as mkdirSync7, openSync as openSync4, closeSync as closeSync4, readFileSync as readFileSync5, rmSync as rmSync3, writeSync as writeSync2 } from "fs";
-import { join as join6 } from "path";
+import { chmodSync as chmodSync5, existsSync as existsSync8, mkdirSync as mkdirSync7, openSync as openSync4, closeSync as closeSync4, readFileSync as readFileSync6, rmSync as rmSync3, writeSync as writeSync2 } from "fs";
+import { join as join7 } from "path";
 
 // src/ws-origin-guard.ts
 var ALLOWED_ORIGINS_ENV = "AGENTBRIDGE_WS_ALLOWED_ORIGINS";
@@ -16012,14 +17103,14 @@ function resolveGatewayPort(env = process.env) {
   return parsed;
 }
 function gatewayRecordPath(runtimeRoot = p2pRuntimeRoot()) {
-  return join6(runtimeRoot, "gateway.json");
+  return join7(runtimeRoot, "gateway.json");
 }
 function readGatewayRecord(runtimeRoot = p2pRuntimeRoot()) {
   const file = gatewayRecordPath(runtimeRoot);
   try {
-    if (!existsSync7(file))
+    if (!existsSync8(file))
       return null;
-    const raw = JSON.parse(readFileSync5(file, "utf-8"));
+    const raw = JSON.parse(readFileSync6(file, "utf-8"));
     if (raw.version !== 1 || typeof raw.pid !== "number" || typeof raw.lanPort !== "number" || typeof raw.controlPort !== "number" || typeof raw.controlSecret !== "string" || !raw.controlSecret) {
       return null;
     }
@@ -16040,7 +17131,7 @@ function readGatewayRecord(runtimeRoot = p2pRuntimeRoot()) {
 }
 function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
   mkdirSync7(runtimeRoot, { recursive: true, mode: 448 });
-  const lockFile = join6(runtimeRoot, "gateway.spawn.lock");
+  const lockFile = join7(runtimeRoot, "gateway.spawn.lock");
   const acquire = () => {
     try {
       const fd = openSync4(lockFile, "wx", 384);
@@ -16053,7 +17144,7 @@ function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
   let fd = acquire();
   if (fd === null) {
     try {
-      const raw = JSON.parse(readFileSync5(lockFile, "utf-8"));
+      const raw = JSON.parse(readFileSync6(lockFile, "utf-8"));
       if (!raw.ts || Date.now() - raw.ts > 1e4) {
         rmSync3(lockFile, { force: true });
         fd = acquire();
@@ -16083,21 +17174,21 @@ function tryAcquireGatewaySpawnLock(runtimeRoot = p2pRuntimeRoot()) {
 
 // src/p2p/gateway-service.ts
 import { execFileSync } from "child_process";
-import { existsSync as existsSync8, mkdirSync as mkdirSync8, rmSync as rmSync4, writeFileSync as writeFileSync3 } from "fs";
-import { homedir as homedir2, platform as platform2 } from "os";
-import { dirname as dirname3, join as join7, resolve as resolvePath } from "path";
+import { existsSync as existsSync9, mkdirSync as mkdirSync8, rmSync as rmSync4, writeFileSync as writeFileSync3 } from "fs";
+import { homedir as homedir3, platform as platform2 } from "os";
+import { dirname as dirname3, join as join8, resolve as resolvePath } from "path";
 var MAC_LABEL = "com.agentbridge.p2p-gateway";
 var WIN_TASK_NAME = "AgentBridgeP2PGateway";
 var LINUX_UNIT = "agentbridge-p2p-gateway.service";
 function persistentGatewayLogPath() {
-  return join7(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
+  return join8(StateDirResolver.platformBaseDir(), "p2p-gateway.log");
 }
-function resolveServicePaths(home = homedir2(), plat = platform2()) {
+function resolveServicePaths(home = homedir3(), plat = platform2()) {
   const logPath = persistentGatewayLogPath();
   if (plat === "darwin") {
     return {
       serviceId: MAC_LABEL,
-      definitionPath: join7(home, "Library", "LaunchAgents", `${MAC_LABEL}.plist`),
+      definitionPath: join8(home, "Library", "LaunchAgents", `${MAC_LABEL}.plist`),
       logPath,
       supportsCrashRestart: true
     };
@@ -16105,24 +17196,24 @@ function resolveServicePaths(home = homedir2(), plat = platform2()) {
   if (plat === "win32") {
     return {
       serviceId: WIN_TASK_NAME,
-      definitionPath: join7(home, ".agents", "skills", "abg", "gateway-service.cmd"),
+      definitionPath: join8(home, ".agents", "skills", "abg", "gateway-service.cmd"),
       logPath,
       supportsCrashRestart: false
     };
   }
   return {
     serviceId: LINUX_UNIT,
-    definitionPath: join7(home, ".config", "systemd", "user", LINUX_UNIT),
+    definitionPath: join8(home, ".config", "systemd", "user", LINUX_UNIT),
     logPath,
     supportsCrashRestart: true
   };
 }
 function getGatewayServiceInfo(opts = {}) {
   const plat = opts.platform ?? platform2();
-  const paths = resolveServicePaths(opts.home ?? homedir2(), plat);
+  const paths = resolveServicePaths(opts.home ?? homedir3(), plat);
   return {
     platform: plat,
-    installed: existsSync8(paths.definitionPath),
+    installed: existsSync9(paths.definitionPath),
     serviceId: paths.serviceId,
     definitionPath: paths.definitionPath,
     logPath: paths.logPath,
@@ -16182,7 +17273,7 @@ async function getLiveGateway(runtimeRoot = p2pRuntimeRoot()) {
   return health ? rec : null;
 }
 function resolveGatewaySpawnCommand(cliEntryOverride) {
-  if (cliEntryOverride && existsSync9(cliEntryOverride)) {
+  if (cliEntryOverride && existsSync10(cliEntryOverride)) {
     return { command: process.execPath, args: [cliEntryOverride, "p2p-gateway"] };
   }
   const argv1 = process.argv[1];
@@ -16196,7 +17287,7 @@ function resolveGatewaySpawnCommand(cliEntryOverride) {
       resolvePath2(argv1, "..", "..", "..", "skills", "abg", "scripts", "abg-p2p.js")
     ];
     for (const c of candidates) {
-      if (existsSync9(c)) {
+      if (existsSync10(c)) {
         return { command: process.execPath, args: [c, "p2p-gateway"] };
       }
     }
@@ -16243,7 +17334,7 @@ async function ensureGatewayRunning(opts = {}) {
       let logFd = "ignore";
       try {
         mkdirSync9(runtimeRoot, { recursive: true, mode: 448 });
-        logFd = openSync5(join8(runtimeRoot, "gateway.log"), "a", 384);
+        logFd = openSync5(join9(runtimeRoot, "gateway.log"), "a", 384);
       } catch {
         logFd = "ignore";
       }
@@ -16408,10 +17499,10 @@ async function listGatewayRooms(opts = {}) {
 }
 
 // src/p2p/machine-trust.ts
-import { createHash as createHash5, createPrivateKey as createPrivateKey2, createPublicKey as createPublicKey2, generateKeyPairSync as generateKeyPairSync2, sign as cryptoSign2, verify as cryptoVerify2 } from "crypto";
-import { chmodSync as chmodSync6, existsSync as existsSync10, mkdirSync as mkdirSync10, readFileSync as readFileSync6 } from "fs";
+import { createHash as createHash6, createPrivateKey as createPrivateKey2, createPublicKey as createPublicKey2, generateKeyPairSync as generateKeyPairSync2, sign as cryptoSign2, verify as cryptoVerify2 } from "crypto";
+import { chmodSync as chmodSync6, existsSync as existsSync11, mkdirSync as mkdirSync10, readFileSync as readFileSync7 } from "fs";
 import { hostname as hostname2 } from "os";
-import { join as join9 } from "path";
+import { join as join10 } from "path";
 function defaultMachineDir() {
   const override = process.env.AGENTBRIDGE_P2P_MACHINE_DIR?.trim();
   if (override)
@@ -16419,20 +17510,20 @@ function defaultMachineDir() {
   return StateDirResolver.platformBaseDir();
 }
 function machineIdentityPath(dir = defaultMachineDir()) {
-  return join9(dir, "machine-identity.json");
+  return join10(dir, "machine-identity.json");
 }
 function trustedMachinesPath(dir = defaultMachineDir()) {
-  return join9(dir, "trusted-machines.json");
+  return join10(dir, "trusted-machines.json");
 }
 function deriveMachineId(publicKeyBase64) {
-  const hash = createHash5("sha256").update(publicKeyBase64).digest("hex").slice(0, 12);
+  const hash = createHash6("sha256").update(publicKeyBase64).digest("hex").slice(0, 12);
   return `m-${hash}`;
 }
 function ensureMachineIdentity(dir = defaultMachineDir()) {
   const file = machineIdentityPath(dir);
-  if (existsSync10(file)) {
+  if (existsSync11(file)) {
     try {
-      const raw = JSON.parse(readFileSync6(file, "utf-8"));
+      const raw = JSON.parse(readFileSync7(file, "utf-8"));
       if (raw && typeof raw.publicKey === "string" && raw.publicKey.length > 0 && typeof raw.privateKey === "string" && raw.privateKey.length > 0) {
         return {
           version: 1,
@@ -16468,10 +17559,10 @@ function ensureMachineIdentity(dir = defaultMachineDir()) {
 }
 function listTrustedMachines(dir = defaultMachineDir()) {
   const file = trustedMachinesPath(dir);
-  if (!existsSync10(file))
+  if (!existsSync11(file))
     return [];
   try {
-    const raw = JSON.parse(readFileSync6(file, "utf-8"));
+    const raw = JSON.parse(readFileSync7(file, "utf-8"));
     if (!raw || !Array.isArray(raw.machines))
       return [];
     return raw.machines.filter((e) => Boolean(e && typeof e.publicKey === "string" && e.publicKey && typeof e.machineId === "string"));
@@ -17655,7 +18746,20 @@ class P2PRoomNode extends EventEmitter2 {
       }
       const otherCount = Math.max(0, this.knownPeers.size - 1);
       const nextNum = Math.max(maxNum, otherCount) + 1;
-      const baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+      let baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+      if (options.explicitName === false) {
+        const takenNames = new Set;
+        for (const p of this.knownPeers.values()) {
+          if (p.peerId === peerId)
+            continue;
+          const bare = p.displayName.replace(/^#\d+\s+/, "").trim().toLowerCase();
+          if (bare)
+            takenNames.add(bare);
+        }
+        if (takenNames.has(baseName.toLowerCase())) {
+          baseName = pickEnglishAgentName(`${peerId}:${this.opts.snapshotKey ?? ""}:${nextNum}`, takenNames);
+        }
+      }
       const numberedName = sanitizeInline(`${formatJoinNumber(nextNum)} ${baseName}`, 40);
       this.selfPeer = {
         ...this.selfPeer,
@@ -19563,7 +20667,7 @@ class P2PRoomNode extends EventEmitter2 {
     }
     if (peer) {
       this.persistSnapshotNow();
-      this.emit("peerLeft", { peer, graceful: true });
+      this.emit("peerLeft", { peer, graceful: true, reason: leaveReason });
     }
   }
   handleLinkClosed(peerId, rawSocket, closeCode) {
@@ -19636,7 +20740,7 @@ class P2PRoomNode extends EventEmitter2 {
       }
       this.persistSnapshotNow();
       this.emit("peerOffline", entry.peer);
-      this.emit("peerLeft", { peer: entry.peer, graceful: false });
+      this.emit("peerLeft", { peer: entry.peer, graceful: false, reason: "timeout" });
       return;
     }
     const baseDelay = Math.min(8000, 500 * 2 ** entry.attempt);
@@ -19953,162 +21057,6 @@ function sanitizePeerInfo(raw) {
   };
 }
 
-// src/p2p/session-naming.ts
-import { execFileSync as execFileSync2 } from "child_process";
-import { existsSync as existsSync11, readdirSync as readdirSync3, readFileSync as readFileSync7, statSync as statSync2 } from "fs";
-import { homedir as homedir3 } from "os";
-import { basename, join as join10 } from "path";
-var COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
-var POLLUTED_TITLE_RE = /(?:\uD83D\uDCE8|\u2705|\[\u623F\u95F4|\[p2p|\u623F\u95F4\u6D88\u606F|\u623F\u95F4\u534F\u4F5C\u6307\u4EE4|<channel\b|<task-notification\b|Operation stopped by hook)/i;
-function compactSlug(raw, maxLen = 18) {
-  const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
-  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
-    return "";
-  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48)
-    return "";
-  const chars = Array.from(cleaned);
-  return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
-}
-function projectNameFromCwd(cwd) {
-  const base = basename(cwd || process.cwd()).trim();
-  if (!base || base === "/" || base === "." || base === "Users")
-    return "";
-  return compactSlug(base, 20);
-}
-function readGitBranch(cwd) {
-  try {
-    const out = execFileSync2("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-      cwd,
-      encoding: "utf-8",
-      timeout: 500,
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-    if (!out || out === "HEAD" || out === "main" || out === "master")
-      return "";
-    const short = out.includes("/") ? out.slice(out.lastIndexOf("/") + 1) : out;
-    return compactSlug(short, 16);
-  } catch {
-    return "";
-  }
-}
-function readCodexThreadTitle(threadId, env = process.env) {
-  if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
-    return "";
-  const codexHome = env.CODEX_HOME?.trim() || join10(homedir3(), ".codex");
-  const dbPath = join10(codexHome, "state_5.sqlite");
-  if (!existsSync11(dbPath))
-    return "";
-  try {
-    const out = execFileSync2("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
-    return compactSlug(out, 16);
-  } catch {
-    return "";
-  }
-}
-function readClaudeSessionTitle(cwd, env = process.env) {
-  const explicit = env.AGENTBRIDGE_CLAUDE_NAME?.trim();
-  if (explicit && explicit.toLowerCase() !== "claude") {
-    return compactSlug(explicit, 20);
-  }
-  try {
-    const encoded = cwd.replace(/[/.]/g, "-");
-    const projDir = join10(homedir3(), ".claude", "projects", encoded);
-    if (!existsSync11(projDir))
-      return "";
-    const files = readdirSync3(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
-      const p = join10(projDir, f);
-      try {
-        return { p, mtime: statSync2(p).mtimeMs };
-      } catch {
-        return null;
-      }
-    }).filter((x) => x !== null).sort((a, b) => b.mtime - a.mtime);
-    const latest = files[0];
-    if (!latest || Date.now() - latest.mtime > 15 * 60000)
-      return "";
-    const head = readFileSync7(latest.p, "utf-8").slice(0, 16384);
-    for (const line of head.split(`
-`)) {
-      if (!line.trim())
-        continue;
-      try {
-        const obj = JSON.parse(line);
-        if (obj.type === "custom-title" && obj.customTitle) {
-          const t = compactSlug(obj.customTitle, 16);
-          if (t)
-            return t;
-        }
-      } catch {}
-    }
-  } catch {}
-  return "";
-}
-function readAgyConversationHint(conversationId) {
-  if (!conversationId || !/^[0-9a-f-]{8,64}$/i.test(conversationId))
-    return "";
-  try {
-    const brainDir = join10(homedir3(), ".gemini", "antigravity", "brain", conversationId);
-    if (existsSync11(brainDir)) {
-      const planPath = join10(brainDir, "implementation_plan.md");
-      if (existsSync11(planPath)) {
-        const firstLine = readFileSync7(planPath, "utf-8").split(`
-`).find((l) => l.startsWith("# "));
-        if (firstLine) {
-          const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
-          if (title)
-            return title;
-        }
-      }
-    }
-  } catch {}
-  return conversationId.slice(0, 6);
-}
-function resolveSessionDisplayName(params) {
-  const env = params.env ?? process.env;
-  const cwd = params.cwd || process.cwd();
-  const proj = projectNameFromCwd(cwd);
-  if (params.agentType === "codex") {
-    const prefix = params.desktop ? "CodexDesk" : "Codex";
-    const tid = params.threadId || env.CODEX_THREAD_ID?.trim() || "";
-    const title = tid ? readCodexThreadTitle(tid, env) : "";
-    if (proj && title)
-      return sanitizeInline(`${prefix}\xB7${proj}\xB7${title}`, 40);
-    if (title)
-      return sanitizeInline(`${prefix}\xB7${title}`, 40);
-    if (proj) {
-      const branch = readGitBranch(cwd);
-      return sanitizeInline(branch ? `${prefix}\xB7${proj}(${branch})` : `${prefix}\xB7${proj}`, 40);
-    }
-    return tid ? `${prefix}\xB7${tid.slice(0, 6)}` : prefix;
-  }
-  if (params.agentType === "claude") {
-    const title = readClaudeSessionTitle(cwd, env);
-    if (title && proj && !title.toLowerCase().includes(proj.toLowerCase())) {
-      return sanitizeInline(`Claude\xB7${proj}\xB7${title}`, 40);
-    }
-    if (title)
-      return sanitizeInline(`Claude\xB7${title}`, 40);
-    if (proj) {
-      const branch = readGitBranch(cwd);
-      return sanitizeInline(branch ? `Claude\xB7${proj}(${branch})` : `Claude\xB7${proj}`, 40);
-    }
-    return "Claude";
-  }
-  if (params.agentType === "agy") {
-    const cid = params.conversationId || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
-    const hint = readAgyConversationHint(cid);
-    if (proj && hint)
-      return sanitizeInline(`Agy\xB7${proj}\xB7${hint}`, 40);
-    if (proj)
-      return sanitizeInline(`Agy\xB7${proj}`, 40);
-    return hint ? sanitizeInline(`Agy\xB7${hint}`, 40) : "Agy";
-  }
-  const branch = readGitBranch(cwd);
-  if (proj)
-    return sanitizeInline(branch ? `CLI\xB7${proj}(${branch})` : `CLI\xB7${proj}`, 40);
-  return "CLI";
-}
-
 // src/bridge.ts
 var stateDir = new StateDirResolver;
 stateDir.ensure();
@@ -20153,7 +21101,7 @@ function detectClaudeHostInfo() {
   try {
     let pid = process.ppid;
     for (let depth = 0;depth < 5 && pid > 1; depth++) {
-      const out = execFileSync3("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
+      const out = execFileSync2("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 800,
         stdio: ["ignore", "pipe", "ignore"]

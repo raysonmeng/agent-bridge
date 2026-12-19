@@ -12,7 +12,7 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
 
 ```text
 常用命令（90% 场景）：
-  /abg join <房名> [--name <昵称>] [--role <职责>] [--notify <对方>] [--leader]  建房/进房（自动分配 #01/#02 编号，免密直入）
+  /abg join <房名> [--name <昵称>] [--role <职责>] [--notify <对方>] [--leader]  建房/进房（自动分配 #01/#02 编号 + 简短英文名，免密直入）
   /abg who                                     查看在线成员、编号、职责、最终权限与实时忙闲动态
   /abg say @对方 <内容>                         定向 @ 发言（支持 @#01 / @短名；另支持 --all / --dm <短名>）
   /abg rooms                                   查看本机活跃房间列表
@@ -68,8 +68,9 @@ If the user types bare `/abg` (with no subcommand) or `/abg help`, immediately d
     - Pass `--notify <shortName|peerId,...>` on `/abg join` (or `abg claude/codex/agy --room <room> --notify <peer>`) to send your online check-in **only** to that specific peer (even a non-leader), automatically entering the 1h leave-alert window with them.
   - Unpaired external guests joining always surface a read-only security notice.
 
-## Sending Etiquette (Prefer `@mention`, Broadcast Still Allowed)
-- **Prefer `@mention`** (`@shortName` inline in text or `--mention`/`mentions`) whenever replying to or assigning work to a specific peer — default wake scope is `mention-only`.
+## Sending Etiquette & Naming (Prefer `@mention` & Short Names)
+- **Short memorable names**: When joining a room on the user's behalf without an explicit `--name`, either pick a short 1-word English name / 2–4 char role nickname (`--name Maya` / `--name Leo` / `--name 前端`) or omit `--name` to auto-assign a collision-free short English name from the built-in 600+ pool (e.g. `#01 Maya`, `#02 Felix`). Avoid long directory paths, sentences, or hex hashes in `--name`; put detailed scope in `--role`.
+- **Prefer `@mention`** (`@shortName` or `@#01` inline in text or `--mention`/`mentions`) whenever replying to or assigning work to a specific peer — default wake scope is `mention-only`.
 - Plain broadcasts remain allowed for room-wide announcements; use `--all` (or `@所有人`) only when every member genuinely needs to be woken (30s cooldown).
 
 ## Playbook: Coordinator + Independent Child Sessions (总控 + 独立子会话)

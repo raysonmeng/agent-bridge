@@ -82,6 +82,16 @@ export interface UiThrowEvent {
   ts: number;
 }
 
+export interface UiPresenceEvent {
+  type: "presence";
+  kind: "join" | "leave" | "kicked" | "window_closed" | "timeout";
+  roomId: string;
+  peerId: string;
+  displayName: string;
+  agentType: string;
+  ts: number;
+}
+
 export interface UiWorldSnapshot {
   ts: number;
   lanPort: number;
@@ -344,10 +354,12 @@ export function inspectClaudeTranscriptState(
 }
 
 /**
- * Inspect a Codex `.jsonl` rollout file tail cleanly (works for both room sessions & solo threads):
+ * Inspect a Codex `.jsonl` rollout file tail cleanly (works for both room sessions & solo threads,
+ * covering both Codex CLI `function_call` AND Codex Desktop `custom_tool_call` / `item_completed` / Computer Use):
  * - If the latest turn ended with `task_complete` or `turn_aborted` -> immediately `idle`!
- * - If a turn is mid-flight (`function_call`, `reasoning`, `user_message`, etc. without `task_complete`)
- *   and modified within 3 minutes -> `busy` (even while waiting on LLM API with 0% local CPU!).
+ * - If a turn is mid-flight (any active tool/reasoning/item/token event without a subsequent
+ *   `task_complete`/`turn_aborted`) and modified within 3 minutes -> `busy`!
+ * - Also handles oversized base64 screenshot lines (>64KB) written within the last 25s -> `busy`!
  */
 export function inspectCodexRolloutState(
   rolloutPath: string,
@@ -360,7 +372,7 @@ export function inspectCodexRolloutState(
     if (ageMs > 3 * 60_000) {
       return { state: "idle", updatedAt: st.mtimeMs };
     }
-    const tailBytes = Math.min(st.size, 12_288);
+    const tailBytes = Math.min(st.size, 65_536);
     const buf = Buffer.alloc(tailBytes);
     const fd = openSync(rolloutPath, "r");
     try {
@@ -368,8 +380,10 @@ export function inspectCodexRolloutState(
     } finally {
       closeSync(fd);
     }
-    const lines = buf.toString("utf-8").trim().split("\n").slice(-14);
+    const lines = buf.toString("utf-8").trim().split("\n").slice(-24);
     let lastToolName: string | undefined;
+    let parsedAny = false;
+    let sawActiveEvent = false;
     for (let i = lines.length - 1; i >= 0; i--) {
       let ev: any;
       try {
@@ -377,19 +391,63 @@ export function inspectCodexRolloutState(
       } catch {
         continue;
       }
+      parsedAny = true;
       const pType = typeof ev.payload?.type === "string" ? ev.payload.type : "";
       if (ev.type === "event_msg" && (pType === "task_complete" || pType === "turn_aborted")) {
+        // If we already saw an active event AFTER `task_complete`, a brand-new turn started!
+        if (sawActiveEvent) {
+          return { state: "busy", ...(lastToolName ? { lastToolName } : {}), updatedAt: st.mtimeMs };
+        }
         return { state: "idle", updatedAt: st.mtimeMs };
       }
-      if (ev.type === "response_item" && pType === "function_call" && typeof ev.payload?.name === "string" && !lastToolName) {
-        lastToolName = ev.payload.name;
+      if (
+        ev.type === "response_item" &&
+        (pType === "function_call" || pType === "custom_tool_call" || pType === "computer_call" || pType === "local_shell_call") &&
+        !lastToolName
+      ) {
+        lastToolName = typeof ev.payload?.name === "string" && ev.payload.name ? ev.payload.name : pType;
       }
       if (
-        (ev.type === "event_msg" && (pType === "task_started" || pType === "user_message" || pType === "agent_reasoning")) ||
-        (ev.type === "response_item" && (pType === "function_call" || pType === "function_call_output" || pType === "reasoning"))
+        ev.type === "event_msg" &&
+        (pType === "item_started" || pType === "item_completed") &&
+        typeof ev.payload?.item?.type === "string" &&
+        !lastToolName
       ) {
-        return { state: "busy", ...(lastToolName ? { lastToolName } : {}), updatedAt: st.mtimeMs };
+        lastToolName = ev.payload.item.type;
       }
+      if (
+        (ev.type === "event_msg" &&
+          (pType === "task_started" ||
+            pType === "user_message" ||
+            pType === "agent_reasoning" ||
+            pType === "item_started" ||
+            pType === "item_completed" ||
+            pType === "exec_command_begin" ||
+            pType === "exec_command_end" ||
+            pType === "mcp_tool_call_begin" ||
+            pType === "mcp_tool_call_end" ||
+            pType === "patch_apply_begin" ||
+            pType === "patch_apply_end")) ||
+        (ev.type === "response_item" &&
+          (pType === "function_call" ||
+            pType === "function_call_output" ||
+            pType === "custom_tool_call" ||
+            pType === "custom_tool_call_output" ||
+            pType === "computer_call" ||
+            pType === "computer_call_output" ||
+            pType === "web_search_call" ||
+            pType === "local_shell_call" ||
+            pType === "reasoning"))
+      ) {
+        sawActiveEvent = true;
+      }
+    }
+    if (sawActiveEvent) {
+      return { state: "busy", ...(lastToolName ? { lastToolName } : {}), updatedAt: st.mtimeMs };
+    }
+    // Huge single line (e.g. >64KB Computer Use base64 screenshot) just written -> definitely busy!
+    if (!parsedAny && ageMs < 25_000) {
+      return { state: "busy", lastToolName: "界面操作", updatedAt: st.mtimeMs };
     }
     return { state: "idle", updatedAt: st.mtimeMs };
   } catch {
@@ -936,7 +994,7 @@ async function scanStandaloneCliProcesses(opts: {
   for (const proc of opts.psTable.values()) {
     const cmd = proc.command.trim();
     if (!cmd) continue;
-    // Skip helpers, renderers, MCP servers, daemons, shells, and our own gateway
+    // Skip helpers, renderers, MCP servers, daemons, `claude agents` multiplexer UI, shells, and our own gateway
     if (
       cmd.includes("bridge-server.js") ||
       cmd.includes("run-with-bun.mjs") ||
@@ -945,6 +1003,7 @@ async function scanStandaloneCliProcesses(opts: {
       cmd.includes("bg-spare") ||
       cmd.includes("daemon run") ||
       cmd.includes("--managed-daemon") ||
+      /\bclaude(?:\.exe)?\s+agents(?:\s|$)/.test(cmd) ||
       cmd.includes("app-server") ||
       cmd.includes("code-mode-host") ||
       cmd.includes("ChatGPT.app") ||

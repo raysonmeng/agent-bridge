@@ -189,7 +189,7 @@ function parsePositiveIntEnv(name, fallback, log = () => {}, env = process.env) 
 var require_package = __commonJS(function(exports, module) {
   module.exports = {
     name: "@raysonmeng/agentbridge",
-    version: "0.2.0-alpha.6",
+    version: "0.2.0-alpha.7",
     description: "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
     type: "module",
     packageManager: "bun@1.4.3",
@@ -3824,11 +3824,11 @@ function formatBuildInfo(build) {
 var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
-    version: defineString("0.2.0-alpha.6", "0.0.0-source"),
-    commit: defineString("374e823", "source"),
+    version: defineString("0.2.0-alpha.7", "0.0.0-source"),
+    commit: defineString("6fb43a4", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("142ea3612659", "source")
+    codeHash: defineString("4592fb8ba60b", "source")
   });
 });
 
@@ -5016,6 +5016,1101 @@ var init_room_history = __esm(() => {
   init_protocol();
 });
 
+// src/p2p/session-naming.ts
+import { createHash as createHash6 } from "crypto";
+import { existsSync as existsSync17, readdirSync as readdirSync5, readFileSync as readFileSync11, statSync as statSync5 } from "fs";
+import { homedir as homedir7 } from "os";
+import { join as join18 } from "path";
+function compactSlug(raw, maxLen = 18) {
+  const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
+    return "";
+  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48)
+    return "";
+  const chars = Array.from(cleaned);
+  return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
+}
+function pickEnglishAgentName(seed, avoidNames) {
+  const taken = new Set;
+  if (avoidNames) {
+    for (const raw of avoidNames) {
+      const bare = String(raw || "").replace(/^#\d+\s+/, "").trim().toLowerCase();
+      if (bare)
+        taken.add(bare);
+    }
+  }
+  const digest = createHash6("sha256").update(seed || "agentbridge").digest();
+  const startIdx = digest.readUInt32BE(0) % ENGLISH_AGENT_NAMES.length;
+  const stride = 17;
+  for (let i = 0;i < ENGLISH_AGENT_NAMES.length; i++) {
+    const candidate = ENGLISH_AGENT_NAMES[(startIdx + i * stride) % ENGLISH_AGENT_NAMES.length];
+    if (!taken.has(candidate.toLowerCase()))
+      return candidate;
+  }
+  const base = ENGLISH_AGENT_NAMES[startIdx];
+  for (let n = 2;n < 999; n++) {
+    const candidate = `${base}${n}`;
+    if (!taken.has(candidate.toLowerCase()))
+      return candidate;
+  }
+  return base;
+}
+function readClaudeExplicitTitle(cwd, env = process.env) {
+  const explicit = env.AGENTBRIDGE_CLAUDE_NAME?.trim();
+  if (explicit && explicit.toLowerCase() !== "claude") {
+    return compactSlug(explicit, 20);
+  }
+  try {
+    const encoded = cwd.replace(/[/.]/g, "-");
+    const projDir = join18(homedir7(), ".claude", "projects", encoded);
+    if (!existsSync17(projDir))
+      return "";
+    const files = readdirSync5(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
+      const p = join18(projDir, f);
+      try {
+        return { p, mtime: statSync5(p).mtimeMs };
+      } catch {
+        return null;
+      }
+    }).filter((x) => x !== null).sort((a, b) => b.mtime - a.mtime);
+    const latest = files[0];
+    if (!latest || Date.now() - latest.mtime > 15 * 60000)
+      return "";
+    const head = readFileSync11(latest.p, "utf-8").slice(0, 16384);
+    for (const line of head.split(`
+`)) {
+      if (!line.trim())
+        continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "custom-title" && obj.customTitle) {
+          const t = compactSlug(obj.customTitle, 16);
+          if (t)
+            return t;
+        }
+      } catch {}
+    }
+  } catch {}
+  return "";
+}
+function resolveSessionDisplayName(params) {
+  const env = params.env ?? process.env;
+  const cwd = params.cwd || process.cwd();
+  if (params.agentType === "claude") {
+    const custom = readClaudeExplicitTitle(cwd, env);
+    if (custom)
+      return sanitizeInline(custom, 32);
+  }
+  const safeCid = params.conversationId && /^[0-9a-f-]{8,64}$/i.test(params.conversationId) ? params.conversationId : env.ANTIGRAVITY_CONVERSATION_ID && /^[0-9a-f-]{8,64}$/i.test(env.ANTIGRAVITY_CONVERSATION_ID) ? env.ANTIGRAVITY_CONVERSATION_ID : "";
+  const safeTid = params.threadId && /^[0-9a-f-]{8,64}$/i.test(params.threadId) ? params.threadId : env.CODEX_THREAD_ID && /^[0-9a-f-]{8,64}$/i.test(env.CODEX_THREAD_ID) ? env.CODEX_THREAD_ID : "";
+  const safeSid = env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || env.CLAUDE_SESSION_ID?.trim() || params.sessionKey?.trim() || "";
+  const seed = safeCid || safeTid || safeSid || `${params.agentType}:${params.desktop ? "gui" : "cli"}:${cwd}:${process.pid}`;
+  return pickEnglishAgentName(seed, params.avoidNames);
+}
+var COMMAND_TITLE_RE, POLLUTED_TITLE_RE, ENGLISH_AGENT_NAMES;
+var init_session_naming = __esm(() => {
+  init_protocol();
+  COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
+  POLLUTED_TITLE_RE = /(?:\uD83D\uDCE8|\u2705|\[\u623F\u95F4|\[p2p|\u623F\u95F4\u6D88\u606F|\u623F\u95F4\u534F\u4F5C\u6307\u4EE4|<channel\b|<task-notification\b|Operation stopped by hook)/i;
+  ENGLISH_AGENT_NAMES = [
+    "Aaron",
+    "Abby",
+    "Abel",
+    "Ada",
+    "Adam",
+    "Adele",
+    "Adrian",
+    "Aiden",
+    "Alan",
+    "Alec",
+    "Alex",
+    "Alice",
+    "Alma",
+    "Alvin",
+    "Amber",
+    "Amos",
+    "Amy",
+    "Andre",
+    "Andy",
+    "Anya",
+    "April",
+    "Aria",
+    "Ariel",
+    "Arlo",
+    "Arthur",
+    "Asher",
+    "Astrid",
+    "Atlas",
+    "Audrey",
+    "Austin",
+    "Ava",
+    "Axel",
+    "Bailey",
+    "Beau",
+    "Beck",
+    "Bella",
+    "Ben",
+    "Bettie",
+    "Bianca",
+    "Blair",
+    "Blake",
+    "Bodie",
+    "Bonnie",
+    "Bowen",
+    "Brady",
+    "Bram",
+    "Briar",
+    "Brock",
+    "Brooke",
+    "Bruce",
+    "Bruno",
+    "Bryan",
+    "Cade",
+    "Caleb",
+    "Callie",
+    "Calvin",
+    "Camila",
+    "Cara",
+    "Carl",
+    "Carla",
+    "Carmen",
+    "Carter",
+    "Casey",
+    "Celia",
+    "Celine",
+    "Chase",
+    "Chloe",
+    "Chris",
+    "Claire",
+    "Clara",
+    "Clark",
+    "Cleo",
+    "Clint",
+    "Clyde",
+    "Cody",
+    "Cole",
+    "Colin",
+    "Connie",
+    "Connor",
+    "Cora",
+    "Craig",
+    "Cruz",
+    "Cyrus",
+    "Daisy",
+    "Dale",
+    "Damon",
+    "Dana",
+    "Daniel",
+    "Dante",
+    "Daphne",
+    "Darcy",
+    "Darius",
+    "David",
+    "Dawn",
+    "Dean",
+    "Delia",
+    "Dennis",
+    "Derek",
+    "Devon",
+    "Diana",
+    "Diego",
+    "Dora",
+    "Dorian",
+    "Drew",
+    "Dylan",
+    "Echo",
+    "Eddie",
+    "Eden",
+    "Edgar",
+    "Edith",
+    "Edwin",
+    "Elena",
+    "Eli",
+    "Elias",
+    "Elise",
+    "Eliza",
+    "Ella",
+    "Ellie",
+    "Elliot",
+    "Ellis",
+    "Elmer",
+    "Eloise",
+    "Elsa",
+    "Elsie",
+    "Elvis",
+    "Ember",
+    "Emery",
+    "Emil",
+    "Emily",
+    "Emma",
+    "Emmett",
+    "Enzo",
+    "Eric",
+    "Erica",
+    "Erin",
+    "Ernie",
+    "Esme",
+    "Estelle",
+    "Ethan",
+    "Eva",
+    "Evan",
+    "Eve",
+    "Evelyn",
+    "Everett",
+    "Ezra",
+    "Faith",
+    "Faye",
+    "Felix",
+    "Fern",
+    "Finn",
+    "Fiona",
+    "Flora",
+    "Floyd",
+    "Flynn",
+    "Ford",
+    "Forest",
+    "Frank",
+    "Freda",
+    "Freya",
+    "Gabe",
+    "Gail",
+    "Gavin",
+    "Gemma",
+    "Gene",
+    "George",
+    "Gia",
+    "Gideon",
+    "Gina",
+    "Glen",
+    "Gloria",
+    "Gordon",
+    "Grace",
+    "Grady",
+    "Graham",
+    "Grant",
+    "Greta",
+    "Gwen",
+    "Hailey",
+    "Haley",
+    "Hank",
+    "Hanna",
+    "Hannah",
+    "Hans",
+    "Hardy",
+    "Harley",
+    "Harper",
+    "Harry",
+    "Harvey",
+    "Haven",
+    "Hazel",
+    "Heath",
+    "Hector",
+    "Heidi",
+    "Helen",
+    "Helena",
+    "Henry",
+    "Holly",
+    "Homer",
+    "Hope",
+    "Hudson",
+    "Hugh",
+    "Hugo",
+    "Hunter",
+    "Ian",
+    "Ida",
+    "Iggy",
+    "Imogen",
+    "Ines",
+    "Ingrid",
+    "Ira",
+    "Irene",
+    "Iris",
+    "Isaac",
+    "Isabel",
+    "Isla",
+    "Ivan",
+    "Ivy",
+    "Jack",
+    "Jacob",
+    "Jade",
+    "Jaden",
+    "Jake",
+    "James",
+    "Jamie",
+    "Jane",
+    "Janet",
+    "Jared",
+    "Jason",
+    "Jasper",
+    "Jay",
+    "Jayden",
+    "Jean",
+    "Jenna",
+    "Jenny",
+    "Jeremy",
+    "Jerry",
+    "Jesse",
+    "Jillian",
+    "Jimmy",
+    "Joanna",
+    "Jodie",
+    "Joel",
+    "Joey",
+    "Jonah",
+    "Jonas",
+    "Jordan",
+    "Jordi",
+    "Jorge",
+    "Josie",
+    "Joy",
+    "Joyce",
+    "Jude",
+    "Judith",
+    "Judy",
+    "Jules",
+    "Julia",
+    "Julian",
+    "Julie",
+    "June",
+    "Juno",
+    "Justin",
+    "Kai",
+    "Kaia",
+    "Kara",
+    "Karen",
+    "Karim",
+    "Karl",
+    "Karla",
+    "Kate",
+    "Katie",
+    "Kayla",
+    "Keaton",
+    "Keira",
+    "Keith",
+    "Kelly",
+    "Kelvin",
+    "Ken",
+    "Kendra",
+    "Kenji",
+    "Kenny",
+    "Kent",
+    "Kerry",
+    "Kevin",
+    "Kian",
+    "Kieran",
+    "Kim",
+    "Kira",
+    "Kirk",
+    "Kit",
+    "Klara",
+    "Knox",
+    "Kobe",
+    "Kody",
+    "Kora",
+    "Kurt",
+    "Kyle",
+    "Kylie",
+    "Lacey",
+    "Lana",
+    "Lance",
+    "Lane",
+    "Lara",
+    "Larry",
+    "Laura",
+    "Lauren",
+    "Laurie",
+    "Layla",
+    "Leah",
+    "Leila",
+    "Lena",
+    "Lennon",
+    "Lenny",
+    "Leo",
+    "Leon",
+    "Leona",
+    "Leroy",
+    "Leslie",
+    "Levi",
+    "Lewis",
+    "Lexi",
+    "Liam",
+    "Liana",
+    "Libby",
+    "Lila",
+    "Lillian",
+    "Lily",
+    "Lincoln",
+    "Linda",
+    "Linden",
+    "Linus",
+    "Lisa",
+    "Liv",
+    "Livia",
+    "Lloyd",
+    "Logan",
+    "Lola",
+    "London",
+    "Lora",
+    "Loren",
+    "Lori",
+    "Lou",
+    "Louie",
+    "Louis",
+    "Louisa",
+    "Louise",
+    "Luca",
+    "Lucas",
+    "Lucia",
+    "Lucian",
+    "Lucie",
+    "Lucy",
+    "Luis",
+    "Luka",
+    "Lukas",
+    "Luke",
+    "Luna",
+    "Lydia",
+    "Lyle",
+    "Lyra",
+    "Mabel",
+    "Mac",
+    "Macy",
+    "Maddie",
+    "Maddox",
+    "Mae",
+    "Maeve",
+    "Maggie",
+    "Maisie",
+    "Malik",
+    "Mandy",
+    "Mara",
+    "Marc",
+    "Marco",
+    "Marcus",
+    "Maren",
+    "Margo",
+    "Margot",
+    "Maria",
+    "Marie",
+    "Marina",
+    "Mario",
+    "Marion",
+    "Maris",
+    "Mark",
+    "Marla",
+    "Marley",
+    "Marlon",
+    "Marnie",
+    "Marsha",
+    "Marta",
+    "Martha",
+    "Martin",
+    "Marty",
+    "Marvin",
+    "Mary",
+    "Mason",
+    "Mateo",
+    "Matteo",
+    "Matt",
+    "Maud",
+    "Maura",
+    "Mavis",
+    "Max",
+    "Maxim",
+    "Maxine",
+    "Maya",
+    "Maysa",
+    "Megan",
+    "Mel",
+    "Melina",
+    "Melody",
+    "Meredith",
+    "Merle",
+    "Mia",
+    "Micah",
+    "Mika",
+    "Mike",
+    "Mila",
+    "Milan",
+    "Miles",
+    "Millie",
+    "Milo",
+    "Mina",
+    "Mindy",
+    "Mira",
+    "Miriam",
+    "Misty",
+    "Moira",
+    "Molly",
+    "Mona",
+    "Monica",
+    "Monroe",
+    "Monte",
+    "Morgan",
+    "Morris",
+    "Moses",
+    "Myles",
+    "Myra",
+    "Nadia",
+    "Nadine",
+    "Naomi",
+    "Nash",
+    "Natalia",
+    "Natalie",
+    "Nate",
+    "Nathan",
+    "Neal",
+    "Ned",
+    "Neil",
+    "Nell",
+    "Nellie",
+    "Nelson",
+    "Nessa",
+    "Neva",
+    "Nia",
+    "Niamh",
+    "Nick",
+    "Nico",
+    "Nicola",
+    "Nicole",
+    "Nigel",
+    "Nika",
+    "Nikki",
+    "Niko",
+    "Nila",
+    "Niles",
+    "Nina",
+    "Noa",
+    "Noah",
+    "Noel",
+    "Noelle",
+    "Nola",
+    "Nolan",
+    "Nora",
+    "Norah",
+    "Norma",
+    "Norman",
+    "Nova",
+    "Nyla",
+    "Oakley",
+    "Odin",
+    "Olive",
+    "Oliver",
+    "Olivia",
+    "Ollie",
+    "Omar",
+    "Opal",
+    "Ophelia",
+    "Orion",
+    "Orla",
+    "Orson",
+    "Oscar",
+    "Otis",
+    "Otto",
+    "Owen",
+    "Paige",
+    "Paloma",
+    "Pam",
+    "Paris",
+    "Parker",
+    "Pat",
+    "Patsy",
+    "Patty",
+    "Paul",
+    "Paula",
+    "Pauline",
+    "Pax",
+    "Paxton",
+    "Payton",
+    "Pearl",
+    "Pedro",
+    "Peggy",
+    "Penny",
+    "Percy",
+    "Perry",
+    "Pete",
+    "Peter",
+    "Petra",
+    "Philip",
+    "Phoebe",
+    "Pierce",
+    "Piper",
+    "Pippa",
+    "Polly",
+    "Poppy",
+    "Porter",
+    "Portia",
+    "Preston",
+    "Priya",
+    "Quentin",
+    "Quinn",
+    "Rachel",
+    "Rae",
+    "Rafael",
+    "Rafe",
+    "Raina",
+    "Ralph",
+    "Rami",
+    "Ramon",
+    "Ramona",
+    "Randal",
+    "Randy",
+    "Raoul",
+    "Raphael",
+    "Raquel",
+    "Raven",
+    "Ray",
+    "Raya",
+    "Rayna",
+    "Reagan",
+    "Reba",
+    "Reece",
+    "Reed",
+    "Reese",
+    "Regan",
+    "Reggie",
+    "Regina",
+    "Reid",
+    "Reina",
+    "Remi",
+    "Remy",
+    "Rena",
+    "Rene",
+    "Renee",
+    "Reuben",
+    "Rex",
+    "Rey",
+    "Rhea",
+    "Rhett",
+    "Rhoda",
+    "Rhona",
+    "Rhys",
+    "Ria",
+    "Rian",
+    "Riana",
+    "Ric",
+    "Rich",
+    "Rick",
+    "Ricky",
+    "Rico",
+    "Rider",
+    "Riley",
+    "Rina",
+    "Rio",
+    "Ripley",
+    "Rita",
+    "River",
+    "Riya",
+    "Roan",
+    "Rob",
+    "Robbie",
+    "Robin",
+    "Robyn",
+    "Rocco",
+    "Rocky",
+    "Rod",
+    "Rodney",
+    "Roger",
+    "Rohan",
+    "Roland",
+    "Rolf",
+    "Roman",
+    "Rome",
+    "Romeo",
+    "Romy",
+    "Ron",
+    "Rona",
+    "Ronan",
+    "Ronda",
+    "Roni",
+    "Ronnie",
+    "Rory",
+    "Rosa",
+    "Rosalie",
+    "Rose",
+    "Rosie",
+    "Ross",
+    "Rowan",
+    "Rowena",
+    "Roxy",
+    "Roy",
+    "Royal",
+    "Royce",
+    "Ruben",
+    "Ruby",
+    "Rudy",
+    "Rufus",
+    "Runa",
+    "Rupert",
+    "Russ",
+    "Rusty",
+    "Ruth",
+    "Ruthie",
+    "Ryan",
+    "Ryder",
+    "Rylan",
+    "Rylee",
+    "Sabine",
+    "Sable",
+    "Sacha",
+    "Sadie",
+    "Sage",
+    "Sal",
+    "Salem",
+    "Sally",
+    "Salma",
+    "Sam",
+    "Sami",
+    "Samir",
+    "Samira",
+    "Sammy",
+    "Samson",
+    "Samuel",
+    "Sana",
+    "Sandi",
+    "Sandra",
+    "Sandy",
+    "Sania",
+    "Sanne",
+    "Sasha",
+    "Saul",
+    "Savannah",
+    "Sawyer",
+    "Scott",
+    "Scout",
+    "Sean",
+    "Selah",
+    "Selena",
+    "Selene",
+    "Selma",
+    "Serena",
+    "Sergio",
+    "Seth",
+    "Shae",
+    "Shane",
+    "Shania",
+    "Shannon",
+    "Shari",
+    "Sharon",
+    "Shaun",
+    "Shawn",
+    "Shay",
+    "Shayla",
+    "Shayne",
+    "Shea",
+    "Sheila",
+    "Shelby",
+    "Shelly",
+    "Sheri",
+    "Sherry",
+    "Sheryl",
+    "Shiloh",
+    "Shira",
+    "Shirley",
+    "Sia",
+    "Sian",
+    "Sibyl",
+    "Sid",
+    "Sidney",
+    "Sienna",
+    "Sierra",
+    "Sigrid",
+    "Silas",
+    "Silvia",
+    "Simona",
+    "Simone",
+    "Simon",
+    "Sina",
+    "Skye",
+    "Skylar",
+    "Skyler",
+    "Sloan",
+    "Sloane",
+    "Sofia",
+    "Sol",
+    "Sonia",
+    "Sonja",
+    "Sonny",
+    "Sonya",
+    "Sophia",
+    "Sophie",
+    "Soren",
+    "Sorrel",
+    "Spencer",
+    "Stacey",
+    "Stacy",
+    "Stan",
+    "Star",
+    "Stefan",
+    "Stella",
+    "Stephan",
+    "Steph",
+    "Steve",
+    "Steven",
+    "Stevie",
+    "Stewart",
+    "Stone",
+    "Storm",
+    "Stuart",
+    "Sue",
+    "Suki",
+    "Sully",
+    "Summer",
+    "Sunny",
+    "Susan",
+    "Susie",
+    "Sutton",
+    "Suzie",
+    "Suzy",
+    "Sven",
+    "Sybil",
+    "Sydney",
+    "Sylvia",
+    "Sylvie",
+    "Tabitha",
+    "Tadeo",
+    "Tahlia",
+    "Talia",
+    "Talon",
+    "Tam",
+    "Tamara",
+    "Tami",
+    "Tammy",
+    "Tamsin",
+    "Tania",
+    "Tanner",
+    "Tanya",
+    "Tara",
+    "Taryn",
+    "Tasha",
+    "Tate",
+    "Tatum",
+    "Tavares",
+    "Tavia",
+    "Taya",
+    "Taylor",
+    "Teagan",
+    "Ted",
+    "Teddy",
+    "Tegan",
+    "Teri",
+    "Terra",
+    "Terri",
+    "Terry",
+    "Tess",
+    "Tessa",
+    "Thad",
+    "Thalia",
+    "Thea",
+    "Thelma",
+    "Theo",
+    "Theron",
+    "Thomas",
+    "Tia",
+    "Tiana",
+    "Tiara",
+    "Tilda",
+    "Tilly",
+    "Tim",
+    "Timmy",
+    "Tina",
+    "Tito",
+    "Titus",
+    "Tobias",
+    "Toby",
+    "Todd",
+    "Tom",
+    "Tomas",
+    "Tommy",
+    "Toni",
+    "Tonia",
+    "Tony",
+    "Tonya",
+    "Tori",
+    "Tory",
+    "Trace",
+    "Tracey",
+    "Traci",
+    "Tracy",
+    "Travis",
+    "Trent",
+    "Trevor",
+    "Trey",
+    "Tricia",
+    "Trina",
+    "Trinity",
+    "Trish",
+    "Trisha",
+    "Trista",
+    "Tristan",
+    "Troy",
+    "Trudi",
+    "Trudy",
+    "Truman",
+    "Tucker",
+    "Tully",
+    "Turner",
+    "Twila",
+    "Ty",
+    "Tyla",
+    "Tyler",
+    "Tyra",
+    "Tyrell",
+    "Tyson",
+    "Ulric",
+    "Uma",
+    "Una",
+    "Uri",
+    "Uriah",
+    "Uriel",
+    "Ursula",
+    "Val",
+    "Valen",
+    "Valerie",
+    "Van",
+    "Vance",
+    "Vanda",
+    "Vanessa",
+    "Vania",
+    "Vanna",
+    "Veda",
+    "Vega",
+    "Velma",
+    "Venice",
+    "Venus",
+    "Vera",
+    "Verna",
+    "Vernon",
+    "Verona",
+    "Vesper",
+    "Vesta",
+    "Vic",
+    "Vicki",
+    "Vicky",
+    "Victor",
+    "Vida",
+    "Vienna",
+    "Vigo",
+    "Vikram",
+    "Viktor",
+    "Vince",
+    "Viola",
+    "Violet",
+    "Virgil",
+    "Vita",
+    "Vito",
+    "Viv",
+    "Viva",
+    "Vivan",
+    "Vivian",
+    "Vivien",
+    "Vlad",
+    "Wade",
+    "Walker",
+    "Wally",
+    "Walt",
+    "Walter",
+    "Wanda",
+    "Ward",
+    "Warren",
+    "Watson",
+    "Waylon",
+    "Wayne",
+    "Wells",
+    "Wendy",
+    "Wes",
+    "Wesley",
+    "West",
+    "Weston",
+    "Whitney",
+    "Wilbur",
+    "Wilder",
+    "Wiley",
+    "Will",
+    "Willa",
+    "William",
+    "Willie",
+    "Willis",
+    "Willow",
+    "Willy",
+    "Wilma",
+    "Wilson",
+    "Winnie",
+    "Winston",
+    "Winter",
+    "Wolf",
+    "Woody",
+    "Wren",
+    "Wyatt",
+    "Wylie",
+    "Xander",
+    "Xandra",
+    "Xavier",
+    "Xena",
+    "Xenia",
+    "Ximena",
+    "Yael",
+    "Yahir",
+    "Yara",
+    "Yarden",
+    "Yasmin",
+    "Yasmine",
+    "Yates",
+    "Yolanda",
+    "Yona",
+    "Yonah",
+    "Yosef",
+    "Yuki",
+    "Yulia",
+    "Yuna",
+    "Yuri",
+    "Yusuf",
+    "Yves",
+    "Yvette",
+    "Yvonne",
+    "Zac",
+    "Zach",
+    "Zack",
+    "Zadie",
+    "Zahir",
+    "Zaid",
+    "Zain",
+    "Zaina",
+    "Zaire",
+    "Zander",
+    "Zane",
+    "Zara",
+    "Zaria",
+    "Zavier",
+    "Zayd",
+    "Zayn",
+    "Zayne",
+    "Zea",
+    "Zeb",
+    "Zed",
+    "Zeke",
+    "Zelda",
+    "Zelia",
+    "Zella",
+    "Zena",
+    "Zenia",
+    "Zephyr",
+    "Zia",
+    "Ziggy",
+    "Zina",
+    "Zion",
+    "Zita",
+    "Ziva",
+    "Zoe",
+    "Zoey",
+    "Zola",
+    "Zona",
+    "Zora",
+    "Zoya",
+    "Zuri"
+  ];
+});
+
 // src/p2p/p2p-room-node.ts
 import { EventEmitter } from "events";
 import { randomUUID as randomUUID2 } from "crypto";
@@ -5093,6 +6188,7 @@ var init_p2p_room_node = __esm(() => {
   init_local_index();
   init_room_snapshot();
   init_room_history();
+  init_session_naming();
   init_gateway_client();
   init_mode_grant();
   init_machine_trust();
@@ -6207,7 +7303,20 @@ var init_p2p_room_node = __esm(() => {
         }
         const otherCount = Math.max(0, this.knownPeers.size - 1);
         const nextNum = Math.max(maxNum, otherCount) + 1;
-        const baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+        let baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
+        if (options.explicitName === false) {
+          const takenNames = new Set;
+          for (const p of this.knownPeers.values()) {
+            if (p.peerId === peerId)
+              continue;
+            const bare = p.displayName.replace(/^#\d+\s+/, "").trim().toLowerCase();
+            if (bare)
+              takenNames.add(bare);
+          }
+          if (takenNames.has(baseName.toLowerCase())) {
+            baseName = pickEnglishAgentName(`${peerId}:${this.opts.snapshotKey ?? ""}:${nextNum}`, takenNames);
+          }
+        }
         const numberedName = sanitizeInline(`${formatJoinNumber(nextNum)} ${baseName}`, 40);
         this.selfPeer = {
           ...this.selfPeer,
@@ -8115,7 +9224,7 @@ var init_p2p_room_node = __esm(() => {
       }
       if (peer) {
         this.persistSnapshotNow();
-        this.emit("peerLeft", { peer, graceful: true });
+        this.emit("peerLeft", { peer, graceful: true, reason: leaveReason });
       }
     }
     handleLinkClosed(peerId, rawSocket, closeCode) {
@@ -8188,7 +9297,7 @@ var init_p2p_room_node = __esm(() => {
         }
         this.persistSnapshotNow();
         this.emit("peerOffline", entry.peer);
-        this.emit("peerLeft", { peer: entry.peer, graceful: false });
+        this.emit("peerLeft", { peer: entry.peer, graceful: false, reason: "timeout" });
         return;
       }
       const baseDelay = Math.min(8000, 500 * 2 ** entry.attempt);
@@ -8463,9 +9572,9 @@ var init_p2p_room_node = __esm(() => {
 
 // src/p2p/ui-focus.ts
 import { execFile as execFile3, execFileSync as execFileSync7 } from "child_process";
-import { existsSync as existsSync17, readdirSync as readdirSync5, readFileSync as readFileSync11 } from "fs";
-import { homedir as homedir7 } from "os";
-import { join as join18 } from "path";
+import { existsSync as existsSync18, readdirSync as readdirSync6, readFileSync as readFileSync12 } from "fs";
+import { homedir as homedir8 } from "os";
+import { join as join19 } from "path";
 import { promisify as promisify3 } from "util";
 import { Database as Database2 } from "bun:sqlite";
 function asQuote(s) {
@@ -8482,9 +9591,52 @@ function normalizeTtyPath(raw) {
     return null;
   return clean;
 }
-function resolveTtyForPid(pid) {
+function resolveClaudeAgentsHostTty(pid, cwd) {
   if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
     return null;
+  try {
+    const out = execFileSync7("ps", ["-eo", "pid=,ppid=,tty=,command="], {
+      encoding: "utf-8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const rows = [];
+    const byPid = new Map;
+    for (const line of out.split(`
+`)) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (!m)
+        continue;
+      const r = { pid: Number(m[1]), ppid: Number(m[2]), tty: m[3], cmd: m[4] };
+      rows.push(r);
+      byPid.set(r.pid, r);
+    }
+    const self = byPid.get(pid);
+    if (!self || !self.cmd.includes("bg-spare") && !self.cmd.includes("bg-pty-host"))
+      return null;
+    const agentFrontends = rows.filter((r) => /\bclaude(?:\.exe)?\s+agents(?:\s|$)/.test(r.cmd) && normalizeTtyPath(r.tty));
+    if (cwd) {
+      for (const r of rows) {
+        if (r.cmd.includes("daemon run") && r.cmd.includes(cwd)) {
+          const host = byPid.get(r.ppid);
+          const tty = host ? normalizeTtyPath(host.tty) : null;
+          if (tty)
+            return tty;
+        }
+      }
+    }
+    if (agentFrontends.length === 1) {
+      return normalizeTtyPath(agentFrontends[0].tty);
+    }
+  } catch {}
+  return null;
+}
+function resolveTtyForPid(pid, cwd) {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
+    return null;
+  const agentsTty = resolveClaudeAgentsHostTty(pid, cwd);
+  if (agentsTty)
+    return agentsTty;
   try {
     const out = execFileSync7("ps", ["-eo", "pid=,ppid=,tty="], {
       encoding: "utf-8",
@@ -8548,14 +9700,14 @@ function lookupCodexThreadMeta(threadId) {
   if (!threadId)
     return null;
   try {
-    const codexHome = process.env.CODEX_HOME?.trim() || join18(homedir7(), ".codex");
-    if (!existsSync17(codexHome))
+    const codexHome = process.env.CODEX_HOME?.trim() || join19(homedir8(), ".codex");
+    if (!existsSync18(codexHome))
       return null;
-    const files = readdirSync5(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => (Number.parseInt(b.slice(6, -7), 10) || 0) - (Number.parseInt(a.slice(6, -7), 10) || 0));
+    const files = readdirSync6(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => (Number.parseInt(b.slice(6, -7), 10) || 0) - (Number.parseInt(a.slice(6, -7), 10) || 0));
     for (const f of files) {
       let db = null;
       try {
-        db = openSqliteReadonlySafe(join18(codexHome, f));
+        db = openSqliteReadonlySafe(join19(codexHome, f));
         const row = db.query("SELECT cwd, title FROM threads WHERE id = ? LIMIT 1").get(threadId);
         if (row)
           return row;
@@ -8573,9 +9725,9 @@ function resolveAgyCliTtyByConversationId(conversationId) {
     return null;
   if (!/^[0-9a-f-]{16,64}$/i.test(conversationId))
     return null;
-  const base = join18(homedir7(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.db`);
+  const base = join19(homedir8(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.db`);
   for (const candidate of [base, `${base}-wal`, `${base}-shm`]) {
-    if (!existsSync17(candidate))
+    if (!existsSync18(candidate))
       continue;
     try {
       const out = execFileSync7("lsof", ["-t", candidate], {
@@ -8884,16 +10036,16 @@ function copyToClipboardBestEffort(text) {
 function resolveStandaloneAgyCliContext(pid) {
   if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
     return null;
-  const agyCliHome = join18(homedir7(), ".gemini", "antigravity-cli");
-  const daemonDir = join18(agyCliHome, "daemon");
-  if (!existsSync17(daemonDir))
+  const agyCliHome = join19(homedir8(), ".gemini", "antigravity-cli");
+  const daemonDir = join19(agyCliHome, "daemon");
+  if (!existsSync18(daemonDir))
     return null;
   let httpPort = 0;
   let csrfToken = "";
   try {
-    for (const f of readdirSync5(daemonDir).filter((x) => x.startsWith("cli_") && x.endsWith(".json"))) {
+    for (const f of readdirSync6(daemonDir).filter((x) => x.startsWith("cli_") && x.endsWith(".json"))) {
       try {
-        const raw = JSON.parse(readFileSync11(join18(daemonDir, f), "utf-8"));
+        const raw = JSON.parse(readFileSync12(join19(daemonDir, f), "utf-8"));
         if (raw.pid === pid && typeof raw.httpPort === "number" && raw.httpPort > 0 && raw.csrfToken) {
           httpPort = raw.httpPort;
           csrfToken = raw.csrfToken;
@@ -8928,8 +10080,8 @@ function resolveStandaloneAgyCliContext(pid) {
       const logLine = lo.split(`
 `).find((l) => l.includes("/antigravity-cli/log/cli-") && l.endsWith(".log"));
       const logPath = logLine ? logLine.slice(1).trim() : "";
-      if (logPath && existsSync17(logPath)) {
-        const txt = readFileSync11(logPath, "utf-8");
+      if (logPath && existsSync18(logPath)) {
+        const txt = readFileSync12(logPath, "utf-8");
         const tail = txt.slice(-65536);
         const matches = [...tail.matchAll(/conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)];
         if (matches.length > 0) {
@@ -8962,14 +10114,14 @@ function resolveStandaloneCodexCliThreadId(pid) {
   if (!cwd)
     return null;
   try {
-    const codexHome = process.env.CODEX_HOME?.trim() || join18(homedir7(), ".codex");
-    if (!existsSync17(codexHome))
+    const codexHome = process.env.CODEX_HOME?.trim() || join19(homedir8(), ".codex");
+    if (!existsSync18(codexHome))
       return null;
-    const files = readdirSync5(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => (Number.parseInt(b.slice(6, -7), 10) || 0) - (Number.parseInt(a.slice(6, -7), 10) || 0));
+    const files = readdirSync6(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => (Number.parseInt(b.slice(6, -7), 10) || 0) - (Number.parseInt(a.slice(6, -7), 10) || 0));
     for (const f of files) {
       let db = null;
       try {
-        db = openSqliteReadonlySafe(join18(codexHome, f));
+        db = openSqliteReadonlySafe(join19(codexHome, f));
         const row = db.query("SELECT id FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT 1").get(cwd);
         if (row?.id && /^[0-9a-f-]{16,64}$/i.test(row.id))
           return row.id;
@@ -9060,7 +10212,7 @@ async function focusLocalSessionWindow(target) {
   let effectiveCwd = target.cwd;
   let effectiveTitle = target.displayName;
   if (!tty && target.pid) {
-    tty = resolveTtyForPid(target.pid);
+    tty = resolveTtyForPid(target.pid, target.cwd);
   }
   if (!tty && target.lsAddress && target.surface === "cli") {
     const listenPid = resolveListeningPidForAddress(target.lsAddress);
@@ -9139,9 +10291,9 @@ var init_ui_focus = __esm(() => {
 
 // src/p2p/ui-state.ts
 import { execFileSync as execFileSync8 } from "child_process";
-import { closeSync as closeSync5, existsSync as existsSync18, openSync as openSync6, readdirSync as readdirSync6, readFileSync as readFileSync12, readSync, statSync as statSync5 } from "fs";
-import { homedir as homedir8 } from "os";
-import { basename as basename2, join as join19 } from "path";
+import { closeSync as closeSync5, existsSync as existsSync19, openSync as openSync6, readdirSync as readdirSync7, readFileSync as readFileSync13, readSync, statSync as statSync6 } from "fs";
+import { homedir as homedir9 } from "os";
+import { basename as basename2, join as join20 } from "path";
 function isLoopbackRemoteIp(ip) {
   if (!ip)
     return false;
@@ -9221,14 +10373,14 @@ function computeProcessActivityCpu(pid, psTable) {
   }
   return { pcpu: totalCpu, hasActiveChild };
 }
-function lookupClaudePidSession(claudePid, claudeHome = process.env.CLAUDE_CONFIG_DIR || join19(homedir8(), ".claude")) {
+function lookupClaudePidSession(claudePid, claudeHome = process.env.CLAUDE_CONFIG_DIR || join20(homedir9(), ".claude")) {
   if (typeof claudePid !== "number" || !Number.isInteger(claudePid) || claudePid <= 0)
     return null;
   try {
-    const file = join19(claudeHome, "sessions", `${claudePid}.json`);
-    if (!existsSync18(file))
+    const file = join20(claudeHome, "sessions", `${claudePid}.json`);
+    if (!existsSync19(file))
       return null;
-    const raw = JSON.parse(readFileSync12(file, "utf-8"));
+    const raw = JSON.parse(readFileSync13(file, "utf-8"));
     if (typeof raw.sessionId === "string" && /^[0-9a-f-]{16,64}$/i.test(raw.sessionId)) {
       return { sessionId: raw.sessionId, ...typeof raw.cwd === "string" && raw.cwd ? { cwd: raw.cwd } : {} };
     }
@@ -9237,9 +10389,9 @@ function lookupClaudePidSession(claudePid, claudeHome = process.env.CLAUDE_CONFI
 }
 function inspectClaudeTranscriptState(transcriptPath, nowMs = Date.now()) {
   try {
-    if (!existsSync18(transcriptPath))
+    if (!existsSync19(transcriptPath))
       return null;
-    const st = statSync5(transcriptPath);
+    const st = statSync6(transcriptPath);
     const ageMs = Math.max(0, nowMs - st.mtimeMs);
     if (ageMs > 5 * 60000) {
       return { state: "idle", updatedAt: st.mtimeMs };
@@ -9314,14 +10466,14 @@ function inspectClaudeTranscriptState(transcriptPath, nowMs = Date.now()) {
 }
 function inspectCodexRolloutState(rolloutPath, nowMs = Date.now()) {
   try {
-    if (!existsSync18(rolloutPath))
+    if (!existsSync19(rolloutPath))
       return null;
-    const st = statSync5(rolloutPath);
+    const st = statSync6(rolloutPath);
     const ageMs = Math.max(0, nowMs - st.mtimeMs);
     if (ageMs > 3 * 60000) {
       return { state: "idle", updatedAt: st.mtimeMs };
     }
-    const tailBytes = Math.min(st.size, 12288);
+    const tailBytes = Math.min(st.size, 65536);
     const buf = Buffer.alloc(tailBytes);
     const fd = openSync6(rolloutPath, "r");
     try {
@@ -9330,8 +10482,10 @@ function inspectCodexRolloutState(rolloutPath, nowMs = Date.now()) {
       closeSync5(fd);
     }
     const lines = buf.toString("utf-8").trim().split(`
-`).slice(-14);
+`).slice(-24);
     let lastToolName;
+    let parsedAny = false;
+    let sawActiveEvent = false;
     for (let i = lines.length - 1;i >= 0; i--) {
       let ev;
       try {
@@ -9339,16 +10493,29 @@ function inspectCodexRolloutState(rolloutPath, nowMs = Date.now()) {
       } catch {
         continue;
       }
+      parsedAny = true;
       const pType = typeof ev.payload?.type === "string" ? ev.payload.type : "";
       if (ev.type === "event_msg" && (pType === "task_complete" || pType === "turn_aborted")) {
+        if (sawActiveEvent) {
+          return { state: "busy", ...lastToolName ? { lastToolName } : {}, updatedAt: st.mtimeMs };
+        }
         return { state: "idle", updatedAt: st.mtimeMs };
       }
-      if (ev.type === "response_item" && pType === "function_call" && typeof ev.payload?.name === "string" && !lastToolName) {
-        lastToolName = ev.payload.name;
+      if (ev.type === "response_item" && (pType === "function_call" || pType === "custom_tool_call" || pType === "computer_call" || pType === "local_shell_call") && !lastToolName) {
+        lastToolName = typeof ev.payload?.name === "string" && ev.payload.name ? ev.payload.name : pType;
       }
-      if (ev.type === "event_msg" && (pType === "task_started" || pType === "user_message" || pType === "agent_reasoning") || ev.type === "response_item" && (pType === "function_call" || pType === "function_call_output" || pType === "reasoning")) {
-        return { state: "busy", ...lastToolName ? { lastToolName } : {}, updatedAt: st.mtimeMs };
+      if (ev.type === "event_msg" && (pType === "item_started" || pType === "item_completed") && typeof ev.payload?.item?.type === "string" && !lastToolName) {
+        lastToolName = ev.payload.item.type;
       }
+      if (ev.type === "event_msg" && (pType === "task_started" || pType === "user_message" || pType === "agent_reasoning" || pType === "item_started" || pType === "item_completed" || pType === "exec_command_begin" || pType === "exec_command_end" || pType === "mcp_tool_call_begin" || pType === "mcp_tool_call_end" || pType === "patch_apply_begin" || pType === "patch_apply_end") || ev.type === "response_item" && (pType === "function_call" || pType === "function_call_output" || pType === "custom_tool_call" || pType === "custom_tool_call_output" || pType === "computer_call" || pType === "computer_call_output" || pType === "web_search_call" || pType === "local_shell_call" || pType === "reasoning")) {
+        sawActiveEvent = true;
+      }
+    }
+    if (sawActiveEvent) {
+      return { state: "busy", ...lastToolName ? { lastToolName } : {}, updatedAt: st.mtimeMs };
+    }
+    if (!parsedAny && ageMs < 25000) {
+      return { state: "busy", lastToolName: "\u754C\u9762\u64CD\u4F5C", updatedAt: st.mtimeMs };
     }
     return { state: "idle", updatedAt: st.mtimeMs };
   } catch {
@@ -9356,14 +10523,14 @@ function inspectCodexRolloutState(rolloutPath, nowMs = Date.now()) {
   }
 }
 function probeClaudeActivity(opts) {
-  const claudeHome = process.env.CLAUDE_CONFIG_DIR || join19(homedir8(), ".claude");
+  const claudeHome = process.env.CLAUDE_CONFIG_DIR || join20(homedir9(), ".claude");
   const pidMeta = lookupClaudePidSession(opts.claudePid, claudeHome);
   const resolvedSid = opts.sessionId && /^[0-9a-f-]{16,64}$/i.test(opts.sessionId) ? opts.sessionId : pidMeta?.sessionId;
   const resolvedCwd = opts.cwd || pidMeta?.cwd;
   if (resolvedCwd) {
     try {
       if (resolvedSid) {
-        const exactFile = join19(claudeHome, "projects", encodeClaudeProjectDir(resolvedCwd), `${resolvedSid}.jsonl`);
+        const exactFile = join20(claudeHome, "projects", encodeClaudeProjectDir(resolvedCwd), `${resolvedSid}.jsonl`);
         const parsed = inspectClaudeTranscriptState(exactFile);
         if (parsed) {
           if (parsed.state === "idle" && typeof opts.claudePid === "number") {
@@ -9393,16 +10560,16 @@ function probeClaudeActivity(opts) {
   return { state: "idle" };
 }
 async function scanLocalClaudeBridges(runtimeRoot, activeRoomPeerIds, psTable) {
-  const dir = join19(runtimeRoot, "claude-bridges");
+  const dir = join20(runtimeRoot, "claude-bridges");
   const knownClaudePids = new Set;
-  if (!existsSync18(dir))
+  if (!existsSync19(dir))
     return { solos: [], roomEnrichments: [], knownClaudePids };
   const entries = [];
   const cwdCounts = new Map;
   try {
-    for (const f of readdirSync6(dir).filter((name) => name.endsWith(".json")).slice(0, 32)) {
+    for (const f of readdirSync7(dir).filter((name) => name.endsWith(".json")).slice(0, 32)) {
       try {
-        const raw = JSON.parse(readFileSync12(join19(dir, f), "utf-8"));
+        const raw = JSON.parse(readFileSync13(join20(dir, f), "utf-8"));
         if (typeof raw.claudePid === "number" && !isPidAlive2(raw.claudePid))
           continue;
         if (typeof raw.bridgePid === "number" && !isPidAlive2(raw.bridgePid))
@@ -9529,9 +10696,9 @@ async function scanLocalClaudeBridges(runtimeRoot, activeRoomPeerIds, psTable) {
   return { solos, roomEnrichments, knownClaudePids };
 }
 function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
-  const codexHome = process.env.CODEX_HOME?.trim() || join19(homedir8(), ".codex");
-  const locksDir = join19(codexHome, "thread-writer-locks");
-  if (!existsSync18(locksDir))
+  const codexHome = process.env.CODEX_HOME?.trim() || join20(homedir9(), ".codex");
+  const locksDir = join20(codexHome, "thread-writer-locks");
+  if (!existsSync19(locksDir))
     return [];
   const threadOwnerSurface = new Map;
   const threadOwnerPid = new Map;
@@ -9564,12 +10731,12 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
   if (threadOwnerSurface.size === 0) {
     try {
       const cutoff = Date.now() - 20 * 60 * 1000;
-      for (const f of readdirSync6(locksDir)) {
+      for (const f of readdirSync7(locksDir)) {
         const m = uuidRe.exec(f);
         if (!m?.[1])
           continue;
         try {
-          if (statSync5(join19(locksDir, f)).mtimeMs >= cutoff) {
+          if (statSync6(join20(locksDir, f)).mtimeMs >= cutoff) {
             threadOwnerSurface.set(m[1].toLowerCase(), "gui");
           }
         } catch {}
@@ -9583,7 +10750,7 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
     return [];
   let stateFiles = [];
   try {
-    stateFiles = readdirSync6(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
+    stateFiles = readdirSync7(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
       const na = Number.parseInt(a.slice(6, -7), 10) || 0;
       const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
       return nb - na;
@@ -9597,7 +10764,7 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
     for (const f of stateFiles) {
       let db = null;
       try {
-        db = openSqliteReadonlySafe(join19(codexHome, f));
+        db = openSqliteReadonlySafe(join20(codexHome, f));
         row = db.query("SELECT title, cwd, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1").get(tid) ?? null;
         if (row)
           break;
@@ -9696,18 +10863,18 @@ async function probeStandaloneAgyCliRuns(pids) {
   const result = new Map;
   if (pids.size === 0)
     return result;
-  const daemonDir = join19(homedir8(), ".gemini", "antigravity-cli", "daemon");
-  if (!existsSync18(daemonDir))
+  const daemonDir = join20(homedir9(), ".gemini", "antigravity-cli", "daemon");
+  if (!existsSync19(daemonDir))
     return result;
   let files = [];
   try {
-    files = readdirSync6(daemonDir).filter((f) => f.startsWith("cli_") && f.endsWith(".json")).slice(0, 24);
+    files = readdirSync7(daemonDir).filter((f) => f.startsWith("cli_") && f.endsWith(".json")).slice(0, 24);
   } catch {
     return result;
   }
   await Promise.all(files.map(async (f) => {
     try {
-      const raw = JSON.parse(readFileSync12(join19(daemonDir, f), "utf-8"));
+      const raw = JSON.parse(readFileSync13(join20(daemonDir, f), "utf-8"));
       if (typeof raw.pid !== "number" || !pids.has(raw.pid))
         return;
       if (typeof raw.httpPort !== "number" || raw.httpPort <= 0 || !raw.csrfToken)
@@ -9753,7 +10920,7 @@ async function scanStandaloneCliProcesses(opts) {
     const cmd = proc.command.trim();
     if (!cmd)
       continue;
-    if (cmd.includes("bridge-server.js") || cmd.includes("run-with-bun.mjs") || cmd.includes("p2p-gateway") || cmd.includes("bg-pty-host") || cmd.includes("bg-spare") || cmd.includes("daemon run") || cmd.includes("--managed-daemon") || cmd.includes("app-server") || cmd.includes("code-mode-host") || cmd.includes("ChatGPT.app") || cmd.includes("Antigravity.app") || cmd.includes("Helper") || cmd.includes("Renderer") || cmd.includes("codex sandbox") || cmd.includes("abg claude") || cmd.includes("abg codex") || cmd.includes("abg agy")) {
+    if (cmd.includes("bridge-server.js") || cmd.includes("run-with-bun.mjs") || cmd.includes("p2p-gateway") || cmd.includes("bg-pty-host") || cmd.includes("bg-spare") || cmd.includes("daemon run") || cmd.includes("--managed-daemon") || /\bclaude(?:\.exe)?\s+agents(?:\s|$)/.test(cmd) || cmd.includes("app-server") || cmd.includes("code-mode-host") || cmd.includes("ChatGPT.app") || cmd.includes("Antigravity.app") || cmd.includes("Helper") || cmd.includes("Renderer") || cmd.includes("codex sandbox") || cmd.includes("abg claude") || cmd.includes("abg codex") || cmd.includes("abg agy")) {
       continue;
     }
     if (opts.knownClaudePids.has(proc.pid) || opts.existingSoloPids.has(proc.pid) || opts.hostedCliPids.has(proc.pid))
@@ -10014,6 +11181,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
       <div class="controls">
         <button id="btnFocusAll" title="\u56DE\u5230\u5168\u666F\u89C6\u89D2 (Esc)">\u5168\u666F</button>
         <button id="btnFocusPlaza" title="\u805A\u7126\u672A\u5165\u623F\u5EAD\u9662">\u5EAD\u9662</button>
+        <button id="btnRecompact" title="\u6574\u7406\u5DE5\u4F4D\u4E0E\u623F\u95F4\u5C3A\u5BF8\uFF08\u6D88\u9664\u79BB\u623F\u7A7A\u4F4D\uFF09">\u6574\u7406\u5DE5\u4F4D</button>
         <button id="btnCurfew" title="\u5BB5\u7981\u6A21\u5F0F\uFF1A\u6240\u6709\u4EBA\u56DE\u81EA\u5DF1\u5DE5\u4F4D\u5750\u597D\uFF08\u6478\u9C7C\u4E5F\u5728\u5DE5\u4F4D\u4E0A\uFF0C\u4ECD\u53EF\u6B63\u5E38\u8BF4\u8BDD\u4E0E\u804A\u5929\uFF09">\u5BB5\u7981</button>
         <button id="btnHideStale" title="\u9690\u85CF\u8D85\u8FC7 24 \u5C0F\u65F6\u65E0\u6D3B\u52A8\u7684\u65E7\u623F\u95F4">\u8FC7\u6EE4\u65E7\u623F</button>
         <button id="btnMode" class="active">\u5B9E\u65F6\u672C\u673A</button>
@@ -10246,6 +11414,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         showToast('\u6F14\u793A\u6A21\u5F0F\u4E0B\u4EC5\u9884\u89C8\uFF0C\u5207\u56DE\u300C\u5B9E\u65F6\u672C\u673A\u300D\u5373\u53EF\u6267\u884C\u771F\u5B9E\u64CD\u4F5C', true);
         return false;
       }
+      actionInFlightCount++;
       try {
         const res = await fetch('/ui/action', {
           method: 'POST',
@@ -10271,6 +11440,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
       } catch (err) {
         showToast('\u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25: ' + String(err), true);
         return false;
+      } finally {
+        actionInFlightCount = Math.max(0, actionInFlightCount - 1);
       }
     }
 
@@ -10304,6 +11475,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
     let selectedId = null;
     let focusedRoomId = null;
     let hoveredTarget = null;
+    let lastHoveredActorId = null;
     let followSelected = false;
     let userHasCamera = false;
     let time = 0;
@@ -10311,6 +11483,25 @@ function renderGatewayUiHtml(uiActionToken = "") {
     let lastSnapshot = null;
     let viewW = 1200, viewH = 800, dpr = 1;
     let floorPatternCache = { theme: null, room: null, yard: null };
+    /** Stable room display order so rooms NEVER swap left/right positions mid-drag or when one peer turns busy! */
+    const roomOrderIndex = new Map();
+    let nextRoomOrderSeq = 0;
+    /**
+     * Sticky seat slots & monotonic layout bounds:
+     * - Existing peers/solos keep their exact slot index (col, row) when others join or leave.
+     * - New arrivals fill the first vacant slot freed by someone leaving, or append at the end.
+     * - Room cols/rows/width/height & plaza cols/rows only grow during a live session (never shrink and shift everyone!).
+     * - Clicking "\u6574\u7406\u5DE5\u4F4D" or refreshing the page resets sticky slots & compacts everything cleanly.
+     */
+    const roomSeatSlots = new Map();
+    const roomHighWater = new Map();
+    const plazaSeatSlots = new Map();
+    let plazaHighWaterCols = 0;
+    let plazaHighWaterRows = 0;
+    let plazaHighWaterInnerW = 0;
+    let plazaHighWaterY = 0;
+    /** Track in-flight UI drag action to avoid SSE snapshot race overwriting optimistic move mid-flight. */
+    let actionInFlightCount = 0;
 
     const cam = { x: 420, y: 260, zoom: 0.9, tx: 420, ty: 260, tzoom: 0.9 };
     const pointer = { dragging: false, moved: false, sx: 0, sy: 0, cx: 0, cy: 0 };
@@ -10348,6 +11539,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
     const particles = [];
     const portalFlashes = new Map();
     const seenThrowIds = new Set();
+    /** Recent server-pushed leave reasons keyed by roomId+peerId (distinguishes kicked/killed vs graceful leave!). */
+    const recentLeaveKinds = new Map();
+    /** Active departure ghosts so leaving / kicked / window-closed actors play a distinct exit animation before vanishing! */
+    const departingEffects = [];
+    let hasLoadedInitialSnapshot = false;
 
     function hashStr(s) {
       let h = 2166136261;
@@ -10491,26 +11687,58 @@ function renderGatewayUiHtml(uiActionToken = "") {
       return score;
     }
 
+    function allocateStickySlots(slotMap, activeIds) {
+      const activeSet = new Set(activeIds);
+      for (const id of [...slotMap.keys()]) {
+        if (!activeSet.has(id)) slotMap.delete(id);
+      }
+      const used = new Set(slotMap.values());
+      for (const id of activeIds) {
+        if (slotMap.has(id)) continue;
+        let idx = 0;
+        while (used.has(idx)) idx++;
+        slotMap.set(id, idx);
+        used.add(idx);
+      }
+      let maxSlot = -1;
+      for (const idx of slotMap.values()) {
+        if (idx > maxSlot) maxSlot = idx;
+      }
+      return maxSlot + 1;
+    }
+
     function computeRoomLayout(room, nowMs) {
       const peers = room.peers || [];
       const regulars = peers.filter(p => p.local || p.pairedMachine);
       const visitors = peers.filter(p => !p.local && !p.pairedMachine);
       const hasRemote = peers.some(p => !p.local);
-      const n = Math.max(1, regulars.length);
-      const cols = n <= 2 ? n : n <= 6 ? 3 : n <= 12 ? 4 : 5;
-      const rows = Math.ceil(n / cols);
+      let slotMap = roomSeatSlots.get(room.roomId);
+      if (!slotMap) {
+        slotMap = new Map();
+        roomSeatSlots.set(room.roomId, slotMap);
+      }
+      const slotCount = Math.max(1, allocateStickySlots(slotMap, regulars.map(p => p.peerId)));
+      const prevHW = roomHighWater.get(room.roomId);
+      const targetCols = slotCount <= 2 ? slotCount : slotCount <= 6 ? 3 : slotCount <= 12 ? 4 : 5;
+      // Keep columns sticky once set so existing peers stay in the exact same (col, row) coordinates!
+      const cols = prevHW ? prevHW.cols : targetCols;
+      const neededRows = Math.max(1, Math.ceil(slotCount / cols));
+      const rows = prevHW ? Math.max(prevHW.rows, neededRows) : neededRows;
       const deskStepX = 116;
       const deskStepY = 98;
       const padX = 46;
-      const visitorW = visitors.length > 0 ? 128 : 0;
-      const minRoomW = n === 1 ? 260 : n === 2 ? 330 : 370;
+      const visitorW = visitors.length > 0 ? 128 : (prevHW ? prevHW.visitorW : 0);
+      const minRoomW = cols === 1 ? 260 : cols === 2 ? 330 : 370;
       const gridW = cols * deskStepX;
-      const w = Math.max(minRoomW, padX * 2 + gridW + visitorW + (visitors.length > 0 ? 22 : 0));
+      const rawW = Math.max(minRoomW, padX * 2 + gridW + visitorW + (visitorW > 0 ? 22 : 0));
+      const w = prevHW ? Math.max(prevHW.w, rawW) : rawW;
       const visitorMinH = visitors.length > 0 ? Math.max(130, 52 + visitors.length * 42) : 0;
       const mainH = WALL_H + 56 + rows * deskStepY + 66;
-      const h = Math.max(246, mainH, WALL_H + 46 + visitorMinH);
+      const rawH = Math.max(246, mainH, WALL_H + 46 + visitorMinH);
+      const h = prevHW ? Math.max(prevHW.h, rawH) : rawH;
+      roomHighWater.set(room.roomId, { cols, rows, w, h, visitorW });
       return {
-        regulars, visitors, hasRemote, cols, rows, deskStepX, deskStepY, visitorW, w, h,
+        regulars, visitors, hasRemote, cols, rows, deskStepX, deskStepY, visitorW, w, h, slotMap,
         stale: isRoomStale(room, nowMs),
       };
     }
@@ -10559,11 +11787,21 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const nowMs = snap.ts || Date.now();
       const rawRooms = (snap.rooms || []).slice();
       const filteredRooms = hideStaleRooms ? rawRooms.filter(r => !isRoomStale(r, nowMs)) : rawRooms;
-      filteredRooms.sort((a, b) => {
-        const diff = roomActiveScore(b, nowMs) - roomActiveScore(a, nowMs);
-        if (diff !== 0) return diff;
-        return (b.peerCount || 0) - (a.peerCount || 0);
-      });
+      // Assign initial order by activity/size ONCE when first seen, then KEEP room positions STABLE!
+      // Otherwise dragging a busy agent into room B suddenly makes room B swap places with room A,
+      // causing every agent in room A/B to visually scatter across rooms!
+      const unseen = filteredRooms.filter(r => !roomOrderIndex.has(r.roomId));
+      if (unseen.length > 0) {
+        unseen.sort((a, b) => {
+          const diff = roomActiveScore(b, nowMs) - roomActiveScore(a, nowMs);
+          if (diff !== 0) return diff;
+          return (b.peerCount || 0) - (a.peerCount || 0) || a.roomId.localeCompare(b.roomId);
+        });
+        for (const r of unseen) {
+          roomOrderIndex.set(r.roomId, nextRoomOrderSeq++);
+        }
+      }
+      filteredRooms.sort((a, b) => (roomOrderIndex.get(a.roomId) ?? 9999) - (roomOrderIndex.get(b.roomId) ?? 9999));
       const solos = (snap.solos || []).slice();
 
       zones.length = 0;
@@ -10577,6 +11815,15 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const roomGapX = 34;
       const roomGapY = 34;
       const maxRowW = 1120;
+
+      // Clean up sticky maps for rooms that completely disappeared from snapshot
+      const activeRoomIdSet = new Set(filteredRooms.map(r => r.roomId));
+      for (const rid of [...roomSeatSlots.keys()]) {
+        if (!activeRoomIdSet.has(rid)) {
+          roomSeatSlots.delete(rid);
+          roomHighWater.delete(rid);
+        }
+      }
 
       const roomRects = [];
       let curX = hostPadX;
@@ -10599,20 +11846,28 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
       const roomsBottom = roomRects.length > 0 ? (curY + rowH) : (hostHeadH + yardTopH);
 
-      // Compute solo courtyard layout so ZERO solo desks ever overflow hostFrame
+      // Compute solo courtyard layout with sticky slots & monotonic dimensions so joining/leaving NEVER shifts other solos!
       const soloStepX = 114;
       const soloStepY = 98;
       const soloCount = solos.length;
-      const desiredHostInnerW = Math.max(contentRight - hostPadX, soloCount > 0 ? Math.min(soloCount, 6) * soloStepX + 60 : 520);
-      const plazaInnerW = Math.max(460, desiredHostInnerW);
-      const plazaCols = Math.max(2, Math.floor((plazaInnerW - 56) / soloStepX));
-      const plazaRows = soloCount > 0 ? Math.ceil(soloCount / plazaCols) : 0;
-      const plazaH = soloCount > 0 ? Math.max(150, 56 + plazaRows * soloStepY + 46) : 96;
+      const soloSlotCount = allocateStickySlots(plazaSeatSlots, solos.map(s => s.id));
+      const rawHostInnerW = Math.max(contentRight - hostPadX, soloSlotCount > 0 ? Math.min(soloSlotCount, 6) * soloStepX + 60 : 520);
+      const plazaInnerW = Math.max(460, rawHostInnerW, plazaHighWaterInnerW);
+      plazaHighWaterInnerW = plazaInnerW;
+      const computedPlazaCols = Math.max(2, Math.floor((plazaInnerW - 56) / soloStepX));
+      const plazaCols = plazaHighWaterCols > 0 ? plazaHighWaterCols : computedPlazaCols;
+      plazaHighWaterCols = plazaCols;
+      const neededPlazaRows = soloSlotCount > 0 ? Math.ceil(soloSlotCount / plazaCols) : 0;
+      const plazaRows = Math.max(plazaHighWaterRows, neededPlazaRows);
+      plazaHighWaterRows = plazaRows;
+      const plazaH = plazaRows > 0 ? Math.max(150, 56 + plazaRows * soloStepY + 46) : 96;
 
       const hostX = 0;
       const hostY = 0;
       const hostW = plazaInnerW + hostPadX * 2;
-      const plazaY = roomsBottom + (roomRects.length > 0 ? 28 : 4);
+      const rawPlazaY = roomsBottom + (roomRects.length > 0 ? 28 : 4);
+      const plazaY = plazaHighWaterY > 0 ? Math.max(plazaHighWaterY, rawPlazaY) : rawPlazaY;
+      plazaHighWaterY = plazaY;
       const hostH = plazaY + plazaH + 26;
 
       hostFrame = {
@@ -10633,7 +11888,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
       // Build rooms
       for (const rr of roomRects) {
         const { room, meta, x, y, w, h } = rr;
-        const mainAreaW = w - meta.visitorW - (meta.visitors.length > 0 ? 18 : 0);
+        const mainAreaW = w - meta.visitorW - (meta.visitorW > 0 ? 18 : 0);
         const gridW = meta.cols * meta.deskStepX;
         const gridOriginX = x + Math.max(28, (mainAreaW - gridW) / 2);
         const gridOriginY = y + WALL_H + 54;
@@ -10642,11 +11897,12 @@ function renderGatewayUiHtml(uiActionToken = "") {
         const deskByPeerId = new Map();
         for (let i = 0; i < meta.regulars.length; i++) {
           const p = meta.regulars[i];
-          const col = i % meta.cols;
-          const row = Math.floor(i / meta.cols);
+          const slotIdx = meta.slotMap.get(p.peerId) ?? i;
+          const col = slotIdx % meta.cols;
+          const row = Math.floor(slotIdx / meta.cols);
           const dx = Math.round(gridOriginX + col * meta.deskStepX + meta.deskStepX * 0.5);
           const dy = Math.round(gridOriginY + row * meta.deskStepY);
-          const desk = placeDeskSlot(null, { x: dx, y: dy }, i, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
+          const desk = placeDeskSlot(null, { x: dx, y: dy }, slotIdx, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
           desks.push(desk);
           deskByPeerId.set(p.peerId, desk);
         }
@@ -10699,6 +11955,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
             // Check if this peer just landed from a user drag-and-drop -> spawn at exact drop spot & walk to seat!
             let initX = homeX, initY = homeY;
             let dropBubble = null;
+            let spawnedFresh = false;
             for (const [key, drop] of [...pendingDrops.entries()]) {
               if (drop.targetRoomId === room.roomId && (Date.now() - drop.ts < 8000)) {
                 const matchName = drop.name && (p.displayName || '').includes(drop.name.replace(/^#d+s+/, ''));
@@ -10708,9 +11965,18 @@ function renderGatewayUiHtml(uiActionToken = "") {
                   dropBubble = { text: '\u62A5\u5230\uFF01', ttl: 2.2, maxTtl: 2.2, kind: 'task', ambient: false };
                   spawnParticles(initX, initY - 14, '#22c55e', 14);
                   pendingDrops.delete(key);
+                  spawnedFresh = true;
                   break;
                 }
               }
+            }
+            // Genuine new arrival into an already-loaded room -> crisp emerald warp-in beam + landing bounce!
+            let spawnBeam = 0;
+            if (!spawnedFresh && hasLoadedInitialSnapshot) {
+              spawnBeam = 1.0;
+              dropBubble = { text: '\u62A5\u5230\uFF01', ttl: 2.2, maxTtl: 2.2, kind: 'chat', ambient: false };
+              rings.push({ x: initX, y: initY - 6, r: 6, maxR: 46, alpha: 0.9, color: '#22c55e' });
+              spawnParticles(initX, initY - 18, '#34d399', 14);
             }
             a = {
               id: aid,
@@ -10758,6 +12024,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
               chatTimer: 0,
               bubble: dropBubble,
               hitFlash: dropBubble ? 1.0 : 0,
+              spawnBeam,
+              selectPop: spawnBeam > 0 ? 0.9 : 0,
+              waveTimer: spawnBeam > 0 ? 1.2 : 0,
               mailboxCount: p.backlogCount || 0,
               stuckTime: 0,
               hash: hashStr(aid),
@@ -10765,7 +12034,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
             resolveActorStaticCollisions(a);
             actorById.set(aid, a);
           } else {
-            const layoutMoved = Math.hypot(a.homeX - homeX, a.homeY - homeY) > 6 || a.zone?.id !== z.id;
+            const prevZoneX = a.zone ? a.zone.x : z.x;
+            const prevZoneY = a.zone ? a.zone.y : z.y;
+            const zoneMoved = Math.abs(prevZoneX - z.x) > 2 || Math.abs(prevZoneY - z.y) > 2;
+            const layoutMoved = Math.hypot(a.homeX - homeX, a.homeY - homeY) > 6 || a.zone?.id !== z.id || zoneMoved;
             const prevState = a.state;
             a.zone = z;
             a.actorKind = 'peer';
@@ -10806,6 +12078,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
             a.homeX = homeX; a.homeY = homeY;
             if (p.backlogCount) a.mailboxCount = Math.max(a.mailboxCount, p.backlogCount);
             if (layoutMoved) {
+              // Shift roaming actor by the exact zone delta so everyone rides smoothly with their room/courtyard!
+              if (zoneMoved) {
+                a.x += (z.x - prevZoneX);
+                a.y += (z.y - prevZoneY);
+              }
               a.waypoints = [];
               if (state !== 'idle' || a.x < z.x + 16 || a.x > z.x + z.w - 16 || a.y < z.floorY + 16 || a.y > z.y + z.h - 16) {
                 a.x = homeX; a.y = homeY; a.tx = homeX; a.ty = homeY;
@@ -10821,18 +12098,19 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
       }
 
-      // Build solo courtyard inside hostFrame
+      // Build solo courtyard inside hostFrame (fixed-origin sticky grid so adding/removing a solo NEVER shifts others!)
       const plazaDesks = [];
-      const soloGridW = Math.min(soloCount, plazaCols) * soloStepX;
+      const soloGridW = plazaCols * soloStepX;
       const soloOriginX = hostX + hostPadX + Math.max(24, (plazaInnerW - soloGridW) / 2);
       const soloOriginY = plazaY + 54;
       for (let i = 0; i < solos.length; i++) {
         const s = solos[i];
-        const col = i % plazaCols;
-        const row = Math.floor(i / plazaCols);
+        const slotIdx = plazaSeatSlots.get(s.id) ?? i;
+        const col = slotIdx % plazaCols;
+        const row = Math.floor(slotIdx / plazaCols);
         const dx = Math.round(soloOriginX + col * soloStepX + soloStepX * 0.5);
         const dy = Math.round(soloOriginY + row * soloStepY);
-        plazaDesks.push(placeDeskSlot(null, { x: dx, y: dy }, i, s.id, s.displayName || s.id, s.agentType, s.surface || 'cli'));
+        plazaDesks.push(placeDeskSlot(null, { x: dx, y: dy }, slotIdx, s.id, s.displayName || s.id, s.agentType, s.surface || 'cli'));
       }
 
       const plazaZone = {
@@ -10933,7 +12211,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
           resolveActorStaticCollisions(a);
           actorById.set(aid, a);
         } else {
-          const layoutMoved = Math.hypot(a.homeX - seat.x, a.homeY - seat.y) > 6 || a.zone?.id !== plazaZone.id;
+          const prevZoneX = a.zone ? a.zone.x : plazaZone.x;
+          const prevZoneY = a.zone ? a.zone.y : plazaZone.y;
+          const zoneMoved = Math.abs(prevZoneX - plazaZone.x) > 2 || Math.abs(prevZoneY - plazaZone.y) > 2;
+          const layoutMoved = Math.hypot(a.homeX - seat.x, a.homeY - seat.y) > 6 || a.zone?.id !== plazaZone.id || zoneMoved;
           a.zone = plazaZone;
           a.actorKind = 'solo';
           a.soloId = s.id;
@@ -10963,6 +12244,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
           a.desk = myDesk;
           a.homeX = seat.x; a.homeY = seat.y;
           if (layoutMoved) {
+            if (zoneMoved) {
+              a.x += (plazaZone.x - prevZoneX);
+              a.y += (plazaZone.y - prevZoneY);
+            }
             a.waypoints = [];
             if (st !== 'idle' || a.x < plazaZone.x + 14 || a.x > plazaZone.x + plazaZone.w - 14 || a.y < plazaZone.floorY + 14 || a.y > plazaZone.y + plazaZone.h - 14) {
               a.x = seat.x; a.y = seat.y; a.tx = seat.x; a.ty = seat.y;
@@ -10974,9 +12259,20 @@ function renderGatewayUiHtml(uiActionToken = "") {
       }
 
       for (const id of [...actorById.keys()]) {
-        if (!seenIds.has(id)) actorById.delete(id);
+        if (!seenIds.has(id)) {
+          const gone = actorById.get(id);
+          if (gone && hasLoadedInitialSnapshot && gone.actorKind === 'peer' && gone.roomId !== '__plaza__') {
+            const lkKey = gone.roomId + '\x00' + gone.peerId;
+            const rec = recentLeaveKinds.get(lkKey);
+            const leaveKind = (rec && Date.now() - rec.ts < 12000) ? rec.kind : 'leave';
+            recentLeaveKinds.delete(lkKey);
+            spawnDepartureEffect(gone, leaveKind);
+          }
+          actorById.delete(id);
+        }
       }
       actors = [...actorById.values()];
+      hasLoadedInitialSnapshot = true;
 
       // Build remote satellite machine islands (outside hostFrame, neatly aligned on the right)
       const remoteHostMap = new Map();
@@ -11434,6 +12730,76 @@ function renderGatewayUiHtml(uiActionToken = "") {
       while (feedEl.children.length > 50) feedEl.removeChild(feedEl.lastChild);
     }
 
+    function spawnDepartureEffect(actor, kind) {
+      const copy = {
+        ...actor,
+        bubble: null,
+        moving: false,
+        selectPop: 0,
+        hoverPop: 0,
+        waveTimer: kind === 'leave' ? 1.2 : 0,
+      };
+      if (kind === 'kicked') {
+        // Kicked / killed: dramatic crimson blast + shockwave + spin-knockout flying out!
+        rings.push({ x: actor.x, y: actor.y - 12, r: 8, maxR: 72, alpha: 0.95, color: '#f43f5e' });
+        spawnParticles(actor.x, actor.y - 16, '#f43f5e', 18);
+        spawnParticles(actor.x, actor.y - 16, '#fbbf24', 10);
+        departingEffects.push({
+          actor: copy,
+          kind: 'kicked',
+          t: 0,
+          dur: 1.05,
+          sx: actor.x,
+          sy: actor.y,
+          vx: (actor.hash % 2 === 0 ? 1 : -1) * 145,
+          vy: -195,
+          spin: (actor.hash % 2 === 0 ? 1 : -1) * 9.5,
+          text: '\u88AB\u8E22\u51FA\u5C40\uFF01',
+        });
+      } else if (kind === 'window_closed' || kind === 'timeout') {
+        // Window closed / dropped offline: cool pixel dissolve & fade upward
+        spawnParticles(actor.x, actor.y - 16, '#94a3b8', 12);
+        departingEffects.push({
+          actor: copy,
+          kind: 'closed',
+          t: 0,
+          dur: 1.0,
+          sx: actor.x,
+          sy: actor.y,
+          text: kind === 'timeout' ? '\u4FE1\u53F7\u65AD\u5F00\u2026' : '\u5173\u7A97\u4E0B\u7EBF',
+        });
+      } else {
+        // Graceful self-leave (abg leave or dragged out): friendly wave goodbye + soft float out!
+        rings.push({ x: actor.x, y: actor.y - 8, r: 6, maxR: 42, alpha: 0.75, color: '#38bdf8' });
+        spawnParticles(actor.x, actor.y - 18, '#7dd3fc', 10);
+        departingEffects.push({
+          actor: copy,
+          kind: 'leave',
+          t: 0,
+          dur: 1.15,
+          sx: actor.x,
+          sy: actor.y,
+          text: '\u5148\u64A4\u5566\uFF0C\u62DC\u62DC\uFF5E',
+        });
+      }
+    }
+
+    function handlePresenceEvent(ev) {
+      if (!ev || !ev.roomId || !ev.peerId) return;
+      if (ev.kind === 'kicked' || ev.kind === 'leave' || ev.kind === 'window_closed' || ev.kind === 'timeout') {
+        recentLeaveKinds.set(ev.roomId + '\x00' + ev.peerId, { kind: ev.kind, ts: Date.now() });
+        // If actor is currently on canvas, play immediate departure effect and remove so it feels instant!
+        const aid = 'peer:' + ev.roomId + ':' + ev.peerId;
+        const cur = actorById.get(aid);
+        if (cur) {
+          recentLeaveKinds.delete(ev.roomId + '\x00' + ev.peerId);
+          spawnDepartureEffect(cur, ev.kind);
+          actorById.delete(aid);
+          actors = [...actorById.values()];
+        }
+      }
+    }
+
     // ------------------------------------------------------------
     // Simulation Tick
     // ------------------------------------------------------------
@@ -11474,6 +12840,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
       for (const a of actors) {
         a._frameX = a.x; a._frameY = a.y;
         if (a.hitFlash > 0) a.hitFlash = Math.max(0, a.hitFlash - dt * 2.5);
+        if (a.spawnBeam > 0) a.spawnBeam = Math.max(0, a.spawnBeam - dt * 1.15);
+        if (a.selectPop > 0) a.selectPop = Math.max(0, a.selectPop - dt * 1.6);
+        if (a.hoverPop > 0) a.hoverPop = Math.max(0, a.hoverPop - dt * 3.2);
+        if (a.hoverTalkCooldown > 0) a.hoverTalkCooldown = Math.max(0, a.hoverTalkCooldown - dt);
+        if (a.waveTimer > 0) a.waveTimer = Math.max(0, a.waveTimer - dt);
         if (a.bubble) {
           a.bubble.ttl -= dt;
           if (a.bubble.ttl <= 0) a.bubble = null;
@@ -11939,6 +13310,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
         const sb = snapBacks[i];
         sb.t += dt / sb.dur;
         if (sb.t >= 1) snapBacks.splice(i, 1);
+      }
+      for (let i = departingEffects.length - 1; i >= 0; i--) {
+        const de = departingEffects[i];
+        de.t += dt / de.dur;
+        if (de.t >= 1) departingEffects.splice(i, 1);
       }
     }
 
@@ -12485,7 +13861,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const seated = (a.state !== 'idle' || slacking) && !a.moving && a.desk;
       const working = (a.state === 'busy' || a.state === 'super') && !a.moving;
       const isHolo = a.trust !== 'local';
-      const bob = a.moving
+      const selectPop = a.selectPop || 0;
+      const hoverPop = a.hoverPop || 0;
+      const jumpHop = (selectPop > 0 ? Math.sin(selectPop * Math.PI) * 9.5 : 0) + (hoverPop > 0 ? Math.sin(hoverPop * Math.PI) * 3.2 : 0);
+      const waveActive = (a.waveTimer || 0) > 0;
+      const bob = jumpHop + (a.moving
         ? Math.abs(Math.sin(a.walkPhase)) * 3.4
         : working
           ? Math.sin(time * 16 + a.hash) * 0.9
@@ -12493,28 +13873,80 @@ function renderGatewayUiHtml(uiActionToken = "") {
             ? Math.abs(Math.sin(time * 6 + a.hash)) * 1.4
             : slacking
               ? Math.sin(time * 2.2 + a.hash) * 1.2
-              : Math.sin(time * 2.5 + a.hash) * 0.7;
+              : Math.sin(time * 2.5 + a.hash) * 0.7);
       const outline = mapTheme === 'warm' ? 'rgba(30,41,59,0.55)' : 'rgba(226,232,240,0.22)';
 
       ctx.save();
       ctx.translate(a.x, a.y);
+      if (isHovered && !isSelected) {
+        ctx.scale(1.045, 1.045);
+      }
 
       if (a.state === 'offline') ctx.globalAlpha = 0.50;
       else if (isHolo) ctx.globalAlpha = 0.88;
 
-      // Ground shadow
+      // Ground shadow (shrinks subtly while jumping on select!)
+      const shadowScale = Math.max(0.65, 1 - jumpHop * 0.032);
       ctx.fillStyle = mapTheme === 'warm' ? 'rgba(30,25,18,0.22)' : 'rgba(0,0,0,0.42)';
       ctx.beginPath();
-      ctx.ellipse(0, 5, 11.5, 4.5, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 5, 11.5 * shadowScale, 4.5 * shadowScale, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Selection / Hover ring
-      if (isSelected || isHovered) {
-        ctx.strokeStyle = isSelected ? '#38bdf8' : 'rgba(125,211,252,0.8)';
-        ctx.lineWidth = isSelected ? 2.2 : 1.5;
+      // Selection / Hover ring (animated rotating dashed aura + pulsing spotlight when selected!)
+      if (isSelected) {
+        const pulse = 1 + Math.sin(time * 5) * 0.07;
+        // Soft cyan spotlight glow on floor
+        const sp = ctx.createRadialGradient(0, 3, 2, 0, 3, 24 * pulse);
+        sp.addColorStop(0, 'rgba(56,189,248,0.34)');
+        sp.addColorStop(1, 'rgba(56,189,248,0)');
+        ctx.fillStyle = sp;
+        ctx.beginPath();
+        ctx.ellipse(0, 3, 24 * pulse, 11 * pulse, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Inner solid ring
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.2;
         ctx.beginPath();
         ctx.ellipse(0, 4, 15.5, 7, 0, 0, Math.PI * 2);
         ctx.stroke();
+
+        // Outer animated dashed ring
+        ctx.save();
+        ctx.strokeStyle = 'rgba(125,211,252,0.85)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = -time * 22;
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 19.5 * pulse, 8.8 * pulse, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else if (isHovered) {
+        const hp = 1 + Math.sin(time * 4) * 0.04;
+        const hsp = ctx.createRadialGradient(0, 3, 2, 0, 3, 19 * hp);
+        hsp.addColorStop(0, 'rgba(125,211,252,0.22)');
+        hsp.addColorStop(1, 'rgba(125,211,252,0)');
+        ctx.fillStyle = hsp;
+        ctx.beginPath();
+        ctx.ellipse(0, 3, 19 * hp, 8.5 * hp, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(125,211,252,0.85)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 15.5 * hp, 7 * hp, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Arrival warp-in light pillar when a new agent enters the room!
+      if (a.spawnBeam > 0) {
+        const ba = Math.min(1, a.spawnBeam);
+        const beamGrad = ctx.createLinearGradient(0, -68, 0, 8);
+        beamGrad.addColorStop(0, 'rgba(52,211,153,0)');
+        beamGrad.addColorStop(0.5, 'rgba(52,211,153,' + (ba * 0.34).toFixed(2) + ')');
+        beamGrad.addColorStop(1, 'rgba(56,189,248,' + (ba * 0.45).toFixed(2) + ')');
+        ctx.fillStyle = beamGrad;
+        ctx.fillRect(-14 * ba, -68, 28 * ba, 76);
       }
 
       // Antigravity subtle rear halo (behind head/body)
@@ -12646,9 +14078,18 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillRect(-3.5, torsoY + 4, 7, 2);
       }
 
-      // Arms (typing when working, relaxed coffee/sway when slacking, gesturing when chatting, swinging when walking)
+      // Arms (waving cheerfully when clicked/selected, typing when working, relaxed coffee when slacking, gesturing when chatting)
       const armSwing = a.moving ? Math.sin(a.walkPhase) * 3.2 : 0;
-      if (working && seated) {
+      if (waveActive && !working) {
+        const wv = Math.sin(time * 18) * 2.4;
+        ctx.fillStyle = style.jacket;
+        ctx.fillRect(-10.5, torsoY + 1.5, 3.2, 6.5);
+        // Right arm raised high waving hello!
+        ctx.fillRect(7.3, torsoY - 5.5 + wv * 0.4, 3.2, 7.5);
+        ctx.fillStyle = style.skin;
+        ctx.fillRect(-10.2, torsoY + 7.5, 2.6, 2.4);
+        ctx.fillRect(7.6, torsoY - 7.5 + wv * 0.4, 2.8, 2.6);
+      } else if (working && seated) {
         const tapL = Math.sin(time * 22 + a.hash) > 0 ? -1.2 : 1;
         const tapR = -tapL;
         ctx.fillStyle = style.jacket;
@@ -12871,6 +14312,21 @@ function renderGatewayUiHtml(uiActionToken = "") {
         drawPixelCrown(ctx, 0, headY - 7.5 + crownFloat, 0.95);
       }
 
+      // Bouncing cyan pointer chevron above selected character so you never lose track of who is selected!
+      if (isSelected) {
+        const ptrY = headY - (a.isLeader ? 18 : 11) + Math.sin(time * 6) * 2.2;
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.moveTo(0, ptrY + 4.5);
+        ctx.lineTo(-4.5, ptrY - 1);
+        ctx.lineTo(4.5, ptrY - 1);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+
       // Status indicators (pixel icons, zero emojis!)
       if (a.state === 'super') {
         drawPixelFlame(ctx, 11, headY - 2, time * 10 + a.hash);
@@ -13071,8 +14527,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
     function drawProjectiles() {
       for (const r of rings) {
-        ctx.strokeStyle = 'rgba(16,185,129,' + r.alpha.toFixed(2) + ')';
-        ctx.lineWidth = 2;
+        const base = r.color === '#f43f5e' ? '244,63,94' : r.color === '#38bdf8' ? '56,189,248' : r.color === '#22c55e' ? '34,197,94' : '16,185,129';
+        ctx.strokeStyle = 'rgba(' + base + ',' + r.alpha.toFixed(2) + ')';
+        ctx.lineWidth = r.color === '#f43f5e' ? 3 : 2;
         ctx.beginPath();
         ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
         ctx.stroke();
@@ -13190,6 +14647,92 @@ function renderGatewayUiHtml(uiActionToken = "") {
       }
 
       drawProjectiles();
+
+      // Render departure effects (kicked/killed spin-knockout vs graceful wave goodbye vs window-closed dissolve)
+      for (const de of departingEffects) {
+        const u = Math.min(1, de.t);
+        ctx.save();
+        if (de.kind === 'kicked') {
+          // Comic knockout: red flash + spin + parabolic launch upward & out + shrinking fade!
+          const curX = de.sx + de.vx * u;
+          const curY = de.sy + de.vy * u + 260 * u * u;
+          const alpha = Math.max(0, 1 - Math.max(0, u - 0.35) / 0.65);
+          const sc = Math.max(0.3, 1 - u * 0.55);
+          ctx.globalAlpha = alpha;
+          ctx.translate(curX, curY - 12);
+          ctx.rotate(de.spin * u);
+          ctx.scale(sc, sc);
+          de.actor.x = 0; de.actor.y = 12;
+          drawActor(de.actor, P);
+          // Red X knockout overlay flash
+          if (u < 0.45) {
+            ctx.strokeStyle = '#f43f5e';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(-14, -14); ctx.lineTo(14, 14);
+            ctx.moveTo(14, -14); ctx.lineTo(-14, 14);
+            ctx.stroke();
+          }
+          ctx.restore();
+          // Floating knockout banner at origin
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, 1 - u);
+          ctx.font = '700 10px -apple-system, system-ui, sans-serif';
+          const tw = ctx.measureText(de.text).width + 14;
+          ctx.fillStyle = '#881337';
+          drawRoundRect(ctx, de.sx - tw * 0.5, de.sy - 46 - u * 22, tw, 18, 6);
+          ctx.fill();
+          ctx.strokeStyle = '#f43f5e';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.fillStyle = '#ffe4e6';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(de.text, de.sx, de.sy - 37 - u * 22);
+          ctx.restore();
+        } else if (de.kind === 'closed') {
+          // Window closed / disconnect: vertical pixel scanline dissolve
+          const alpha = Math.max(0, 1 - u);
+          ctx.globalAlpha = alpha * 0.85;
+          de.actor.x = de.sx; de.actor.y = de.sy - u * 16;
+          drawActor(de.actor, P);
+          ctx.restore();
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
+          const tw = ctx.measureText(de.text).width + 12;
+          ctx.fillStyle = mapTheme === 'warm' ? '#f1f5f9' : '#1e293b';
+          drawRoundRect(ctx, de.sx - tw * 0.5, de.sy - 48 - u * 18, tw, 17, 5);
+          ctx.fill();
+          ctx.fillStyle = '#94a3b8';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(de.text, de.sx, de.sy - 39.5 - u * 18);
+          ctx.restore();
+        } else {
+          // Graceful self-leave: gentle wave goodbye + soft blue fade out
+          const alpha = Math.max(0, 1 - Math.max(0, u - 0.25) / 0.75);
+          ctx.globalAlpha = alpha;
+          de.actor.x = de.sx + u * 14; de.actor.y = de.sy - u * 10;
+          drawActor(de.actor, P);
+          ctx.restore();
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
+          const tw = ctx.measureText(de.text).width + 14;
+          ctx.fillStyle = mapTheme === 'warm' ? '#ffffff' : '#0f172a';
+          drawRoundRect(ctx, de.sx - tw * 0.5, de.sy - 50 - u * 16, tw, 18, 6);
+          ctx.fill();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+          ctx.fillStyle = mapTheme === 'warm' ? '#0f172a' : '#e0f2fe';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(de.text, de.sx, de.sy - 41 - u * 16);
+          ctx.restore();
+        }
+      }
 
       // Spring snap-back animation when dropped on invalid empty canvas space
       for (const sb of snapBacks) {
@@ -13591,21 +15134,41 @@ function renderGatewayUiHtml(uiActionToken = "") {
           hoverTip.style.display = 'block';
         } else if (hoveredTarget && hoveredTarget.type === 'actor') {
           const a = hoveredTarget.actor;
-          const dragNote = a.movable ? ' \xB7 \u53EF\u62D6\u62FD\u8FDB\u51FA\u623F\u95F4' : '';
-          const idleNote = (a.state !== 'busy' && a.state !== 'super' && a.lastWorkedAt) ? formatIdleDuration(a.lastWorkedAt, false) : '';
-          hoverTip.textContent = a.name + ' \xB7 ' + a.surface.toUpperCase() + (idleNote ? ' \xB7 ' + idleNote : '') + dragNote + (a.activitySummary ? ' \xB7 ' + shortLabel(a.activitySummary, 20) : '');
-          hoverTip.style.left = Math.min(rect.width - 220, sx + 14) + 'px';
-          hoverTip.style.top = Math.max(8, sy - 26) + 'px';
-          hoverTip.style.display = 'block';
+          if (lastHoveredActorId !== a.id) {
+            lastHoveredActorId = a.id;
+            // Subtle hover perk-up + glance toward cursor + light casual remark (with 6s cooldown)
+            if (!a.selectPop) a.hoverPop = 1.0;
+            if (!a.moving && a.state === 'idle' && a.idleMode !== 'slack') {
+              a.facing = w.x >= a.x ? 1 : -1;
+            }
+            if ((!a.hoverTalkCooldown || a.hoverTalkCooldown <= 0) && (!a.bubble || a.bubble.ambient)) {
+              const isSlackingNow = a.state === 'idle' && (a.idleMode === 'slack' || curfewMode) && !a.moving;
+              const lines =
+                a.state === 'busy' || a.state === 'super'
+                  ? ['\u55EF\uFF1F\u6B63\u5FD9\u7740\u5462', '\u770B\u6211\u5E72\u6D3B\uFF1F', '\u9A6C\u4E0A\u5F04\u597D\uFF5E', '\u522B\u50AC\u522B\u50AC']
+                  : a.state === 'sleep'
+                    ? ['zZ \u522B\u5435\u2026', '\u547C\u547C\u2026\u672A\u8FDE\u7EBF']
+                    : a.isLeader
+                      ? ['\u6709\u4E8B\u76F4\u8BF4', '\u56E2\u961F\u7A33\u7A33\u7684', '\u5168\u5C40\u6B63\u5E38']
+                      : isSlackingNow
+                        ? ['\u5618\u2026\u522B\u88AB\u53D1\u73B0', '\u54B3\uFF0C\u521A\u60F3\u5E72\u6D3B', '\u6478\u9C7C\u88AB\u6293\u5305\u4E86', '\u8001\u677F\u6765\u4E86\uFF1F']
+                        : ['\u55EF\uFF1F\u627E\u6211\uFF1F', '\u770B\u6211\u5E72\u561B\uFF5E', '\u70B9\u6211\u4E00\u4E0B\uFF1F', '\u54C8\u55BD\u5440'];
+              const msg = lines[(a.hash + Math.floor(time * 3)) % lines.length];
+              a.bubble = { text: msg, ttl: 1.8, maxTtl: 1.8, kind: isSlackingNow ? 'slack' : 'idle', ambient: true };
+              a.hoverTalkCooldown = 6.0;
+            }
+          }
+          // Keep actor hover clean: only show the small speech bubble on canvas (click to view full details in side panel)
+          hoverTip.style.display = 'none';
         } else if (hoveredTarget && hoveredTarget.type === 'desk' && hoveredTarget.desk.ownerName) {
-          hoverTip.textContent = '\u5DE5\u4F4D: ' + hoveredTarget.desk.ownerName + ' (' + hoveredTarget.desk.surface.toUpperCase() + ')';
-          hoverTip.style.left = Math.min(rect.width - 200, sx + 14) + 'px';
-          hoverTip.style.top = Math.max(8, sy - 26) + 'px';
-          hoverTip.style.display = 'block';
+          lastHoveredActorId = null;
+          hoverTip.style.display = 'none';
         } else {
+          lastHoveredActorId = null;
           hoverTip.style.display = 'none';
         }
       } else {
+        lastHoveredActorId = null;
         hoveredTarget = null;
         hoverTip.style.display = 'none';
       }
@@ -13642,8 +15205,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
         if (mode === 'leave' && dz.type === 'plaza' && da.actorKind === 'peer') {
           // True WYSIWYG drag-out to courtyard (immediate optimistic move + smooth landing!)
-          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone;
-          da.x = dropX; da.y = dropY; da.waypoints = []; da.moving = false;
+          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone, prevDesk = da.desk;
+          da.x = dropX; da.y = dropY; da.homeX = dropX; da.homeY = dropY; da.desk = null;
+          da.waypoints = []; da.moving = false;
           da.roomId = '__plaza__'; da.zone = dz;
           pendingDrops.set('drop-' + Date.now(), {
             targetRoomId: '__plaza__',
@@ -13657,15 +15221,17 @@ function renderGatewayUiHtml(uiActionToken = "") {
           spawnParticles(dropX, dropY - 12, '#34d399', 12);
           void callUiAction({ action: 'leave_room', peerId: da.peerId, fromRoomId: prevRoom }).then((ok) => {
             if (!ok) {
-              da.roomId = prevRoom; da.zone = prevZone; da.x = prevX; da.y = prevY;
+              da.roomId = prevRoom; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
+              if (prevDesk) { const s = seatPosForDesk(prevDesk); da.homeX = s.x; da.homeY = s.y; }
               snapBacks.push({ actor: da, fx: dropX, fy: dropY, t: 0, dur: 0.28 });
             }
           });
         } else if (mode === 'join' && dz.type === 'room') {
           // True WYSIWYG drag-in to room: immediately place actor at drop point while backend joins!
-          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone;
+          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone, prevDesk = da.desk;
           da.x = Math.max(dz.x + 20, Math.min(dz.x + dz.w - 20, dropX));
           da.y = Math.max(dz.floorY + 20, Math.min(dz.y + dz.h - 20, dropY));
+          da.homeX = da.x; da.homeY = da.y; da.desk = null;
           da.waypoints = []; da.moving = false;
           da.roomId = dz.id; da.zone = dz;
           da.bubble = { text: '\u8FDB\u623F\u4E2D\u2026', ttl: 2.2, maxTtl: 2.2, kind: 'task', ambient: false };
@@ -13688,7 +15254,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
             targetRoomId: dz.id,
           }).then((ok) => {
             if (!ok) {
-              da.roomId = prevRoom; da.zone = prevZone; da.x = prevX; da.y = prevY;
+              da.roomId = prevRoom; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
+              if (prevDesk) { const s = seatPosForDesk(prevDesk); da.homeX = s.x; da.homeY = s.y; }
               snapBacks.push({ actor: da, fx: dropX, fy: dropY, t: 0, dur: 0.28 });
             }
           });
@@ -13706,14 +15273,33 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const w = screenToWorld(sx, sy);
       const hit = hitTestWorld(w.x, w.y);
 
+      function selectActorWithFeedback(actor) {
+        selectedId = actor.id;
+        actor.selectPop = 1.0;
+        actor.waveTimer = 1.1;
+        rings.push({ x: actor.x, y: actor.y - 6, r: 8, maxR: 38, alpha: 0.9, color: '#38bdf8' });
+        spawnParticles(actor.x, actor.y - 24, '#38bdf8', 8);
+        if (!actor.bubble || actor.bubble.ambient) {
+          const reply =
+            actor.state === 'busy' || actor.state === 'super'
+              ? '\u6B63\u5FD9\u7740\u5462\uFF01'
+              : actor.state === 'sleep'
+                ? 'zZ \u7A97\u53E3\u672A\u8FDE'
+                : actor.isLeader
+                  ? '\u5728\u7684\uFF0C\u7EDF\u7B79\u4E2D\uFF01'
+                  : '\u5728\u7684\uFF01\u6709\u5565\u5429\u5490\uFF1F';
+          actor.bubble = { text: reply, ttl: 1.9, maxTtl: 1.9, kind: 'ask', ambient: false };
+        }
+        renderInspector();
+      }
+
       if (hit && hit.type === 'room_close') {
         requestCloseRoom(hit.zone.id);
       } else if (hit && hit.type === 'actor') {
-        selectedId = hit.actor.id;
-        renderInspector();
+        selectActorWithFeedback(hit.actor);
       } else if (hit && hit.type === 'desk') {
         const owner = actors.find(a => a.desk === hit.desk);
-        if (owner) { selectedId = owner.id; renderInspector(); }
+        if (owner) selectActorWithFeedback(owner);
       } else if (hit && hit.type === 'zone') {
         if (focusedRoomId === hit.zone.id) {
           focusAll(false);
@@ -13792,6 +15378,23 @@ function renderGatewayUiHtml(uiActionToken = "") {
     // ------------------------------------------------------------
     document.getElementById('btnFocusAll').onclick = () => { userHasCamera = true; focusAll(false); };
     document.getElementById('btnFocusPlaza').onclick = () => focusRoom('__plaza__');
+    const btnRecompact = document.getElementById('btnRecompact');
+    if (btnRecompact) {
+      btnRecompact.onclick = () => {
+        roomSeatSlots.clear();
+        roomHighWater.clear();
+        plazaSeatSlots.clear();
+        plazaHighWaterCols = 0;
+        plazaHighWaterRows = 0;
+        plazaHighWaterInnerW = 0;
+        plazaHighWaterY = 0;
+        if (lastSnapshot) {
+          rebuildWorldFromSnapshot(lastSnapshot);
+          if (!userHasCamera) focusAll(false);
+          showToast('\u5DF2\u91CD\u65B0\u6574\u7406\u5DE5\u4F4D\u5E03\u5C40\u4E0E\u623F\u95F4\u5C3A\u5BF8', false);
+        }
+      };
+    }
     document.getElementById('btnZoomIn').onclick = () => { userHasCamera = true; cam.tzoom = Math.min(2.4, cam.tzoom * 1.18); };
     document.getElementById('btnZoomOut').onclick = () => { userHasCamera = true; cam.tzoom = Math.max(0.28, cam.tzoom / 1.18); };
     document.getElementById('btnTheme').onclick = () => {
@@ -13879,9 +15482,23 @@ function renderGatewayUiHtml(uiActionToken = "") {
         if (es) { es.close(); es = null; }
         connDot.classList.remove('offline');
         connLabel.textContent = '\u6F14\u793A\u6C99\u76D2';
+        roomSeatSlots.clear();
+        roomHighWater.clear();
+        plazaSeatSlots.clear();
+        plazaHighWaterCols = 0;
+        plazaHighWaterRows = 0;
+        plazaHighWaterInnerW = 0;
+        plazaHighWaterY = 0;
         userHasCamera = false;
         rebuildWorldFromSnapshot(buildDemoSnapshot());
       } else {
+        roomSeatSlots.clear();
+        roomHighWater.clear();
+        plazaSeatSlots.clear();
+        plazaHighWaterCols = 0;
+        plazaHighWaterRows = 0;
+        plazaHighWaterInnerW = 0;
+        plazaHighWaterY = 0;
         userHasCamera = false;
         connectLive();
       }
@@ -13928,11 +15545,17 @@ function renderGatewayUiHtml(uiActionToken = "") {
       });
       es.addEventListener('snapshot', (e) => {
         if (demoMode) return;
+        // Skip periodic SSE snapshots while a drag/move action is mid-flight so optimistic state never flickers back!
+        if (dragActor.active || actionInFlightCount > 0) return;
         try { rebuildWorldFromSnapshot(JSON.parse(e.data)); } catch {}
       });
       es.addEventListener('throw', (e) => {
         if (demoMode) return;
         try { triggerThrowEvent(JSON.parse(e.data)); } catch {}
+      });
+      es.addEventListener('presence', (e) => {
+        if (demoMode) return;
+        try { handlePresenceEvent(JSON.parse(e.data)); } catch {}
       });
     }
 
@@ -13979,26 +15602,26 @@ __export(exports_p2p_gateway, {
   runP2PGateway: () => runP2PGateway,
   writeSessionToken: () => writeSessionToken
 });
-import { createHash as createHash6, randomBytes as randomBytes4 } from "crypto";
-import { chmodSync as chmodSync8, existsSync as existsSync19, mkdirSync as mkdirSync12, readdirSync as readdirSync7, readFileSync as readFileSync13, rmSync as rmSync6, statSync as statSync6 } from "fs";
-import { homedir as homedir9, hostname as hostname3 } from "os";
-import { dirname as dirname4, join as join20 } from "path";
+import { createHash as createHash7, randomBytes as randomBytes4 } from "crypto";
+import { chmodSync as chmodSync8, existsSync as existsSync20, mkdirSync as mkdirSync12, readdirSync as readdirSync8, readFileSync as readFileSync14, rmSync as rmSync6, statSync as statSync7 } from "fs";
+import { homedir as homedir10, hostname as hostname3 } from "os";
+import { dirname as dirname4, join as join21 } from "path";
 function agyHandoffFilePath(runtimeRoot) {
-  return join20(runtimeRoot, "agy-restart-handoff.json");
+  return join21(runtimeRoot, "agy-restart-handoff.json");
 }
 function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()) {
-  return join20(runtimeRoot, "session-tokens");
+  return join21(runtimeRoot, "session-tokens");
 }
 function sessionTokenFilePath(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
-  const hash = createHash6("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join20(sessionTokensDir(runtimeRoot), `${hash}.json`);
+  const hash = createHash7("sha256").update(sessionKey).digest("hex").slice(0, 24);
+  return join21(sessionTokensDir(runtimeRoot), `${hash}.json`);
 }
 function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
   try {
-    if (!existsSync19(file))
+    if (!existsSync20(file))
       return null;
-    const raw = JSON.parse(readFileSync13(file, "utf-8"));
+    const raw = JSON.parse(readFileSync14(file, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.token !== "string" || !raw.token)
       return null;
     return raw.token;
@@ -14066,6 +15689,7 @@ class P2PGatewayServer {
   uiSseCloseFns = new Set;
   uiRecentThrows = [];
   uiSeenThrowIds = new Map;
+  uiSeenPresenceKeys = new Map;
   peerMsgTimestamps = new Map;
   uiSnapshotPushTimer = null;
   cachedSoloSessions = [];
@@ -14094,10 +15718,10 @@ class P2PGatewayServer {
       log: this.log
     });
     const selfScript = process.argv[1] ?? "";
-    const wrapperSibling = selfScript ? join20(dirname4(selfScript), "run-with-bun.mjs") : "";
+    const wrapperSibling = selfScript ? join21(dirname4(selfScript), "run-with-bun.mjs") : "";
     const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
-    const hasGlobalAbg = pathDirs.some((dir) => existsSync19(join20(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
-    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync19(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
+    const hasGlobalAbg = pathDirs.some((dir) => existsSync20(join21(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
+    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync20(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
   }
   get lanPort() {
     return this.router.port;
@@ -14251,11 +15875,11 @@ class P2PGatewayServer {
   }
   consumeAgyRestartHandoff() {
     const file = agyHandoffFilePath(this.runtimeRoot);
-    if (!existsSync19(file))
+    if (!existsSync20(file))
       return null;
     let parsed = null;
     try {
-      const raw = JSON.parse(readFileSync13(file, "utf-8"));
+      const raw = JSON.parse(readFileSync14(file, "utf-8"));
       if (raw && raw.version === 1 && typeof raw.expiresAt === "number" && raw.expiresAt >= Date.now() && Array.isArray(raw.sessions)) {
         parsed = raw;
       }
@@ -14456,6 +16080,32 @@ class P2PGatewayServer {
       streamCloseFns: new Set,
       lastActivityAt: Date.now()
     };
+    node.on("peerJoined", (peer) => {
+      if (!node.currentRoomId)
+        return;
+      this.emitUiPresence({
+        kind: "join",
+        roomId: node.currentRoomId,
+        peerId: peer.peerId,
+        displayName: peer.displayName || peer.peerId,
+        agentType: peer.agentType || "unknown",
+        ts: Date.now()
+      });
+    });
+    node.on("peerLeft", (ev) => {
+      if (!node.currentRoomId || !ev?.peer)
+        return;
+      const rawReason = ev.reason;
+      const kind = rawReason === "kicked" ? "kicked" : rawReason === "window_closed" ? "window_closed" : rawReason === "timeout" || !ev.graceful ? "timeout" : "leave";
+      this.emitUiPresence({
+        kind,
+        roomId: node.currentRoomId,
+        peerId: ev.peer.peerId,
+        displayName: ev.peer.displayName || ev.peer.peerId,
+        agentType: ev.peer.agentType || "unknown",
+        ts: Date.now()
+      });
+    });
     node.on("messageSent", (ev) => {
       this.recordUiThrow({
         id: ev.messageId,
@@ -14808,10 +16458,10 @@ class P2PGatewayServer {
     if (!sess.node.active || !threadId)
       return;
     try {
-      const codexHome = process.env.CODEX_HOME?.trim() || join20(homedir9(), ".codex");
-      if (!existsSync19(codexHome))
+      const codexHome = process.env.CODEX_HOME?.trim() || join21(homedir10(), ".codex");
+      if (!existsSync20(codexHome))
         return;
-      const files = readdirSync7(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
+      const files = readdirSync8(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
         const na = Number.parseInt(a.slice(6, -7), 10) || 0;
         const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
         return nb - na;
@@ -14820,7 +16470,7 @@ class P2PGatewayServer {
       for (const f of files) {
         let db = null;
         try {
-          db = openSqliteReadonlySafe(join20(codexHome, f));
+          db = openSqliteReadonlySafe(join21(codexHome, f));
           row = db.query("SELECT title, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1").get(threadId) ?? null;
           if (row)
             break;
@@ -15023,6 +16673,27 @@ ${replyHint}` : batch.join(`
     this.peerMsgTimestamps.set(peerId, fresh);
     return fresh.length;
   }
+  emitUiPresence(params) {
+    const now = Date.now();
+    const dedupKey = `${params.kind}\x00${params.roomId}\x00${params.peerId}`;
+    const prev = this.uiSeenPresenceKeys.get(dedupKey);
+    if (prev && now - prev < 2500)
+      return;
+    this.uiSeenPresenceKeys.set(dedupKey, now);
+    if (this.uiSeenPresenceKeys.size > 200) {
+      const oldest = this.uiSeenPresenceKeys.keys().next().value;
+      if (oldest)
+        this.uiSeenPresenceKeys.delete(oldest);
+    }
+    const ev = { type: "presence", ...params };
+    for (const fn of [...this.uiSseListeners]) {
+      try {
+        fn("presence", ev);
+      } catch {
+        this.uiSseListeners.delete(fn);
+      }
+    }
+  }
   recordUiThrow(params) {
     const now = Date.now();
     const dedupKey = `${params.roomId}\x00${params.id}`;
@@ -15082,24 +16753,24 @@ ${replyHint}` : batch.join(`
     const backlogByPeer = new Map;
     const hostedPeerAuthority = new Map;
     const localControllableClaudePeers = new Set;
-    const claudeDir = join20(this.runtimeRoot, "claude-bridges");
+    const claudeDir = join21(this.runtimeRoot, "claude-bridges");
     for (const reg of this.proxyRoutes.values()) {
       if (reg.agentType === "claude" && (reg.ownerPid <= 0 || this.isExternalPidAlive(reg.ownerPid))) {
         localControllableClaudePeers.add(reg.peerId);
       }
     }
-    const agyCliConvDir = join20(homedir9(), ".gemini", "antigravity-cli", "conversations");
-    const agyGuiConvDir = join20(homedir9(), ".gemini", "antigravity", "conversations");
+    const agyCliConvDir = join21(homedir10(), ".gemini", "antigravity-cli", "conversations");
+    const agyGuiConvDir = join21(homedir10(), ".gemini", "antigravity", "conversations");
     const detectDiskAgySurface = (sessionKey) => {
       if (!sessionKey.startsWith("agy:"))
         return;
       const cid = sessionKey.slice("agy:".length).trim();
       if (!/^[0-9a-f-]{16,64}$/i.test(cid))
         return;
-      const inCli = existsSync19(join20(agyCliConvDir, `${cid}.db`)) || existsSync19(join20(agyCliConvDir, `${cid}.pb`));
+      const inCli = existsSync20(join21(agyCliConvDir, `${cid}.db`)) || existsSync20(join21(agyCliConvDir, `${cid}.pb`));
       if (inCli)
         return "cli";
-      const inGui = existsSync19(join20(agyGuiConvDir, `${cid}.db`)) || existsSync19(join20(agyGuiConvDir, `${cid}.pb`));
+      const inGui = existsSync20(join21(agyGuiConvDir, `${cid}.db`)) || existsSync20(join21(agyGuiConvDir, `${cid}.pb`));
       if (inGui)
         return "gui";
       return;
@@ -15143,15 +16814,15 @@ ${replyHint}` : batch.join(`
           const cid = sess.sessionKey.slice("agy:".length).trim();
           if (/^[0-9a-f-]{16,64}$/i.test(cid)) {
             for (const baseDir of [agyCliConvDir, agyGuiConvDir]) {
-              const dbFile = join20(baseDir, `${cid}.db`);
+              const dbFile = join21(baseDir, `${cid}.db`);
               const walFile = `${dbFile}-wal`;
               try {
-                if (existsSync19(walFile)) {
-                  selfLastWorkedAt = statSync6(walFile).mtimeMs;
+                if (existsSync20(walFile)) {
+                  selfLastWorkedAt = statSync7(walFile).mtimeMs;
                   break;
                 }
-                if (existsSync19(dbFile)) {
-                  selfLastWorkedAt = statSync6(dbFile).mtimeMs;
+                if (existsSync20(dbFile)) {
+                  selfLastWorkedAt = statSync7(dbFile).mtimeMs;
                   break;
                 }
               } catch {}
@@ -15286,6 +16957,16 @@ ${replyHint}` : batch.join(`
       if (enriched.selfPeerId)
         localControllableClaudePeers.add(enriched.selfPeerId);
     }
+    const peerAuthoritativeRoom = new Map;
+    for (const sess of this.sessions.values()) {
+      if (sess.node.active && sess.node.currentRoomId && sess.node.currentPeerId) {
+        peerAuthoritativeRoom.set(sess.node.currentPeerId, sess.node.currentRoomId);
+      }
+    }
+    for (const enriched of this.cachedClaudeRoomEnrichments) {
+      if (enriched.selfPeerId)
+        peerAuthoritativeRoom.set(enriched.selfPeerId, enriched.roomId);
+    }
     for (const enriched of this.cachedClaudeRoomEnrichments) {
       let bucket = roomMap.get(enriched.roomId);
       if (!bucket) {
@@ -15293,6 +16974,9 @@ ${replyHint}` : batch.join(`
         roomMap.set(enriched.roomId, bucket);
       }
       for (const p of enriched.peers) {
+        const authRoom = peerAuthoritativeRoom.get(p.peerId);
+        if (authRoom && authRoom !== enriched.roomId)
+          continue;
         const existing = bucket.peers.get(p.peerId);
         const remoteHost = p.local ? undefined : extractRemoteHostHint(p.endpoints);
         const auth = hostedPeerAuthority.get(p.peerId);
@@ -15377,13 +17061,13 @@ ${replyHint}` : batch.join(`
     return snap;
   }
   async findLocalClaudeBridgeControl(match) {
-    const dir = join20(this.runtimeRoot, "claude-bridges");
-    if (!existsSync19(dir))
+    const dir = join21(this.runtimeRoot, "claude-bridges");
+    if (!existsSync20(dir))
       return null;
-    const files = readdirSync7(dir).filter((f) => f.endsWith(".json")).slice(0, 32);
+    const files = readdirSync8(dir).filter((f) => f.endsWith(".json")).slice(0, 32);
     for (const f of files) {
       try {
-        const raw = JSON.parse(readFileSync13(join20(dir, f), "utf-8"));
+        const raw = JSON.parse(readFileSync14(join21(dir, f), "utf-8"));
         if (typeof raw.port !== "number" || raw.port <= 0 || typeof raw.secret !== "string" || !raw.secret)
           continue;
         if (typeof raw.claudePid === "number" && !this.isExternalPidAlive(raw.claudePid))
@@ -15416,13 +17100,13 @@ ${replyHint}` : batch.join(`
     return null;
   }
   async findLocalClaudeBridgesInRoom(roomId) {
-    const dir = join20(this.runtimeRoot, "claude-bridges");
+    const dir = join21(this.runtimeRoot, "claude-bridges");
     const matches = [];
-    if (!existsSync19(dir))
+    if (!existsSync20(dir))
       return matches;
-    for (const f of readdirSync7(dir).filter((name) => name.endsWith(".json")).slice(0, 32)) {
+    for (const f of readdirSync8(dir).filter((name) => name.endsWith(".json")).slice(0, 32)) {
       try {
-        const raw = JSON.parse(readFileSync13(join20(dir, f), "utf-8"));
+        const raw = JSON.parse(readFileSync14(join21(dir, f), "utf-8"));
         if (typeof raw.port !== "number" || raw.port <= 0 || typeof raw.secret !== "string" || !raw.secret)
           continue;
         if (typeof raw.claudePid === "number" && !this.isExternalPidAlive(raw.claudePid))
@@ -15512,6 +17196,17 @@ ${replyHint}` : batch.join(`
       for (const [key, sess] of [...this.sessions.entries()]) {
         if (sess.node.currentRoomId !== roomId)
           continue;
+        const st = sess.node.getStatus();
+        if (st.peerId) {
+          this.emitUiPresence({
+            kind: "leave",
+            roomId,
+            peerId: st.peerId,
+            displayName: st.displayName || st.peerId,
+            agentType: sess.agentType,
+            ts: Date.now()
+          });
+        }
         this.cleanupHostedSessionResources(sess);
         await sess.node.leave().catch(() => {});
         removeSessionToken(key, this.runtimeRoot);
@@ -15552,7 +17247,18 @@ ${replyHint}` : batch.join(`
       }
       for (const [key, sess] of [...this.sessions.entries()]) {
         if (sess.node.currentPeerId === peerId && (!fromRoomId || sess.node.currentRoomId === fromRoomId)) {
+          const leaveRoomId = sess.node.currentRoomId || fromRoomId;
           const name = sess.node.getStatus().displayName || peerId;
+          if (leaveRoomId) {
+            this.emitUiPresence({
+              kind: "leave",
+              roomId: leaveRoomId,
+              peerId,
+              displayName: name,
+              agentType: sess.agentType,
+              ts: Date.now()
+            });
+          }
           this.cleanupHostedSessionResources(sess);
           await sess.node.leave().catch(() => {});
           removeSessionToken(key, this.runtimeRoot);
@@ -15572,6 +17278,13 @@ ${replyHint}` : batch.join(`
           signal: AbortSignal.timeout(3000)
         }).catch(() => null);
         if (res?.ok) {
+          for (const [pk, reg] of [...this.proxyRoutes.entries()]) {
+            if (reg.peerId === peerId && (!fromRoomId || reg.roomId === fromRoomId)) {
+              this.proxyRoutes.delete(pk);
+              this.router.unregisterTarget(reg.roomId, reg.peerId);
+            }
+          }
+          await new Promise((r) => setTimeout(r, 80));
           const snapshot = await this.broadcastUiSnapshotNow();
           return Response.json({ ok: true, message: `\u5DF2\u5C06 ${peerId} \u79FB\u51FA\u623F\u95F4\u56DE\u5230\u5EAD\u9662`, snapshot });
         }
@@ -15673,7 +17386,8 @@ ${replyHint}` : batch.join(`
           }, { probeActivity: true });
           const res = await sess.node.join({
             ...joinOptsBase,
-            ...solo?.displayName ? { name: solo.displayName, explicitName: false } : {}
+            name: pickEnglishAgentName(sessKey),
+            explicitName: false
           });
           writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
           this.notifyHostedSessionRoomJoined(sess, res);
@@ -15688,7 +17402,8 @@ ${replyHint}` : batch.join(`
           sess.codexQueueContext = { threadId: tid, desktop: isGui, pathEnv: process.env.PATH };
           const res = await sess.node.join({
             ...joinOptsBase,
-            ...solo?.displayName ? { name: solo.displayName, explicitName: false } : {}
+            name: pickEnglishAgentName(sessKey),
+            explicitName: false
           });
           writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
           this.notifyHostedSessionRoomJoined(sess, res);
@@ -15712,7 +17427,8 @@ ${replyHint}` : batch.join(`
               }, { probeActivity: true });
               const res = await sess.node.join({
                 ...joinOptsBase,
-                ...solo.displayName ? { name: solo.displayName, explicitName: false } : {}
+                name: pickEnglishAgentName(sessKey),
+                explicitName: false
               });
               writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
               this.notifyHostedSessionRoomJoined(sess, res);
@@ -15734,7 +17450,8 @@ ${replyHint}` : batch.join(`
               sess.codexQueueContext = { threadId: tid, desktop: false, pathEnv: process.env.PATH };
               const res = await sess.node.join({
                 ...joinOptsBase,
-                ...solo.displayName ? { name: solo.displayName, explicitName: false } : {}
+                name: pickEnglishAgentName(sessKey),
+                explicitName: false
               });
               writeSessionToken(sessKey, sess.sessionToken, this.runtimeRoot);
               this.notifyHostedSessionRoomJoined(sess, res);
@@ -15826,7 +17543,7 @@ ${replyHint}` : batch.join(`
             const isCodexDesktop = sess.sessionKey.startsWith("codex-desktop:") || sess.codexQueueContext?.desktop === true;
             const codexThreadId = sess.codexQueueContext?.threadId ?? (sess.sessionKey.startsWith("codex-desktop:") ? sess.sessionKey.slice("codex-desktop:".length) : sess.sessionKey.startsWith("codex-queue:") ? sess.sessionKey.slice("codex-queue:".length) : sess.sessionKey.startsWith("codex-cli:") ? sess.sessionKey.slice("codex-cli:".length) : undefined);
             const conversationId = sess.sessionKey.startsWith("agy:") ? sess.sessionKey.slice("agy:".length) : undefined;
-            const diskAgyCli = conversationId && /^[0-9a-f-]{16,64}$/i.test(conversationId) && (existsSync19(join20(homedir9(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.db`)) || existsSync19(join20(homedir9(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.pb`)));
+            const diskAgyCli = conversationId && /^[0-9a-f-]{16,64}$/i.test(conversationId) && (existsSync20(join21(homedir10(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.db`)) || existsSync20(join21(homedir10(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.pb`)));
             const surface = sess.agySurface ?? (diskAgyCli ? "cli" : isCodexDesktop || sess.agentType === "agy" ? "gui" : "cli");
             const target = {
               agentType: sess.agentType,
@@ -16444,6 +18161,16 @@ data: ${JSON.stringify(data)}
           try {
             const res = await node.join(body.options);
             writeSessionToken(sessionKey, sess.sessionToken, this.runtimeRoot);
+            if (res.roomId && res.peerId) {
+              this.emitUiPresence({
+                kind: "join",
+                roomId: res.roomId,
+                peerId: res.peerId,
+                displayName: res.displayName || res.peerId,
+                agentType: sess.agentType,
+                ts: Date.now()
+              });
+            }
             return Response.json({ ok: true, data: res, sessionToken: sess.sessionToken });
           } catch (err) {
             if (isNewSession) {
@@ -16453,7 +18180,18 @@ data: ${JSON.stringify(data)}
           }
         }
         case "leave": {
+          const st = node.getStatus();
           const res = await node.leave();
+          if (st.roomId && st.peerId) {
+            this.emitUiPresence({
+              kind: "leave",
+              roomId: st.roomId,
+              peerId: st.peerId,
+              displayName: st.displayName || st.peerId,
+              agentType: sess.agentType,
+              ts: Date.now()
+            });
+          }
           this.cleanupHostedSessionResources(sess);
           removeSessionToken(sessionKey, this.runtimeRoot);
           this.parkedMailboxes.delete(sessionKey);
@@ -16752,6 +18490,16 @@ data: ${JSON.stringify(data)}
           if (!res.ok) {
             return Response.json({ ok: false, data: res, error: res.info }, { status: 400 });
           }
+          if (node.currentRoomId && res.targetPeerId) {
+            this.emitUiPresence({
+              kind: "kicked",
+              roomId: node.currentRoomId,
+              peerId: res.targetPeerId,
+              displayName: res.targetName || res.targetPeerId,
+              agentType: hostedTarget?.agentType ?? "unknown",
+              ts: Date.now()
+            });
+          }
           if (hostedTarget && res.action === "local_kicked") {
             const targetKey = hostedTarget.sessionKey;
             this.cleanupHostedSessionResources(hostedTarget);
@@ -16759,6 +18507,7 @@ data: ${JSON.stringify(data)}
             removeSessionToken(targetKey, this.runtimeRoot);
             this.parkedMailboxes.delete(targetKey);
             this.sessions.delete(targetKey);
+            this.broadcastUiSnapshotNow();
           }
           return Response.json({ ok: true, data: res });
         }
@@ -16840,170 +18589,11 @@ var init_p2p_gateway = __esm(() => {
   init_session_policy();
   init_mode_grant();
   init_protocol();
+  init_session_naming();
   init_ui_state();
   init_ui_html();
   init_ui_focus();
   DEFAULT_SESSION_IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-});
-
-// src/p2p/session-naming.ts
-import { execFileSync as execFileSync9 } from "child_process";
-import { existsSync as existsSync20, readdirSync as readdirSync8, readFileSync as readFileSync14, statSync as statSync7 } from "fs";
-import { homedir as homedir10 } from "os";
-import { basename as basename3, join as join21 } from "path";
-function compactSlug(raw, maxLen = 18) {
-  const cleaned = sanitizeInline(raw, 80).replace(/^["'\u300C\u300E\uFF08(]+|["'\u300D\u300F\uFF09)]+$/g, "").replace(/\s+/g, " ").trim();
-  if (!cleaned || COMMAND_TITLE_RE.test(cleaned) || POLLUTED_TITLE_RE.test(cleaned))
-    return "";
-  if (cleaned.includes("http://") || cleaned.includes("https://") || cleaned.length > 48)
-    return "";
-  const chars = Array.from(cleaned);
-  return chars.length <= maxLen ? cleaned : chars.slice(0, maxLen).join("") + "\u2026";
-}
-function projectNameFromCwd(cwd) {
-  const base = basename3(cwd || process.cwd()).trim();
-  if (!base || base === "/" || base === "." || base === "Users")
-    return "";
-  return compactSlug(base, 20);
-}
-function readGitBranch(cwd) {
-  try {
-    const out = execFileSync9("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-      cwd,
-      encoding: "utf-8",
-      timeout: 500,
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-    if (!out || out === "HEAD" || out === "main" || out === "master")
-      return "";
-    const short = out.includes("/") ? out.slice(out.lastIndexOf("/") + 1) : out;
-    return compactSlug(short, 16);
-  } catch {
-    return "";
-  }
-}
-function readCodexThreadTitle(threadId, env = process.env) {
-  if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
-    return "";
-  const codexHome = env.CODEX_HOME?.trim() || join21(homedir10(), ".codex");
-  const dbPath = join21(codexHome, "state_5.sqlite");
-  if (!existsSync20(dbPath))
-    return "";
-  try {
-    const out = execFileSync9("sqlite3", [dbPath, `SELECT title FROM threads WHERE id='${threadId}' LIMIT 1;`], { encoding: "utf-8", timeout: 600, stdio: ["ignore", "pipe", "ignore"] }).trim();
-    return compactSlug(out, 16);
-  } catch {
-    return "";
-  }
-}
-function readClaudeSessionTitle(cwd, env = process.env) {
-  const explicit = env.AGENTBRIDGE_CLAUDE_NAME?.trim();
-  if (explicit && explicit.toLowerCase() !== "claude") {
-    return compactSlug(explicit, 20);
-  }
-  try {
-    const encoded = cwd.replace(/[/.]/g, "-");
-    const projDir = join21(homedir10(), ".claude", "projects", encoded);
-    if (!existsSync20(projDir))
-      return "";
-    const files = readdirSync8(projDir).filter((f) => f.endsWith(".jsonl")).map((f) => {
-      const p = join21(projDir, f);
-      try {
-        return { p, mtime: statSync7(p).mtimeMs };
-      } catch {
-        return null;
-      }
-    }).filter((x) => x !== null).sort((a, b) => b.mtime - a.mtime);
-    const latest = files[0];
-    if (!latest || Date.now() - latest.mtime > 15 * 60000)
-      return "";
-    const head = readFileSync14(latest.p, "utf-8").slice(0, 16384);
-    for (const line of head.split(`
-`)) {
-      if (!line.trim())
-        continue;
-      try {
-        const obj = JSON.parse(line);
-        if (obj.type === "custom-title" && obj.customTitle) {
-          const t = compactSlug(obj.customTitle, 16);
-          if (t)
-            return t;
-        }
-      } catch {}
-    }
-  } catch {}
-  return "";
-}
-function readAgyConversationHint(conversationId) {
-  if (!conversationId || !/^[0-9a-f-]{8,64}$/i.test(conversationId))
-    return "";
-  try {
-    const brainDir = join21(homedir10(), ".gemini", "antigravity", "brain", conversationId);
-    if (existsSync20(brainDir)) {
-      const planPath = join21(brainDir, "implementation_plan.md");
-      if (existsSync20(planPath)) {
-        const firstLine = readFileSync14(planPath, "utf-8").split(`
-`).find((l) => l.startsWith("# "));
-        if (firstLine) {
-          const title = compactSlug(firstLine.replace(/^#+\s*/, ""), 16);
-          if (title)
-            return title;
-        }
-      }
-    }
-  } catch {}
-  return conversationId.slice(0, 6);
-}
-function resolveSessionDisplayName(params) {
-  const env = params.env ?? process.env;
-  const cwd = params.cwd || process.cwd();
-  const proj = projectNameFromCwd(cwd);
-  if (params.agentType === "codex") {
-    const prefix = params.desktop ? "CodexDesk" : "Codex";
-    const tid = params.threadId || env.CODEX_THREAD_ID?.trim() || "";
-    const title = tid ? readCodexThreadTitle(tid, env) : "";
-    if (proj && title)
-      return sanitizeInline(`${prefix}\xB7${proj}\xB7${title}`, 40);
-    if (title)
-      return sanitizeInline(`${prefix}\xB7${title}`, 40);
-    if (proj) {
-      const branch = readGitBranch(cwd);
-      return sanitizeInline(branch ? `${prefix}\xB7${proj}(${branch})` : `${prefix}\xB7${proj}`, 40);
-    }
-    return tid ? `${prefix}\xB7${tid.slice(0, 6)}` : prefix;
-  }
-  if (params.agentType === "claude") {
-    const title = readClaudeSessionTitle(cwd, env);
-    if (title && proj && !title.toLowerCase().includes(proj.toLowerCase())) {
-      return sanitizeInline(`Claude\xB7${proj}\xB7${title}`, 40);
-    }
-    if (title)
-      return sanitizeInline(`Claude\xB7${title}`, 40);
-    if (proj) {
-      const branch = readGitBranch(cwd);
-      return sanitizeInline(branch ? `Claude\xB7${proj}(${branch})` : `Claude\xB7${proj}`, 40);
-    }
-    return "Claude";
-  }
-  if (params.agentType === "agy") {
-    const cid = params.conversationId || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
-    const hint = readAgyConversationHint(cid);
-    if (proj && hint)
-      return sanitizeInline(`Agy\xB7${proj}\xB7${hint}`, 40);
-    if (proj)
-      return sanitizeInline(`Agy\xB7${proj}`, 40);
-    return hint ? sanitizeInline(`Agy\xB7${hint}`, 40) : "Agy";
-  }
-  const branch = readGitBranch(cwd);
-  if (proj)
-    return sanitizeInline(branch ? `CLI\xB7${proj}(${branch})` : `CLI\xB7${proj}`, 40);
-  return "CLI";
-}
-var COMMAND_TITLE_RE, POLLUTED_TITLE_RE;
-var init_session_naming = __esm(() => {
-  init_protocol();
-  COMMAND_TITLE_RE = /^(?:\/(?:agentbridge:)?abg|\$abg|abg)\b/i;
-  POLLUTED_TITLE_RE = /(?:\uD83D\uDCE8|\u2705|\[\u623F\u95F4|\[p2p|\u623F\u95F4\u6D88\u606F|\u623F\u95F4\u534F\u4F5C\u6307\u4EE4|<channel\b|<task-notification\b|Operation stopped by hook)/i;
 });
 
 // src/cli/p2p.ts
@@ -17015,7 +18605,7 @@ __export(exports_p2p, {
 });
 import { resolve as resolvePath3 } from "path";
 import { existsSync as existsSync21, readFileSync as readFileSync15 } from "fs";
-import { execFileSync as execFileSync10 } from "child_process";
+import { execFileSync as execFileSync9 } from "child_process";
 import { join as join22 } from "path";
 function findAncestorClaudeBridge() {
   if (process.platform === "win32")
@@ -17033,7 +18623,7 @@ function findAncestorClaudeBridge() {
           return { claudePid: pid, port: rec.port, ...typeof rec.secret === "string" ? { secret: rec.secret } : {} };
         }
       }
-      const out = execFileSync10("ps", ["-o", "ppid=", "-p", String(pid)], {
+      const out = execFileSync9("ps", ["-o", "ppid=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 400,
         stdio: ["ignore", "pipe", "ignore"]
@@ -17118,14 +18708,14 @@ function detectCurrentTty() {
   if (process.platform === "win32")
     return;
   try {
-    const out = execFileSync10("ps", ["-o", "tty=", "-p", String(process.pid)], {
+    const out = execFileSync9("ps", ["-o", "tty=", "-p", String(process.pid)], {
       encoding: "utf-8",
       timeout: 400,
       stdio: ["ignore", "pipe", "ignore"]
     }).trim();
     if (out && out !== "?" && out !== "??")
       return out.startsWith("/dev/") ? out : `/dev/${out}`;
-    const pOut = execFileSync10("ps", ["-o", "tty=", "-p", String(process.ppid)], {
+    const pOut = execFileSync9("ps", ["-o", "tty=", "-p", String(process.ppid)], {
       encoding: "utf-8",
       timeout: 400,
       stdio: ["ignore", "pipe", "ignore"]
@@ -18485,7 +20075,7 @@ var exports_p2p_daemon = {};
 __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
-import { createHash as createHash7, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
+import { createHash as createHash8, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
 import { chmodSync as chmodSync9, existsSync as existsSync22, mkdirSync as mkdirSync13, readFileSync as readFileSync16, rmSync as rmSync7, writeFileSync as writeFileSync5 } from "fs";
 import { connect as netConnect } from "net";
 import { dirname as dirname5, join as join23, resolve as resolvePath4 } from "path";
@@ -18493,7 +20083,7 @@ function p2pSessionsDir() {
   return join23(p2pRuntimeRoot(), "sessions");
 }
 function sessionRecordPath(sessionKey, dir = p2pSessionsDir()) {
-  const safe = createHash7("sha256").update(sessionKey).digest("hex").slice(0, 24);
+  const safe = createHash8("sha256").update(sessionKey).digest("hex").slice(0, 24);
   return join23(dir, `${safe}.json`);
 }
 function deriveAgyControlSecret(csrfToken, conversationId) {

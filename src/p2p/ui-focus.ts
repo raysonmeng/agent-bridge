@@ -44,9 +44,56 @@ export function normalizeTtyPath(raw?: string): string | null {
   return clean;
 }
 
-/** Resolve a process's controlling TTY (walking up at most 6 ancestors if the child is detached/subshell). */
-export function resolveTtyForPid(pid: number): string | null {
+/**
+ * Resolve the visible Ghostty TTY for a Claude `bg-spare` / `bg-pty-host` worker process:
+ * When launched under `claude agents` (multiplexer TUI), the worker runs on an internal PTY (`ttys013`),
+ * while the user-facing terminal tab belongs to the `claude agents` frontend process whose `daemon run`
+ * child carries the same `cwd`!
+ */
+export function resolveClaudeAgentsHostTty(pid: number, cwd?: string): string | null {
   if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return null;
+  try {
+    const out = execFileSync("ps", ["-eo", "pid=,ppid=,tty=,command="], {
+      encoding: "utf-8",
+      timeout: 1_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const rows: Array<{ pid: number; ppid: number; tty: string; cmd: string }> = [];
+    const byPid = new Map<number, { pid: number; ppid: number; tty: string; cmd: string }>();
+    for (const line of out.split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      const r = { pid: Number(m[1]), ppid: Number(m[2]), tty: m[3]!, cmd: m[4]! };
+      rows.push(r);
+      byPid.set(r.pid, r);
+    }
+    const self = byPid.get(pid);
+    if (!self || (!self.cmd.includes("bg-spare") && !self.cmd.includes("bg-pty-host"))) return null;
+    // Look for a `claude daemon run` whose `--spawned-by` JSON mentions the same cwd (or unique `claude agents` frontend)
+    const agentFrontends = rows.filter((r) => /\bclaude(?:\.exe)?\s+agents(?:\s|$)/.test(r.cmd) && normalizeTtyPath(r.tty));
+    if (cwd) {
+      for (const r of rows) {
+        if (r.cmd.includes("daemon run") && r.cmd.includes(cwd)) {
+          const host = byPid.get(r.ppid);
+          const tty = host ? normalizeTtyPath(host.tty) : null;
+          if (tty) return tty;
+        }
+      }
+    }
+    if (agentFrontends.length === 1) {
+      return normalizeTtyPath(agentFrontends[0]!.tty);
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+/** Resolve a process's controlling TTY (walking up at most 6 ancestors if the child is detached/subshell). */
+export function resolveTtyForPid(pid: number, cwd?: string): string | null {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return null;
+  const agentsTty = resolveClaudeAgentsHostTty(pid, cwd);
+  if (agentsTty) return agentsTty;
   try {
     const out = execFileSync("ps", ["-eo", "pid=,ppid=,tty="], {
       encoding: "utf-8",
@@ -725,7 +772,7 @@ export async function focusLocalSessionWindow(target: FocusSessionTarget): Promi
   let effectiveTitle = target.displayName;
 
   if (!tty && target.pid) {
-    tty = resolveTtyForPid(target.pid);
+    tty = resolveTtyForPid(target.pid, target.cwd);
   }
   if (!tty && target.lsAddress && target.surface === "cli") {
     const listenPid = resolveListeningPidForAddress(target.lsAddress);
