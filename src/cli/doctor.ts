@@ -127,22 +127,32 @@ export async function runDoctor(args: string[] = []) {
         },
   );
 
-  // 4. Global skills & hooks
+  // 4. Global skills & hooks (canonical ~/.agents/skills/abg; ~/.claude/skills/abg only if Claude plugin isn't installed)
   const home = homedir();
-  const skillDirs = [
-    join(home, ".agents", "skills", "abg", "SKILL.md"),
-    join(home, ".claude", "skills", "abg", "SKILL.md"),
-    join(home, ".codex", "skills", "abg", "SKILL.md"),
-  ];
-  const installedCount = skillDirs.filter((p) => existsSync(p)).length;
+  const canonicalSkill = join(home, ".agents", "skills", "abg", "SKILL.md");
+  const claudePluginExists = existsSync(pluginCacheRoot(home));
+  const legacyDups = [
+    join(home, ".codex", "skills", "abg"),
+    join(home, ".gemini", "config", "skills", "abg"),
+    ...(claudePluginExists ? [join(home, ".claude", "skills", "abg")] : []),
+  ].filter((p) => existsSync(p));
+  const skillOk = existsSync(canonicalSkill) && legacyDups.length === 0;
   checks.push(
-    installedCount === skillDirs.length
-      ? { name: "abg-skill", status: "ok", detail: `installed across ${installedCount}/${skillDirs.length} host directories` }
+    skillOk
+      ? {
+          name: "abg-skill",
+          status: "ok",
+          detail: claudePluginExists
+            ? "canonical ~/.agents/skills/abg installed (Claude uses native plugin)"
+            : "canonical ~/.agents/skills/abg installed",
+        }
       : {
           name: "abg-skill",
           status: "warn",
-          detail: `installed in ${installedCount}/${skillDirs.length} directories`,
-          hint: `运行 \`${cli} skill install\` 同步全部宿主技能与 Hook`,
+          detail: !existsSync(canonicalSkill)
+            ? "missing ~/.agents/skills/abg/SKILL.md"
+            : `found duplicate skill copies: ${legacyDups.join(", ")}`,
+          hint: `运行 \`${cli} skill install\` 同步技能并清理重复目录`,
         },
   );
 

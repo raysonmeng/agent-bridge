@@ -535,6 +535,9 @@ async function executeJoinSubcommand(params: {
         : "已加入房间";
   console.log(`✅ ${how}：「${r.roomId}」`);
   console.log(`本会话：${r.displayName} (${r.peerId})${r.role ? ` · 职责：${r.role}` : ""}`);
+  if (r.uiUrl) {
+    console.log(`🗺️ 本机大屏：${r.uiUrl}`);
+  }
   const modeSummary =
     r.policy?.summary ??
     "observe（默认实时推送让你看见来信，但绝不自动干活；可切 silent / mention / watch <id>，授权干活用 abg p2p-grant）";
@@ -1597,8 +1600,9 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
 }
 
 /**
- * `abg skill install [--dry-run]` — install the self-contained `abg` P2P skill
- * into ~/.agents/skills/abg, ~/.claude/skills/abg, ~/.codex/skills/abg, and ~/.gemini/config/skills/abg.
+ * `abg skill install [--dry-run]` — install the canonical self-contained `abg` P2P skill
+ * into ~/.agents/skills/abg (cleaning legacy duplicate copies under ~/.codex/skills/abg,
+ * ~/.gemini/config/skills/abg, and ~/.claude/skills/abg when the Claude plugin is installed).
  */
 export async function runSkill(args: string[]): Promise<void> {
   const sub = args[0];

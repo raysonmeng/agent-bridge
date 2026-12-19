@@ -2,12 +2,16 @@
 /**
  * One-command installer for the self-contained AgentBridge (`abg`) Session P2P Skill.
  *
- * Installs `SKILL.md` + bundled `abg-p2p.js` + `run-with-bun.mjs` into global skill
- * discovery directories for Claude Code, Codex, and Antigravity:
- *   - ~/.agents/skills/abg/        (universal standard — Antigravity / Codex / Claude)
- *   - ~/.claude/skills/abg/        (Claude Code global skills)
- *   - ~/.codex/skills/abg/         (Codex global skills)
- *   - ~/.gemini/config/skills/abg/ (Antigravity global skills)
+ * Installs `SKILL.md` + bundled `abg-p2p.js` + `run-with-bun.mjs` + `codex-abg-hook.mjs`
+ * into the universal canonical directory WITHOUT duplicating across host-specific directories:
+ *   - ~/.agents/skills/abg/   (canonical single source — discovered by Antigravity & Codex!)
+ *   - ~/.claude/skills/abg/   (ONLY when the Claude Code `agentbridge` plugin is NOT installed;
+ *                              when the plugin IS installed, `/agentbridge:abg` + plugin hooks
+ *                              already handle `/abg`, so any legacy duplicate is removed cleanly!)
+ *
+ * Also cleans up legacy duplicate copies under `~/.codex/skills/abg` and
+ * `~/.gemini/config/skills/abg` so Codex and Antigravity each show ONLY ONE `abg` skill,
+ * and wires `~/.codex/hooks.json` directly to `~/.agents/skills/abg/scripts/codex-abg-hook.mjs`.
  */
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -25,9 +29,27 @@ const REQUIRED_FILES = [
   "scripts/install.mjs",
 ];
 
+function hasInstalledClaudePlugin(home) {
+  const installedJson = join(home, ".claude", "plugins", "installed_plugins.json");
+  if (existsSync(installedJson)) {
+    try {
+      const parsed = JSON.parse(readFileSync(installedJson, "utf-8"));
+      const plugins = parsed?.plugins;
+      if (plugins && typeof plugins === "object") {
+        const entry = plugins["agentbridge@agentbridge"];
+        if (Array.isArray(entry) && entry.length > 0) return true;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const cacheDir = join(home, ".claude", "plugins", "cache", "agentbridge", "agentbridge");
+  return existsSync(cacheDir);
+}
+
 function registerCodexInstantHook(home, dryRun) {
   const codexDir = join(home, ".codex");
-  const hookScript = join(codexDir, "skills", "abg", "scripts", "codex-abg-hook.mjs");
+  const hookScript = join(home, ".agents", "skills", "abg", "scripts", "codex-abg-hook.mjs");
   const hooksJsonPath = join(codexDir, "hooks.json");
   const command = `node "${hookScript}"`;
   if (dryRun) return hooksJsonPath;
@@ -42,15 +64,27 @@ function registerCodexInstantHook(home, dryRun) {
   }
   if (!cfg.hooks || typeof cfg.hooks !== "object") cfg.hooks = {};
   if (!Array.isArray(cfg.hooks.UserPromptSubmit)) cfg.hooks.UserPromptSubmit = [];
-  const already = cfg.hooks.UserPromptSubmit.some(
-    (group) =>
-      Array.isArray(group?.hooks) &&
-      group.hooks.some((h) => typeof h?.command === "string" && h.command.includes("codex-abg-hook.mjs")),
-  );
-  if (!already) {
+  let updatedExisting = false;
+  let changed = false;
+  for (const group of cfg.hooks.UserPromptSubmit) {
+    if (!Array.isArray(group?.hooks)) continue;
+    for (const h of group.hooks) {
+      if (typeof h?.command === "string" && h.command.includes("codex-abg-hook.mjs")) {
+        updatedExisting = true;
+        if (h.command !== command) {
+          h.command = command;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (!updatedExisting) {
     cfg.hooks.UserPromptSubmit.push({
       hooks: [{ type: "command", command }],
     });
+    changed = true;
+  }
+  if (changed || !existsSync(hooksJsonPath)) {
     writeFileSync(hooksJsonPath, JSON.stringify(cfg, null, 2) + "\n", "utf-8");
   }
   return hooksJsonPath;
@@ -136,14 +170,30 @@ function registerShellClaudeWrapper(home, dryRun) {
   return updated;
 }
 
-function targetSkillDirs(home = homedir()) {
-  const dirs = [
-    join(home, ".agents", "skills", "abg"),
-    join(home, ".claude", "skills", "abg"),
+function targetSkillDirs(home = homedir(), opts = {}) {
+  const claudePluginInstalled =
+    typeof opts.claudePluginInstalled === "boolean" ? opts.claudePluginInstalled : hasInstalledClaudePlugin(home);
+  const dirs = [join(home, ".agents", "skills", "abg")];
+  // Only install fallback `~/.claude/skills/abg` when the native Claude Code plugin is NOT installed.
+  // When the plugin IS installed, `/agentbridge:abg` + plugin hooks already serve `/abg`, so installing
+  // a second global skill would show duplicate `/abg` and `/agentbridge:abg` entries in Claude's menu!
+  if (!claudePluginInstalled) {
+    dirs.push(join(home, ".claude", "skills", "abg"));
+  }
+  return dirs;
+}
+
+function legacyDuplicateSkillDirs(home = homedir(), opts = {}) {
+  const claudePluginInstalled =
+    typeof opts.claudePluginInstalled === "boolean" ? opts.claudePluginInstalled : hasInstalledClaudePlugin(home);
+  const legacy = [
     join(home, ".codex", "skills", "abg"),
     join(home, ".gemini", "config", "skills", "abg"),
   ];
-  return dirs;
+  if (claudePluginInstalled) {
+    legacy.push(join(home, ".claude", "skills", "abg"));
+  }
+  return legacy;
 }
 
 export function installAbgSkill(opts = {}) {
@@ -159,7 +209,7 @@ export function installAbgSkill(opts = {}) {
   }
 
   const installed = [];
-  for (const dest of targetSkillDirs(home)) {
+  for (const dest of targetSkillDirs(home, opts)) {
     if (resolve(dest) === resolve(srcRoot)) {
       installed.push(dest);
       continue;
@@ -183,6 +233,13 @@ export function installAbgSkill(opts = {}) {
       }
     }
     installed.push(dest);
+  }
+  // Remove legacy duplicate skill copies so Codex / Antigravity / Claude each show ONLY ONE `abg` entry!
+  for (const dup of legacyDuplicateSkillDirs(home, opts)) {
+    if (resolve(dup) === resolve(srcRoot)) continue;
+    if (!dryRun && existsSync(dup)) {
+      rmSync(dup, { recursive: true, force: true });
+    }
   }
   if (opts.registerCodexHook !== false) {
     registerCodexInstantHook(home, dryRun);

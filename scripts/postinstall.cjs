@@ -155,6 +155,8 @@ Then restart your terminal and run:
         timeout: PLUGIN_STEP_TIMEOUT_MS,
       });
       console.log(`\x1b[32m✔\x1b[0m AgentBridge: Plugin installed. Run \`abg claude\` to start.`);
+      // Re-run skill installer once plugin is installed so any legacy `~/.claude/skills/abg` duplicate is cleaned up.
+      installGlobalSkillBestEffort();
     } catch (e) {
       console.log(`\x1b[33m⚠\x1b[0m AgentBridge: Plugin install failed — run \`abg init\` to retry.`);
     }

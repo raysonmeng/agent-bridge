@@ -33,18 +33,8 @@ export async function runInit() {
   }
   console.log("");
 
-  // Step 2: Install global `/abg` P2P skill + Codex hook + Claude shell wrapper
-  console.log("Installing global /abg P2P skill...");
-  try {
-    const packageRoot = findPackageRoot();
-    const skillInstaller = join(packageRoot, "skills", "abg", "scripts", "install.mjs");
-    execFileSync("node", [skillInstaller], { stdio: "inherit" });
-  } catch {
-    console.log("  Skill install skipped — run `abg skill install` to retry.");
-  }
-  console.log("");
-
-  // Step 3: Register marketplace + install Claude plugin
+  // Step 2: Register marketplace + install Claude plugin first so skill installer can detect it
+  // and avoid creating a duplicate `~/.claude/skills/abg` alongside `/agentbridge:abg`.
   console.log("Installing AgentBridge Claude plugin...");
   let pluginInstalled = false;
   try {
@@ -60,6 +50,17 @@ export async function runInit() {
     for (const line of pluginInstallFallbackGuidance(detectRepoCheckout(), cli)) {
       console.log(line);
     }
+  }
+  console.log("");
+
+  // Step 3: Install canonical global `/abg` P2P skill + Codex hook + Claude shell wrapper
+  console.log("Installing global /abg P2P skill...");
+  try {
+    const packageRoot = findPackageRoot();
+    const skillInstaller = join(packageRoot, "skills", "abg", "scripts", "install.mjs");
+    execFileSync("node", [skillInstaller], { stdio: "inherit" });
+  } catch {
+    console.log("  Skill install skipped — run `abg skill install` to retry.");
   }
   console.log("");
 

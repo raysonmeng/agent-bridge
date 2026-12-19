@@ -189,7 +189,7 @@ function parsePositiveIntEnv(name, fallback, log = () => {}, env = process.env) 
 var require_package = __commonJS(function(exports, module) {
   module.exports = {
     name: "@raysonmeng/agentbridge",
-    version: "0.2.0-alpha.7",
+    version: "0.2.0-alpha.8",
     description: "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
     type: "module",
     packageManager: "bun@1.4.3",
@@ -2810,15 +2810,6 @@ async function runInit() {
     process.exit(1);
   }
   console.log("");
-  console.log("Installing global /abg P2P skill...");
-  try {
-    const packageRoot = findPackageRoot();
-    const skillInstaller = join8(packageRoot, "skills", "abg", "scripts", "install.mjs");
-    execFileSync3("node", [skillInstaller], { stdio: "inherit" });
-  } catch {
-    console.log("  Skill install skipped \u2014 run `abg skill install` to retry.");
-  }
-  console.log("");
   console.log("Installing AgentBridge Claude plugin...");
   let pluginInstalled = false;
   try {
@@ -2834,6 +2825,15 @@ async function runInit() {
     for (const line of pluginInstallFallbackGuidance(detectRepoCheckout(), cli)) {
       console.log(line);
     }
+  }
+  console.log("");
+  console.log("Installing global /abg P2P skill...");
+  try {
+    const packageRoot = findPackageRoot();
+    const skillInstaller = join8(packageRoot, "skills", "abg", "scripts", "install.mjs");
+    execFileSync3("node", [skillInstaller], { stdio: "inherit" });
+  } catch {
+    console.log("  Skill install skipped \u2014 run `abg skill install` to retry.");
   }
   console.log("");
   console.log("Starting single-port 18765 P2P gateway...");
@@ -3824,11 +3824,11 @@ function formatBuildInfo(build) {
 var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
-    version: defineString("0.2.0-alpha.7", "0.0.0-source"),
-    commit: defineString("6fb43a4", "source"),
+    version: defineString("0.2.0-alpha.8", "0.0.0-source"),
+    commit: defineString("cb0039a", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("4592fb8ba60b", "source")
+    codeHash: defineString("ff68f19121f3", "source")
   });
 });
 
@@ -4252,17 +4252,23 @@ async function runDoctor(args = []) {
     hint: "\u5982\u9700\u81EA\u52A8\u5316\u96F6\u5F39\u7A97\u62C9\u8D77\u5B50\u4F1A\u8BDD\uFF0C\u53EF\u5728 /Library/Application Support/ClaudeCode/managed-settings.json \u653E\u884C agentbridge"
   });
   const home = homedir6();
-  const skillDirs = [
-    join13(home, ".agents", "skills", "abg", "SKILL.md"),
-    join13(home, ".claude", "skills", "abg", "SKILL.md"),
-    join13(home, ".codex", "skills", "abg", "SKILL.md")
-  ];
-  const installedCount = skillDirs.filter((p) => existsSync13(p)).length;
-  checks.push(installedCount === skillDirs.length ? { name: "abg-skill", status: "ok", detail: `installed across ${installedCount}/${skillDirs.length} host directories` } : {
+  const canonicalSkill = join13(home, ".agents", "skills", "abg", "SKILL.md");
+  const claudePluginExists = existsSync13(pluginCacheRoot(home));
+  const legacyDups = [
+    join13(home, ".codex", "skills", "abg"),
+    join13(home, ".gemini", "config", "skills", "abg"),
+    ...claudePluginExists ? [join13(home, ".claude", "skills", "abg")] : []
+  ].filter((p) => existsSync13(p));
+  const skillOk = existsSync13(canonicalSkill) && legacyDups.length === 0;
+  checks.push(skillOk ? {
+    name: "abg-skill",
+    status: "ok",
+    detail: claudePluginExists ? "canonical ~/.agents/skills/abg installed (Claude uses native plugin)" : "canonical ~/.agents/skills/abg installed"
+  } : {
     name: "abg-skill",
     status: "warn",
-    detail: `installed in ${installedCount}/${skillDirs.length} directories`,
-    hint: `\u8FD0\u884C \`${cli} skill install\` \u540C\u6B65\u5168\u90E8\u5BBF\u4E3B\u6280\u80FD\u4E0E Hook`
+    detail: !existsSync13(canonicalSkill) ? "missing ~/.agents/skills/abg/SKILL.md" : `found duplicate skill copies: ${legacyDups.join(", ")}`,
+    hint: `\u8FD0\u884C \`${cli} skill install\` \u540C\u6B65\u6280\u80FD\u5E76\u6E05\u7406\u91CD\u590D\u76EE\u5F55`
   });
   const codexHooks = join13(home, ".codex", "hooks.json");
   let codexHookOk = false;
@@ -6784,6 +6790,24 @@ var init_p2p_room_node = __esm(() => {
         }
       }
     }
+    resolveLocalUiUrl() {
+      if (this.opts.portRouter && this.opts.portRouter.port > 0) {
+        return `http://127.0.0.1:${this.opts.portRouter.port}/ui`;
+      }
+      if (this.externalProxyRegistered && this.advertisedLoopbackUrl) {
+        try {
+          const parsed = new URL(this.advertisedLoopbackUrl);
+          if (parsed.port)
+            return `http://127.0.0.1:${parsed.port}/ui`;
+        } catch {}
+      }
+      const envPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10);
+      const port = Number.isFinite(envPort) && envPort > 0 ? envPort : DEFAULT_P2P_GATEWAY_PORT;
+      if (this.opts.useExternalGatewayProxy) {
+        return `http://127.0.0.1:${port}/ui`;
+      }
+      return;
+    }
     async bindTransport(params) {
       if (this.opts.portRouter) {
         const router = this.opts.portRouter;
@@ -7151,6 +7175,7 @@ var init_p2p_room_node = __esm(() => {
         }
         this.drainPendingMeshDials();
         const policySnap = this.policy.snapshot();
+        const uiUrl = this.resolveLocalUiUrl();
         return {
           roomId,
           peerId: this.selfPeer.peerId,
@@ -7162,6 +7187,7 @@ var init_p2p_room_node = __esm(() => {
           discoveredLocal: explicitPeers.length === 0,
           alreadyInRoom: true,
           endpoints: [...this.selfPeer.endpoints],
+          ...uiUrl ? { uiUrl } : {},
           peers: this.listKnownPeers(),
           inviteCommand: formatInviteCommand({ roomId, endpoints: this.selfPeer.endpoints, key: this.roomKey }),
           policy: {
@@ -7355,6 +7381,7 @@ var init_p2p_room_node = __esm(() => {
       const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
       this.emit("roomJoined", { roomId, peerId, locked, created: !joiningExisting });
       const policySnap = this.policy.snapshot();
+      const uiUrl = this.resolveLocalUiUrl();
       return {
         roomId,
         peerId,
@@ -7365,6 +7392,7 @@ var init_p2p_room_node = __esm(() => {
         created: !joiningExisting,
         discoveredLocal,
         endpoints,
+        ...uiUrl ? { uiUrl } : {},
         peers,
         inviteCommand,
         policy: {
@@ -19035,6 +19063,9 @@ async function executeJoinSubcommand(params) {
   const how = r.alreadyInRoom ? "\u5DF2\u5728\u5F53\u524D\u623F\u95F4\u5185\uFF08\u4FDD\u6301\u539F\u8282\u70B9\u8EAB\u4EFD\u3001\u7F16\u53F7\u4E0E\u72B6\u6001\u8FDE\u7EED\uFF0C\u672A\u9000\u623F\u91CD\u8FDB\uFF09" : r.created ? "\u5DF2\u58F0\u660E\u5E76\u521B\u5EFA\u623F\u95F4\uFF08\u7B49\u5F85\u5176\u4ED6\u4EBA\u52A0\u5165\uFF09" : r.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
   console.log(`\u2705 ${how}\uFF1A\u300C${r.roomId}\u300D`);
   console.log(`\u672C\u4F1A\u8BDD\uFF1A${r.displayName} (${r.peerId})${r.role ? ` \xB7 \u804C\u8D23\uFF1A${r.role}` : ""}`);
+  if (r.uiUrl) {
+    console.log(`\uD83D\uDDFA\uFE0F \u672C\u673A\u5927\u5C4F\uFF1A${r.uiUrl}`);
+  }
   const modeSummary = r.policy?.summary ?? "observe\uFF08\u9ED8\u8BA4\u5B9E\u65F6\u63A8\u9001\u8BA9\u4F60\u770B\u89C1\u6765\u4FE1\uFF0C\u4F46\u7EDD\u4E0D\u81EA\u52A8\u5E72\u6D3B\uFF1B\u53EF\u5207 silent / mention / watch <id>\uFF0C\u6388\u6743\u5E72\u6D3B\u7528 abg p2p-grant\uFF09";
   console.log(`\u5F53\u524D\u6A21\u5F0F\uFF1A${modeSummary}`);
   if (!params.sessionFlag) {

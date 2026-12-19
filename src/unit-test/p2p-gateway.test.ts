@@ -1463,15 +1463,32 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(zhMentionOut.hookSpecificOutput?.additionalContext).toContain("mode=wake");
   });
 
-  test("skill installer idempotently registers Codex hook and POSIX claude shell wrapper without duplicating", async () => {
+  test("skill installer idempotently registers Codex hook and POSIX claude shell wrapper, installs canonical ~/.agents/skills/abg, and cleans legacy duplicates", async () => {
     const fakeHome = mkTemp("abg-install-home-");
-    const { writeFileSync: wf, readFileSync: rf } = await import("node:fs");
+    const { writeFileSync: wf, readFileSync: rf, mkdirSync: md } = await import("node:fs");
     wf(join(fakeHome, ".zshrc"), "# existing zshrc\nexport FOO=1\n");
+    // Pre-seed legacy duplicate skill directories & old ~/.codex hook path
+    md(join(fakeHome, ".codex", "skills", "abg"), { recursive: true });
+    wf(join(fakeHome, ".codex", "skills", "abg", "SKILL.md"), "legacy");
+    md(join(fakeHome, ".gemini", "config", "skills", "abg"), { recursive: true });
+    wf(join(fakeHome, ".gemini", "config", "skills", "abg", "SKILL.md"), "legacy");
+    wf(
+      join(fakeHome, ".codex", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            { hooks: [{ type: "command", command: `node "${join(fakeHome, ".codex", "skills", "abg", "scripts", "codex-abg-hook.mjs")}"` }] },
+          ],
+        },
+      }),
+    );
+
     const installerPath = join(process.cwd(), "skills", "abg", "scripts", "install.mjs");
     const { installAbgSkill } = (await import(installerPath)) as {
       installAbgSkill: (opts?: Record<string, unknown>) => string[];
     };
 
+    // 1. Without Claude plugin installed: keeps canonical ~/.agents/skills/abg AND fallback ~/.claude/skills/abg, removes ~/.codex and ~/.gemini duplicates
     installAbgSkill({ home: fakeHome, srcRoot: join(process.cwd(), "skills", "abg") });
     installAbgSkill({ home: fakeHome, srcRoot: join(process.cwd(), "skills", "abg") });
 
@@ -1480,9 +1497,26 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(zshrc.match(/# >>> agentbridge claude channel >>>/g)?.length).toBe(1);
     expect(zshrc).toContain("AGENTBRIDGE_CLAUDE_CHANNEL=1 AGENTBRIDGE_P2P_ONLY=1");
 
+    expect(existsSync(join(fakeHome, ".agents", "skills", "abg", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "abg", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".codex", "skills", "abg"))).toBe(false);
+    expect(existsSync(join(fakeHome, ".gemini", "config", "skills", "abg"))).toBe(false);
+
     const hooks = JSON.parse(rf(join(fakeHome, ".codex", "hooks.json"), "utf-8"));
     expect(hooks.hooks.UserPromptSubmit.length).toBe(1);
-    expect(hooks.hooks.UserPromptSubmit[0].hooks[0].command).toContain("codex-abg-hook.mjs");
+    expect(hooks.hooks.UserPromptSubmit[0].hooks[0].command).toBe(
+      `node "${join(fakeHome, ".agents", "skills", "abg", "scripts", "codex-abg-hook.mjs")}"`,
+    );
+
+    // 2. Once Claude plugin IS installed: removes duplicate ~/.claude/skills/abg so Claude only shows `/agentbridge:abg`
+    md(join(fakeHome, ".claude", "plugins"), { recursive: true });
+    wf(
+      join(fakeHome, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "agentbridge@agentbridge": [{ version: "0.2.0-alpha.8" }] } }),
+    );
+    installAbgSkill({ home: fakeHome, srcRoot: join(process.cwd(), "skills", "abg") });
+    expect(existsSync(join(fakeHome, ".agents", "skills", "abg", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "abg"))).toBe(false);
   });
 
   test("bounded deque inbox supports default top-1 pull, bottom-N pull, peek, remaining count, max-size overflow eviction, full timestamp, and observe [peers]", async () => {
@@ -4842,6 +4876,7 @@ describe("Restart persistence with exact authorization restoration", () => {
       { agentType: "codex" },
     );
     expect(jHost.ok).toBe(true);
+    expect((jHost.data as any).uiUrl).toBe(`http://127.0.0.1:${lanPort}/ui`);
 
     // Subscribe to /ui/events SSE before new peers join, leave, and get kicked
     const sseAbort = new AbortController();

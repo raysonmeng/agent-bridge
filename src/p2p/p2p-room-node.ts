@@ -175,6 +175,8 @@ export interface JoinRoomResult {
   /** True when the session was already active in this exact room and kept its identity/state idempotently. */
   alreadyInRoom?: boolean;
   endpoints: string[];
+  /** Localhost-only AgentBridge World visualizer URL for this gateway (e.g. http://127.0.0.1:18765/ui). */
+  uiUrl?: string;
   peers: PeerInfo[];
   inviteCommand: string;
   policy: {
@@ -1132,6 +1134,30 @@ export class P2PRoomNode extends EventEmitter {
    *     and exposes `ws://<LAN-IP>:<gatewayPort>/r/<roomId>/<peerId>` via the machine gateway.
    *  3. Standalone listener (unit tests / explicit `port` override): binds `bindHost:port`.
    */
+  /**
+   * Resolve the localhost-only AgentBridge World visualizer URL (`http://127.0.0.1:<port>/ui`)
+   * served by the single-port P2P gateway when bound via `portRouter` or external gateway proxy.
+   */
+  private resolveLocalUiUrl(): string | undefined {
+    if (this.opts.portRouter && this.opts.portRouter.port > 0) {
+      return `http://127.0.0.1:${this.opts.portRouter.port}/ui`;
+    }
+    if (this.externalProxyRegistered && this.advertisedLoopbackUrl) {
+      try {
+        const parsed = new URL(this.advertisedLoopbackUrl);
+        if (parsed.port) return `http://127.0.0.1:${parsed.port}/ui`;
+      } catch {
+        /* ignore */
+      }
+    }
+    const envPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10);
+    const port = Number.isFinite(envPort) && envPort > 0 ? envPort : DEFAULT_P2P_GATEWAY_PORT;
+    if (this.opts.useExternalGatewayProxy) {
+      return `http://127.0.0.1:${port}/ui`;
+    }
+    return undefined;
+  }
+
   private async bindTransport(params: {
     roomId: string;
     peerId: string;
@@ -1568,6 +1594,7 @@ export class P2PRoomNode extends EventEmitter {
       this.drainPendingMeshDials();
 
       const policySnap = this.policy.snapshot();
+      const uiUrl = this.resolveLocalUiUrl();
       return {
         roomId,
         peerId: this.selfPeer.peerId,
@@ -1579,6 +1606,7 @@ export class P2PRoomNode extends EventEmitter {
         discoveredLocal: explicitPeers.length === 0,
         alreadyInRoom: true,
         endpoints: [...this.selfPeer.endpoints],
+        ...(uiUrl ? { uiUrl } : {}),
         peers: this.listKnownPeers(),
         inviteCommand: formatInviteCommand({ roomId, endpoints: this.selfPeer.endpoints, key: this.roomKey }),
         policy: {
@@ -1814,6 +1842,7 @@ export class P2PRoomNode extends EventEmitter {
 
     this.emit("roomJoined", { roomId, peerId, locked, created: !joiningExisting });
     const policySnap = this.policy.snapshot();
+    const uiUrl = this.resolveLocalUiUrl();
     return {
       roomId,
       peerId,
@@ -1824,6 +1853,7 @@ export class P2PRoomNode extends EventEmitter {
       created: !joiningExisting,
       discoveredLocal,
       endpoints,
+      ...(uiUrl ? { uiUrl } : {}),
       peers,
       inviteCommand,
       policy: {

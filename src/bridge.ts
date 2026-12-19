@@ -524,6 +524,7 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
       `授权模式：${res.policy.summary}`,
       ...peerLines,
       `节点地址：${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
+      ...(res.uiUrl ? [`🗺️ 本机大屏：${res.uiUrl}`] : []),
       ...(res.locked && res.key ? [`加入密钥：${res.key}`] : []),
       "",
       "🎟️ 邀请命令（发给其他人粘贴即可加入）：",

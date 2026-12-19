@@ -15459,6 +15459,7 @@ class ClaudeAdapter extends EventEmitter {
         `\u6388\u6743\u6A21\u5F0F\uFF1A${res.policy.summary}`,
         ...peerLines,
         `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
+        ...res.uiUrl ? [`\uD83D\uDDFA\uFE0F \u672C\u673A\u5927\u5C4F\uFF1A${res.uiUrl}`] : [],
         ...res.locked && res.key ? [`\u52A0\u5165\u5BC6\u94A5\uFF1A${res.key}`] : [],
         "",
         "\uD83C\uDF9F\uFE0F \u9080\u8BF7\u547D\u4EE4\uFF08\u53D1\u7ED9\u5176\u4ED6\u4EBA\u7C98\u8D34\u5373\u53EF\u52A0\u5165\uFF09\uFF1A",
@@ -15780,11 +15781,11 @@ function defineNumber(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 var BUILD_INFO = Object.freeze({
-  version: defineString("0.2.0-alpha.7", "0.0.0-source"),
-  commit: defineString("6fb43a4", "source"),
+  version: defineString("0.2.0-alpha.8", "0.0.0-source"),
+  commit: defineString("cb0039a", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("4592fb8ba60b", "source")
+  codeHash: defineString("ff68f19121f3", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -18227,6 +18228,24 @@ class P2PRoomNode extends EventEmitter2 {
       }
     }
   }
+  resolveLocalUiUrl() {
+    if (this.opts.portRouter && this.opts.portRouter.port > 0) {
+      return `http://127.0.0.1:${this.opts.portRouter.port}/ui`;
+    }
+    if (this.externalProxyRegistered && this.advertisedLoopbackUrl) {
+      try {
+        const parsed = new URL(this.advertisedLoopbackUrl);
+        if (parsed.port)
+          return `http://127.0.0.1:${parsed.port}/ui`;
+      } catch {}
+    }
+    const envPort = Number.parseInt(process.env.AGENTBRIDGE_P2P_PORT ?? String(DEFAULT_P2P_GATEWAY_PORT), 10);
+    const port = Number.isFinite(envPort) && envPort > 0 ? envPort : DEFAULT_P2P_GATEWAY_PORT;
+    if (this.opts.useExternalGatewayProxy) {
+      return `http://127.0.0.1:${port}/ui`;
+    }
+    return;
+  }
   async bindTransport(params) {
     if (this.opts.portRouter) {
       const router = this.opts.portRouter;
@@ -18594,6 +18613,7 @@ class P2PRoomNode extends EventEmitter2 {
       }
       this.drainPendingMeshDials();
       const policySnap = this.policy.snapshot();
+      const uiUrl = this.resolveLocalUiUrl();
       return {
         roomId,
         peerId: this.selfPeer.peerId,
@@ -18605,6 +18625,7 @@ class P2PRoomNode extends EventEmitter2 {
         discoveredLocal: explicitPeers.length === 0,
         alreadyInRoom: true,
         endpoints: [...this.selfPeer.endpoints],
+        ...uiUrl ? { uiUrl } : {},
         peers: this.listKnownPeers(),
         inviteCommand: formatInviteCommand({ roomId, endpoints: this.selfPeer.endpoints, key: this.roomKey }),
         policy: {
@@ -18798,6 +18819,7 @@ class P2PRoomNode extends EventEmitter2 {
     const inviteCommand = formatInviteCommand({ roomId, endpoints, key });
     this.emit("roomJoined", { roomId, peerId, locked, created: !joiningExisting });
     const policySnap = this.policy.snapshot();
+    const uiUrl = this.resolveLocalUiUrl();
     return {
       roomId,
       peerId,
@@ -18808,6 +18830,7 @@ class P2PRoomNode extends EventEmitter2 {
       created: !joiningExisting,
       discoveredLocal,
       endpoints,
+      ...uiUrl ? { uiUrl } : {},
       peers,
       inviteCommand,
       policy: {
@@ -21534,6 +21557,7 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
       `\u6388\u6743\u6A21\u5F0F\uFF1A${res.policy.summary}`,
       ...peerLines,
       `\u8282\u70B9\u5730\u5740\uFF1A${(lanUrls.length > 0 ? lanUrls : res.endpoints).join(", ")}`,
+      ...res.uiUrl ? [`\uD83D\uDDFA\uFE0F \u672C\u673A\u5927\u5C4F\uFF1A${res.uiUrl}`] : [],
       ...res.locked && res.key ? [`\u52A0\u5165\u5BC6\u94A5\uFF1A${res.key}`] : [],
       "",
       "\uD83C\uDF9F\uFE0F \u9080\u8BF7\u547D\u4EE4\uFF08\u53D1\u7ED9\u5176\u4ED6\u4EBA\u7C98\u8D34\u5373\u53EF\u52A0\u5165\uFF09\uFF1A",
