@@ -4255,6 +4255,10 @@ describe("Restart persistence with exact authorization restoration", () => {
     const html = await htmlRes.text();
     expect(html).toContain("AgentBridge World");
     expect(html).toContain("/ui/events");
+    // Regression guard: ensure the inline <script> inside `/ui` HTML always parses cleanly with zero JS syntax errors!
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch?.[1]).toBeTruthy();
+    expect(() => new Function(scriptMatch![1]!)).not.toThrow();
 
     // 3. Join three sessions (AGY GUI, Codex CLI, Codex Desktop GUI) -> verify `surface`, `/ui/state`, `/ui/events`, and `/gateway/ui-throw`!
     const jA = await gwControl(gw, "agy:ui-a", { action: "join", options: { room: "ui-vis-room", public: true, name: "LeadA" } }, { agentType: "agy" });
@@ -4753,6 +4757,37 @@ describe("Restart persistence with exact authorization restoration", () => {
     const cGui = inspectCodexRolloutState(fCodexGui, Date.now() + 5_000);
     expect(cGui?.state).toBe("busy");
     expect(cGui?.lastToolName).toBe("CommandExecution");
+
+    // 6. Codex internal subagent & Guardian review threads MUST be filtered out of solo courtyard
+    const { isCodexSubagentThreadRow } = await import("../p2p/ui-state");
+    expect(
+      isCodexSubagentThreadRow({
+        source: '{"subagent":{"thread_spawn":{"parent_thread_id":"01a2","depth":1,"agent_path":"/root/build_backend"}}}',
+        agent_path: "/root/build_backend",
+        title: "",
+      }),
+    ).toBe(true);
+    expect(
+      isCodexSubagentThreadRow({
+        source: '{"subagent":{"other":"guardian"}}',
+        agent_path: null,
+        title: "Guardian review",
+      }),
+    ).toBe(true);
+    expect(
+      isCodexSubagentThreadRow({
+        source: "vscode",
+        agent_path: null,
+        title: "正常用户会话",
+      }),
+    ).toBe(false);
+    expect(
+      isCodexSubagentThreadRow({
+        source: "cli",
+        agent_path: null,
+        title: "",
+      }),
+    ).toBe(false);
   });
 
   test("POST /ui/action move_to_room joins busy solo AGY & Codex sessions in background and queues async UI notice without interrupting them", async () => {
@@ -4957,5 +4992,360 @@ describe("Restart persistence with exact authorization restoration", () => {
     expect(presenceEvents.some((e) => e.kind === "leave" && e.peerId === leaverPeerId)).toBe(true);
     expect(presenceEvents.some((e) => e.kind === "kicked" && e.peerId === kickedPeerId)).toBe(true);
     expect(presenceEvents.some((e) => e.kind === "kicked" && e.peerId === leaverPeerId)).toBe(false);
+  });
+
+  test("monotonic room join numbering: never reuses vacated numbers after leave/kick, continues across gateway restart, resets only after full room teardown, deduplicates same-session rejoins, skips Claude background subprocess auto-join, and kicks dead proxy sockets even when same-window process lives", async () => {
+    const runtimeRoot = mkTemp("abg-mono-rt-");
+    const snapshotDir = mkTemp("abg-mono-snap-");
+    const indexDir = mkTemp("abg-mono-idx-");
+
+    // 1. Background Claude subprocess detection guard (blocks daemon/pty-host/subagent helpers,
+    //    while allowing claimed `bg-spare` which is a genuine live interactive session deduplicated by `sessionKey`!)
+    const { isClaudeBackgroundSubprocessCommand } = await import("../p2p/session-naming");
+    expect(
+      isClaudeBackgroundSubprocessCommand(
+        "claude bg-spare --bg-spare /tmp/cc-daemon-501/95be5075/spare/8bef241e.claim.sock",
+      ),
+    ).toBe(false);
+    expect(
+      isClaudeBackgroundSubprocessCommand(
+        "claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/95be5075/spare/8bef241e.pty.sock 200 50",
+      ),
+    ).toBe(true);
+    expect(
+      isClaudeBackgroundSubprocessCommand(
+        "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe daemon run --origin transient",
+      ),
+    ).toBe(true);
+    expect(
+      isClaudeBackgroundSubprocessCommand(
+        "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe --session-id b867 --agent claude --inherit-permission-mode auto",
+      ),
+    ).toBe(true);
+    expect(
+      isClaudeBackgroundSubprocessCommand(
+        "/opt/homebrew/bin/claude --channels plugin:agentbridge@agentbridge --permission-mode auto --model opus",
+      ),
+    ).toBe(false);
+
+    // 2. Monotonic numbering: A (#01) creates, B (#02) joins, C (#03) joins -> B & C leave -> D MUST get #04 (NOT #02!)
+    const gw1 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw1);
+    const { lanPort } = await gw1.start();
+
+    const jA = await gwControl(
+      gw1,
+      "cli:mono-a",
+      { action: "join", options: { room: "mono-room", public: true, name: "Alice" } },
+      { agentType: "cli" },
+    );
+    const jB = await gwControl(
+      gw1,
+      "cli:mono-b",
+      { action: "join", options: { room: "mono-room", name: "Owen" } },
+      { agentType: "agy" },
+    );
+    const jC = await gwControl(
+      gw1,
+      "cli:mono-c",
+      { action: "join", options: { room: "mono-room", name: "Nora" } },
+      { agentType: "cli" },
+    );
+    expect(jA.ok && jB.ok && jC.ok).toBe(true);
+    expect((jA.data as any).joinNumber).toBe(1);
+    expect((jA.data as any).joinTag).toBe("#01");
+    expect((jB.data as any).joinNumber).toBe(2);
+    expect((jB.data as any).joinTag).toBe("#02");
+    expect((jC.data as any).joinNumber).toBe(3);
+    expect((jC.data as any).joinTag).toBe("#03");
+
+    // Wait for mesh convergence so A observes #02 and #03
+    await waitFor(async () => {
+      const who = ((await gwControl(gw1, "cli:mono-a", { action: "who" })).data as any)?.peers ?? [];
+      return who.some((p: any) => p.joinNumber === 3);
+    });
+
+    // B (#02) and C (#03) leave -> only A (#01) remains online!
+    expect((await gwControl(gw1, "cli:mono-b", { action: "leave" })).ok).toBe(true);
+    expect((await gwControl(gw1, "cli:mono-c", { action: "leave" })).ok).toBe(true);
+    await waitFor(async () => (((await gwControl(gw1, "cli:mono-a", { action: "who" })).data as any)?.peers?.length ?? 0) === 1);
+
+    // D joins -> MUST receive #04 (never reusing #02 or #03!)
+    const jD = await gwControl(
+      gw1,
+      "cli:mono-d",
+      { action: "join", options: { room: "mono-room", name: "Vanessa" } },
+      { agentType: "codex" },
+    );
+    expect(jD.ok).toBe(true);
+    expect((jD.data as any).joinNumber).toBe(4);
+    expect((jD.data as any).joinTag).toBe("#04");
+    expect((jD.data as any).displayName).toBe("#04 Vanessa");
+
+    // 3. Same-session rename + rejoin keeps original #04 and leaves ONLY ONE entry in `who`
+    const jDRenamed = await gwControl(
+      gw1,
+      "cli:mono-d",
+      { action: "join", options: { room: "mono-room", name: "Maya", role: "PM" } },
+      { agentType: "codex" },
+    );
+    expect(jDRenamed.ok).toBe(true);
+    expect((jDRenamed.data as any).alreadyInRoom).toBe(true);
+    expect((jDRenamed.data as any).joinNumber).toBe(4);
+    expect((jDRenamed.data as any).displayName).toBe("#04 Maya");
+    await waitFor(async () => {
+      const peers = ((await gwControl(gw1, "cli:mono-a", { action: "who" })).data as any)?.peers ?? [];
+      return peers.length === 2 && peers.some((p: any) => p.displayName === "#04 Maya");
+    });
+    const whoAfterRename = ((await gwControl(gw1, "cli:mono-a", { action: "who" })).data as any).peers as any[];
+    expect(whoAfterRename.length).toBe(2);
+    expect(whoAfterRename.filter((p) => p.displayName.includes("Maya")).length).toBe(1);
+
+    // D leaves before gateway restart so high-water (#04) MUST survive restart even when only A (#01) restores!
+    expect((await gwControl(gw1, "cli:mono-d", { action: "leave" })).ok).toBe(true);
+    await waitFor(async () => (((await gwControl(gw1, "cli:mono-a", { action: "who" })).data as any)?.peers?.length ?? 0) === 1);
+
+    // 4. Gateway restart: only A (#01) restores, then E joins -> E MUST get #05 (continuity across restart!)
+    await gw1.shutdown("mono_restart_test");
+    gateways.pop();
+
+    const gw2 = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      log: () => {},
+    });
+    gateways.push(gw2);
+    await gw2.start();
+
+    const jE = await gwControl(
+      gw2,
+      "cli:mono-e",
+      { action: "join", options: { room: "mono-room", name: "Claire" } },
+      { agentType: "agy" },
+    );
+    expect(jE.ok).toBe(true);
+    expect((jE.data as any).joinNumber).toBe(5);
+    expect((jE.data as any).joinTag).toBe("#05");
+
+    // 5. External proxy same-session dedup & dead-socket kick liveness:
+    //    Register an external proxy route for sessionKey `claude:win-1` with a dead loopback port
+    //    while `ownerPid: process.pid` (same live process) stays alive.
+    //    a) First verify normal `/abg kick` succeeds WITHOUT `--force` because the dead loopback socket is NOT open!
+    const deadLoopback = "ws://127.0.0.1:1";
+    const regStale = await fetch(`http://127.0.0.1:${gw2.controlPort}/gateway/proxy/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-Gateway-Secret": gw2.secret },
+      body: JSON.stringify({
+        roomId: "mono-room",
+        peerId: "claude-maya-stale",
+        locked: false,
+        loopbackUrl: deadLoopback,
+        ownerPid: process.pid,
+        agentType: "claude",
+        sessionKey: "claude:win-1",
+      }),
+    });
+    expect(regStale.status).toBe(200);
+    // Inject the stale peer into A's knownPeers (simulating an orphaned ghost from the same live Claude PID)
+    const sessA = (gw2 as any).sessions.get("cli:mono-a");
+    (sessA.node as any).knownPeers.set("claude-maya-stale", {
+      peerId: "claude-maya-stale",
+      displayName: "#06 Maya",
+      agentType: "claude",
+      endpoints: [`ws://127.0.0.1:${lanPort}/r/mono-room/claude-maya-stale`],
+      seq: 1,
+      joinNumber: 6,
+      windowOpen: true,
+    });
+    // Kick WITHOUT `--force` MUST succeed because its own link/socket is dead (even though ownerPid === process.pid is alive!)
+    const kickDeadProxy = await gwControl(gw2, "cli:mono-a", {
+      action: "kick",
+      peerId: "claude-maya-stale",
+      reason: "清理失效旧连接",
+    });
+    expect(kickDeadProxy.ok).toBe(true);
+    expect((kickDeadProxy.data as any).action).toBe("local_kicked");
+    expect((gw2 as any).proxyRoutes.has("mono-room\0claude-maya-stale")).toBe(false);
+
+    //    b) Register two proxy routes for the SAME `sessionKey` (`claude:win-2`) -> second MUST retire first immediately!
+    const reg1 = await fetch(`http://127.0.0.1:${gw2.controlPort}/gateway/proxy/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-Gateway-Secret": gw2.secret },
+      body: JSON.stringify({
+        roomId: "mono-room",
+        peerId: "claude-old-peer",
+        locked: false,
+        loopbackUrl: "ws://127.0.0.1:1",
+        ownerPid: process.pid,
+        agentType: "claude",
+        sessionKey: "claude:win-2",
+      }),
+    });
+    expect(reg1.status).toBe(200);
+    const reg2 = await fetch(`http://127.0.0.1:${gw2.controlPort}/gateway/proxy/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-Gateway-Secret": gw2.secret },
+      body: JSON.stringify({
+        roomId: "mono-room",
+        peerId: "claude-new-peer",
+        locked: false,
+        loopbackUrl: "ws://127.0.0.1:2",
+        ownerPid: process.pid,
+        agentType: "claude",
+        sessionKey: "claude:win-2",
+      }),
+    });
+    expect(reg2.status).toBe(200);
+    expect((gw2 as any).proxyRoutes.has("mono-room\0claude-old-peer")).toBe(false);
+    expect((gw2 as any).proxyRoutes.has("mono-room\0claude-new-peer")).toBe(true);
+    // Clean up test proxy route
+    await fetch(`http://127.0.0.1:${gw2.controlPort}/gateway/proxy/unregister`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-Gateway-Secret": gw2.secret },
+      body: JSON.stringify({ roomId: "mono-room", peerId: "claude-new-peer" }),
+    });
+
+    // 6. Full room destruction & recreation: ALL peers leave -> brand-new room starts back at #01!
+    expect((await gwControl(gw2, "cli:mono-a", { action: "leave" })).ok).toBe(true);
+    expect((await gwControl(gw2, "cli:mono-e", { action: "leave" })).ok).toBe(true);
+    const jFresh = await gwControl(
+      gw2,
+      "cli:mono-fresh",
+      { action: "join", options: { room: "mono-room", public: true, name: "Fresh" } },
+      { agentType: "cli" },
+    );
+    expect(jFresh.ok).toBe(true);
+    expect((jFresh.data as any).created).toBe(true);
+    expect((jFresh.data as any).joinNumber).toBe(1);
+    expect((jFresh.data as any).joinTag).toBe("#01");
+  });
+
+  test("Codex GUI smart queue holds room messages in gateway while busy, coalesces into 1 turn on idle, surfaces UI backlogCount, and yields on human turn_aborted", async () => {
+    const { inspectCodexRolloutState } = await import("../p2p/ui-state");
+    const tmp = mkTemp("abg-codex-smartq-");
+    const abortFile = join(tmp, "aborted.jsonl");
+    writeFileSync(
+      abortFile,
+      [
+        JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", name: "exec" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "turn_aborted" } }),
+      ].join("\n") + "\n",
+    );
+    const parsedAbort = inspectCodexRolloutState(abortFile);
+    expect(parsedAbort?.state).toBe("idle");
+    expect(parsedAbort?.lastTermination).toBe("turn_aborted");
+
+    const runtimeRoot = mkTemp("abg-smartq-rt-");
+    const snapshotDir = mkTemp("abg-smartq-snap-");
+    const indexDir = mkTemp("abg-smartq-idx-");
+    const tid = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+
+    const deliveries: Array<{ threadId: string; text: string; ts: number }> = [];
+    let currentProbe: {
+      state: "busy" | "idle";
+      summary?: string;
+      updatedAt?: number;
+      lastTermination?: "task_complete" | "turn_aborted";
+    } = { state: "busy", summary: "调用 CommandExecution", updatedAt: Date.now() };
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: false,
+      awaitRestoreOnStart: true,
+      codexQueueSender: async ({ threadId, text }) => {
+        deliveries.push({ threadId, text, ts: Date.now() });
+      },
+      codexActivityProber: (id) => (id === tid ? currentProbe : null),
+      codexQueueTimings: {
+        busyRecheckMs: 40,
+        postTurnGraceMs: 60,
+        humanAbortCooldownMs: 320,
+        singleInflightCooldownMs: 50,
+      },
+      log: () => {},
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    const jHost = await gwControl(
+      gw,
+      "cli:smartq-host",
+      { action: "join", options: { room: "smartq-room", public: true, name: "Host" } },
+      { agentType: "cli" },
+    );
+    const jCodex = await gwControl(
+      gw,
+      `codex-desktop:${tid}`,
+      { action: "join", options: { room: "smartq-room", name: "CodexGui" } },
+      { agentType: "codex", codexQueueContext: { threadId: tid, desktop: true } as any },
+    );
+    expect(jHost.ok && jCodex.ok).toBe(true);
+    const codexPeerId = (jCodex.data as any).peerId as string;
+
+    await waitFor(async () => (((await gwControl(gw, "cli:smartq-host", { action: "who" })).data as any)?.peers?.length ?? 0) === 2);
+
+    // 1. While Codex GUI is BUSY, send 3 separate room messages -> ZERO writes to `codex queue`!
+    //    All 3 stay buffered in gateway and show up in UI snapshot `backlogCount`.
+    for (const msg of ["先改方案 A", "改主意了，换成方案 B", "顺便补一下单测"]) {
+      const s = await gwControl(gw, "cli:smartq-host", {
+        action: "say",
+        text: msg,
+        mentions: [codexPeerId],
+      });
+      expect(s.ok).toBe(true);
+    }
+    await new Promise((r) => setTimeout(r, 260));
+    expect(deliveries.length).toBe(0);
+
+    const busySnap = await gw.buildUiWorldSnapshot(false);
+    const busyPeer = busySnap.rooms.find((r) => r.roomId === "smartq-room")?.peers.find((p) => p.peerId === codexPeerId);
+    expect(busyPeer?.backlogCount).toBe(3);
+
+    // 2. Codex finishes its turn (`task_complete`) -> gateway flushes ALL 3 coalesced into ONE single turn!
+    currentProbe = { state: "idle", updatedAt: Date.now(), lastTermination: "task_complete" };
+    await waitFor(() => deliveries.length === 1, 2000);
+    expect(deliveries.length).toBe(1);
+    expect(deliveries[0]!.text).toContain("聚合的 3 条房间消息");
+    expect(deliveries[0]!.text).toContain("先改方案 A");
+    expect(deliveries[0]!.text).toContain("改主意了，换成方案 B");
+    expect(deliveries[0]!.text).toContain("顺便补一下单测");
+
+    // 3. Human hits Stop (`turn_aborted`) in Codex GUI -> incoming room message MUST yield during abort cooldown!
+    const abortTs = Date.now();
+    currentProbe = { state: "idle", updatedAt: abortTs, lastTermination: "turn_aborted" };
+    const sAfterAbort = await gwControl(gw, "cli:smartq-host", {
+      action: "say",
+      text: "停完再看这条",
+      mentions: [codexPeerId],
+    });
+    expect(sAfterAbort.ok).toBe(true);
+
+    // Still held back at 180ms (< 320ms humanAbortCooldownMs) so user can type undisturbed
+    await new Promise((r) => setTimeout(r, 180));
+    expect(deliveries.length).toBe(1);
+
+    // Once cooldown expires without another turn starting, it delivers cleanly!
+    await waitFor(() => deliveries.length === 2, 1500);
+    expect(deliveries[1]!.ts - abortTs).toBeGreaterThanOrEqual(280);
+    expect(deliveries[1]!.text).toContain("停完再看这条");
   });
 });

@@ -27,7 +27,7 @@ export function findLatestCodexThread(cwd: string, codexHome = join(homedir(), "
       db = new Database(join(codexHome, file), { readonly: true });
       const row = db
         .query<{ id: string }, [string]>(
-          "SELECT id FROM threads WHERE cwd = ? AND archived = 0 ORDER BY updated_at DESC LIMIT 1",
+          "SELECT id FROM threads WHERE cwd = ? AND archived = 0 AND (source IS NULL OR source NOT LIKE '%subagent%') ORDER BY updated_at DESC LIMIT 1",
         )
         .get(cwd);
       if (row?.id) return row.id;

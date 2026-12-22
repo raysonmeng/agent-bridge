@@ -26,7 +26,7 @@ import {
 import { consumeHumanJoinPolicyGrant, consumeHumanModeGrant, p2pRuntimeRoot } from "./p2p/mode-grant";
 import { formatInboxItemLine, formatModeSummary, initialPolicyRequiresGrant } from "./p2p/session-policy";
 import { listLiveLocalRooms } from "./p2p/local-index";
-import { resolveSessionDisplayName } from "./p2p/session-naming";
+import { isClaudeBackgroundSubprocessCommand, resolveSessionDisplayName } from "./p2p/session-naming";
 import { parkGatewayMailbox, reclaimGatewayMailbox, reportGatewayUiThrow } from "./p2p/gateway-client";
 import { formatPeerActivityTag } from "./p2p/protocol";
 import { formatRoomHistoryText, readRoomHistory } from "./p2p/room-history";
@@ -79,18 +79,29 @@ function detectClaudeHostInfo(): {
   usedUnapprovedChannelsFlag: boolean;
   hostClaudePid: number | null;
   resumedSessionId: string | null;
+  isBackgroundSubprocess: boolean;
+  hostCommand: string;
 } {
   let hasNativeChannel = process.env.AGENTBRIDGE_CLAUDE_CHANNEL === "1";
   let usedUnapprovedChannelsFlag = false;
   let hostClaudePid: number | null = null;
   let resumedSessionId: string | null = null;
+  let isBackgroundSubprocess = false;
+  let hostCommand = "";
   const managedAllowed = isAgentBridgeChannelManagedAllowed();
   if (process.platform === "win32") {
-    return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
+    return {
+      hasNativeChannel,
+      usedUnapprovedChannelsFlag,
+      hostClaudePid,
+      resumedSessionId,
+      isBackgroundSubprocess,
+      hostCommand,
+    };
   }
   try {
     let pid = process.ppid;
-    for (let depth = 0; depth < 5 && pid > 1; depth++) {
+    for (let depth = 0; depth < 6 && pid > 1; depth++) {
       const out = execFileSync("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 800,
@@ -102,8 +113,12 @@ function detectClaudeHostInfo(): {
       const nextPpid = Number.parseInt(m[1]!, 10);
       const comm = m[2]!.toLowerCase();
       const fullCmd = m[3]!;
-      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
+      if (isClaudeBackgroundSubprocessCommand(fullCmd)) {
+        isBackgroundSubprocess = true;
+      }
+      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\.exe)?(?:\s|$)/i.test(fullCmd))) {
         hostClaudePid = pid;
+        hostCommand = fullCmd;
       }
       if (fullCmd.includes("--dangerously-load-development-channels")) {
         hasNativeChannel = true;
@@ -124,13 +139,21 @@ function detectClaudeHostInfo(): {
   } catch {
     /* ignore */
   }
-  return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
+  return {
+    hasNativeChannel,
+    usedUnapprovedChannelsFlag,
+    hostClaudePid,
+    resumedSessionId,
+    isBackgroundSubprocess,
+    hostCommand,
+  };
 }
 
 const claudeHostInfo = detectClaudeHostInfo();
 const claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
 const claudeUsedUnapprovedChannels = claudeHostInfo.usedUnapprovedChannelsFlag && !claudeHasNativeChannel;
 const hostClaudePid = claudeHostInfo.hostClaudePid;
+const isClaudeBackgroundSubprocess = claudeHostInfo.isBackgroundSubprocess;
 
 let boundClaudeSessionId =
   process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() ||
@@ -190,9 +213,11 @@ if (boundClaudeSessionId) {
   initialRestorePromise = bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 
-// Optional zero-friction auto-join when spawned as a child session (`AGENTBRIDGE_AUTO_JOIN_ROOM`)
+// Optional zero-friction auto-join when spawned as an interactive child session (`AGENTBRIDGE_AUTO_JOIN_ROOM`).
+// CRITICAL: Background Claude daemon / `--bg-spare` / `--bg-pty-host` / `--agent` subagent processes
+// inherit the parent's env vars and MUST NEVER auto-join rooms as phantom duplicate members!
 const autoJoinRoom = process.env.AGENTBRIDGE_AUTO_JOIN_ROOM?.trim() || "";
-if (autoJoinRoom) {
+if (autoJoinRoom && !isClaudeBackgroundSubprocess) {
   const autoJoinName =
     process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() ||
     process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() ||
@@ -221,6 +246,8 @@ if (autoJoinRoom) {
       log(`[P2P] Auto-join room "${autoJoinRoom}" failed: ${String(err)}`);
     }
   })();
+} else if (autoJoinRoom && isClaudeBackgroundSubprocess) {
+  log(`[P2P] Skipping AGENTBRIDGE_AUTO_JOIN_ROOM="${autoJoinRoom}" in background Claude subprocess (hostPid=${hostClaudePid ?? "?"})`);
 }
 
 function applyPendingHumanModeGrant(): void {
@@ -531,7 +558,16 @@ async function handleHookControlAction(body: Record<string, unknown>): Promise<R
       res.inviteCommand,
       `本机其他会话免密直入：/abg join ${res.roomId}`,
     ];
-    return { ok: true, text: lines.join("\n") };
+    return {
+      ok: true,
+      text: lines.join("\n"),
+      roomId: res.roomId,
+      peerId: res.peerId,
+      displayName: res.displayName,
+      ...(typeof res.joinNumber === "number" ? { joinNumber: res.joinNumber } : {}),
+      ...(res.joinTag ? { joinTag: res.joinTag } : {}),
+      ...(res.uiUrl ? { uiUrl: res.uiUrl } : {}),
+    };
   }
   if (action === "kick") {
     const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";

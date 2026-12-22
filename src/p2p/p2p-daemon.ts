@@ -101,7 +101,12 @@ export function readSessionRecord(sessionKey: string, dir = p2pSessionsDir()): P
     return {
       sessionKey: raw.sessionKey,
       agentType:
-        raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli"
+        raw.agentType === "claude" ||
+        raw.agentType === "codex" ||
+        raw.agentType === "agy" ||
+        raw.agentType === "tcoder" ||
+        raw.agentType === "tdesk" ||
+        raw.agentType === "cli"
           ? raw.agentType
           : "cli",
       pid: raw.pid,

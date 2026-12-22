@@ -93,6 +93,8 @@ export interface InboxItem {
   trusted: boolean;
   /** True when untrusted external peer asked a question under default relationship mode (`local-trust`/`trust`). */
   externalAsk?: boolean;
+  /** True for non-chat room presence/mode system notices (`📢[房间动态...]`) pushed over `/stream`. */
+  system?: boolean;
   wokeSession: boolean;
 }
 

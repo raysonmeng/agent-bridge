@@ -832,4 +832,6 @@ export interface GatewayProxyRegistration {
   loopbackUrl: string;
   ownerPid: number;
   agentType: P2PAgentType;
+  /** Optional host session identity (e.g. `claude:<sessionId>`) for deduping same-session rejoins. */
+  sessionKey?: string;
 }

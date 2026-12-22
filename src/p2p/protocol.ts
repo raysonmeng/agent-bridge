@@ -24,7 +24,18 @@ export const CLOSE_CODE_DUPLICATE_CONN = 4010;
 export const CLOSE_CODE_LOCK_MISMATCH = 4403;
 export const CLOSE_CODE_ROOM_MISMATCH = 4404;
 
-export type P2PAgentType = "claude" | "codex" | "agy" | "cli";
+export type P2PAgentType = "claude" | "codex" | "agy" | "tcoder" | "tdesk" | "cli";
+
+export function isP2PAgentType(value: unknown): value is P2PAgentType {
+  return (
+    value === "claude" ||
+    value === "codex" ||
+    value === "agy" ||
+    value === "tcoder" ||
+    value === "tdesk" ||
+    value === "cli"
+  );
+}
 
 export interface PeerActivity {
   /** Current execution state (`busy` = running tools/turn; `idle` = waiting for input). */
@@ -131,6 +142,8 @@ export type P2PFrame =
       type: "welcome";
       roomId: string;
       peers: PeerInfo[];
+      /** Highest monotonic join number ever issued in this room so new joiners never reuse numbers of departed peers. */
+      highestJoinNumber?: number;
     }
   | {
       type: "auth_error";
@@ -149,6 +162,8 @@ export type P2PFrame =
       type: "peer_list";
       roomId: string;
       peers: PeerInfo[];
+      /** Highest monotonic join number ever issued in this room (propagated over gossip so every node stays monotonic). */
+      highestJoinNumber?: number;
     }
   | {
       type: "chat";
@@ -244,7 +259,18 @@ export function defaultDisplayName(agentType: P2PAgentType, customName?: string)
   } catch {
     /* ignore */
   }
-  const tag = agentType === "claude" ? "Claude" : agentType === "codex" ? "Codex" : agentType === "agy" ? "Antigravity" : "ABG";
+  const tag =
+    agentType === "claude"
+      ? "Claude"
+      : agentType === "codex"
+        ? "Codex"
+        : agentType === "agy"
+          ? "Antigravity"
+          : agentType === "tcoder"
+            ? "T-Coder"
+            : agentType === "tdesk"
+              ? "T-Desk"
+              : "ABG";
   return user ? `${user}/${tag}` : tag;
 }
 

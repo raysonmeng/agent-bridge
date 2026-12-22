@@ -354,11 +354,13 @@ export class ClaudeAdapter extends EventEmitter {
         ...(notify && notify.length > 0 ? { notify } : {}),
         ...(args?.leader === true ? { leader: true } : {}),
       });
-      const how = res.created
-        ? "已创建并加入房间（等待他人接入）"
-        : res.discoveredLocal
-          ? "已通过本机唯一房间名自动发现并加入"
-          : "已加入房间";
+      const how = res.alreadyInRoom
+        ? "已在当前房间内（保持原节点身份、编号与状态连续，未退房重进）"
+        : res.created
+          ? "已创建并加入房间（等待他人接入）"
+          : res.discoveredLocal
+            ? "已通过本机唯一房间名自动发现并加入"
+            : "已加入房间";
       const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
       const peerLines =
         res.peers && res.peers.length > 0

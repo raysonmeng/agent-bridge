@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -12,6 +12,8 @@ export type UiClientSurface = "cli" | "gui";
 
 export interface UiPeerSnapshot {
   peerId: string;
+  /** Local hosted sessionKey (e.g. `tdesk:<chatId>`, `tcoder:<threadId>`, `agy:<convId>`) when hosted on this machine. */
+  sessionKey?: string;
   displayName: string;
   agentType: P2PAgentType | string;
   /** Whether this session is running in a desktop GUI app (`gui`) or terminal/headless CLI (`cli`). */
@@ -364,7 +366,13 @@ export function inspectClaudeTranscriptState(
 export function inspectCodexRolloutState(
   rolloutPath: string,
   nowMs = Date.now(),
-): { state: "busy" | "idle"; lastToolName?: string; updatedAt: number } | null {
+): {
+  state: "busy" | "idle";
+  lastToolName?: string;
+  updatedAt: number;
+  /** How the latest turn terminated when `state === "idle"` (`turn_aborted` = user hit Stop/interrupted). */
+  lastTermination?: "task_complete" | "turn_aborted";
+} | null {
   try {
     if (!existsSync(rolloutPath)) return null;
     const st = statSync(rolloutPath);
@@ -398,7 +406,11 @@ export function inspectCodexRolloutState(
         if (sawActiveEvent) {
           return { state: "busy", ...(lastToolName ? { lastToolName } : {}), updatedAt: st.mtimeMs };
         }
-        return { state: "idle", updatedAt: st.mtimeMs };
+        return {
+          state: "idle",
+          updatedAt: st.mtimeMs,
+          lastTermination: pType === "turn_aborted" ? "turn_aborted" : "task_complete",
+        };
       }
       if (
         ev.type === "response_item" &&
@@ -562,6 +574,8 @@ async function scanLocalClaudeBridges(
 
   const solos: UiSoloSession[] = [];
   const roomEnrichments: ClaudeBridgeRoomEnrichment[] = [];
+  const activeInRoomSessionIds = new Set<string>();
+  const pendingSoloCandidates: Array<{ raw: BridgeMeta; sessionId?: string }> = [];
 
   await Promise.all(
     entries.map(async (raw) => {
@@ -593,6 +607,7 @@ async function scanLocalClaudeBridges(
               if (typeof data.sessionId === "string" && data.sessionId) sessionId = data.sessionId;
               if (data.roomId) {
                 inRoom = true;
+                if (sessionId) activeInRoomSessionIds.add(sessionId);
                 const allowFallback = !raw.cwd || (cwdCounts.get(raw.cwd) ?? 0) <= 1;
                 const selfAct = probeClaudeActivity({
                   cwd: raw.cwd,
@@ -653,48 +668,91 @@ async function scanLocalClaudeBridges(
           }
         }
         if (inRoom || (peerId && activeRoomPeerIds.has(peerId))) return;
-        const proj = raw.cwd ? basename(raw.cwd) : `pid-${raw.claudePid ?? raw.file}`;
-        const allowFallback = !raw.cwd || (cwdCounts.get(raw.cwd) ?? 0) <= 1;
-        const probed = probeClaudeActivity({
-          cwd: raw.cwd,
-          sessionId,
-          claudePid: raw.claudePid,
-          allowCwdFallback: allowFallback,
-          psTable,
-        });
-        solos.push({
-          id: `solo:claude:${raw.claudePid ?? raw.file}`,
-          displayName: sanitizeInline(`Claude·${proj}`, 36),
-          agentType: "claude",
-          surface: "cli",
-          movable: Boolean(typeof raw.port === "number" && raw.port > 0 && typeof raw.secret === "string" && raw.secret),
-          ...(typeof raw.claudePid === "number" ? { pid: raw.claudePid } : {}),
-          cwd: raw.cwd,
-          state: probed.state,
-          summary:
-            probed.state === "busy"
-              ? probed.summary
-                ? `${probed.summary} · ${proj}`
-                : `CLI 运行中 · ${proj}`
-              : raw.cwd
-                ? `CLI 空闲 · ${proj}`
-                : "CLI 会话",
-          updatedAt: probed.updatedAt ?? (typeof raw.startedAt === "number" ? raw.startedAt : Date.now()),
-          ...(typeof probed.updatedAt === "number" && probed.updatedAt > 0 ? { lastWorkedAt: probed.updatedAt } : {}),
-          source: "claude-bridge",
-        });
+        pendingSoloCandidates.push({ raw, sessionId });
       } catch {
         /* ignore malformed entry */
       }
     }),
   );
+
+  // Deduplicate superseded Claude shell processes: if an unjoined bridge shares the exact same
+  // `sessionId` as a sibling Claude bridge that IS actively in a room (e.g. daemon/bg-spare takeover),
+  // hide the superseded shell from the courtyard so the user never sees a ghost solo duplicate!
+  for (const { raw, sessionId } of pendingSoloCandidates) {
+    if (sessionId && activeInRoomSessionIds.has(sessionId)) continue;
+    const proj = raw.cwd ? basename(raw.cwd) : `pid-${raw.claudePid ?? raw.file}`;
+    const allowFallback = !raw.cwd || (cwdCounts.get(raw.cwd) ?? 0) <= 1;
+    const probed = probeClaudeActivity({
+      cwd: raw.cwd,
+      sessionId,
+      claudePid: raw.claudePid,
+      allowCwdFallback: allowFallback,
+      psTable,
+    });
+    solos.push({
+      id: `solo:claude:${raw.claudePid ?? raw.file}`,
+      displayName: sanitizeInline(`Claude·${proj}`, 36),
+      agentType: "claude",
+      surface: "cli",
+      movable: Boolean(typeof raw.port === "number" && raw.port > 0 && typeof raw.secret === "string" && raw.secret),
+      ...(typeof raw.claudePid === "number" ? { pid: raw.claudePid } : {}),
+      cwd: raw.cwd,
+      state: probed.state,
+      summary:
+        probed.state === "busy"
+          ? probed.summary
+            ? `${probed.summary} · ${proj}`
+            : `CLI 运行中 · ${proj}`
+          : raw.cwd
+            ? `CLI 空闲 · ${proj}`
+            : "CLI 会话",
+      updatedAt: probed.updatedAt ?? (typeof raw.startedAt === "number" ? raw.startedAt : Date.now()),
+      ...(typeof probed.updatedAt === "number" && probed.updatedAt > 0 ? { lastWorkedAt: probed.updatedAt } : {}),
+      source: "claude-bridge",
+    });
+  }
   return { solos, roomEnrichments, knownClaudePids };
+}
+
+/**
+ * Identify internal Codex subagent / guardian review threads so they are NEVER surfaced
+ * as standalone user sessions in the `/ui` courtyard or selected as CLI thread targets.
+ *
+ * In Codex `state_*.sqlite`, internal threads carry:
+ *  - `source` JSON with `"subagent"` (e.g. `{"subagent":{"thread_spawn":...}}` or `{"subagent":{"other":"guardian"}}`), OR
+ *  - non-empty `agent_path` (e.g. `/root/build_backend`).
+ */
+export function isCodexSubagentThreadRow(row: {
+  source?: string | null;
+  agent_path?: string | null;
+  title?: string | null;
+}): boolean {
+  if (typeof row.agent_path === "string" && row.agent_path.trim().length > 0) {
+    return true;
+  }
+  const src = typeof row.source === "string" ? row.source.trim() : "";
+  if (src) {
+    if (src.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(src) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && "subagent" in parsed) {
+          return true;
+        }
+      } catch {
+        if (src.includes('"subagent"')) return true;
+      }
+    } else if (src.toLowerCase().includes("subagent")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Scan active unjoined Codex CLI / Desktop threads holding a live writer lock
  * in `~/.codex/thread-writer-locks/*.lock`, accurately distinguishing GUI (`ChatGPT.app`)
- * vs CLI (`codex` terminal / managed daemon).
+ * vs CLI (`codex` terminal / managed daemon), and filtering out internal Codex subagents
+ * (`thread_spawn`, `guardian` review) and archived/unindexed internal threads.
  */
 function scanUnjoinedCodexThreads(
   hostedSessionKeys: Set<string>,
@@ -709,11 +767,14 @@ function scanUnjoinedCodexThreads(
   const uuidRe = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
   if (process.platform !== "win32") {
     try {
-      const lsofOut = execFileSync("lsof", ["+D", locksDir], {
+      // Note: `lsof +D` may exit 1 with partial valid stdout when another process/file races;
+      // use `spawnSync` and parse stdout regardless of exit code so active locks aren't dropped!
+      const lsofRes = spawnSync("lsof", ["+D", locksDir], {
         encoding: "utf-8",
         timeout: 1_500,
         stdio: ["ignore", "pipe", "ignore"],
       });
+      const lsofOut = typeof lsofRes.stdout === "string" ? lsofRes.stdout : "";
       for (const line of lsofOut.split("\n")) {
         const parts = line.trim().split(/\s+/);
         if (parts.length < 9) continue;
@@ -727,7 +788,7 @@ function scanUnjoinedCodexThreads(
         if (Number.isFinite(pid)) threadOwnerPid.set(tid, pid);
       }
     } catch {
-      /* fallback below when lsof returns non-zero (no open locks) */
+      /* fallback below when lsof is unavailable */
     }
   }
   if (threadOwnerSurface.size === 0) {
@@ -770,19 +831,39 @@ function scanUnjoinedCodexThreads(
     return [];
   }
 
+  type CodexThreadRow = {
+    title?: string;
+    cwd?: string;
+    rollout_path?: string;
+    updated_at_ms?: number;
+    source?: string | null;
+    agent_path?: string | null;
+    archived?: number;
+  };
   const out: UiSoloSession[] = [];
-  for (const tid of candidateIds.slice(0, 16)) {
-    let row: { title?: string; cwd?: string; rollout_path?: string; updated_at_ms?: number } | null = null;
+  for (const tid of candidateIds) {
+    if (out.length >= 16) break;
+    let row: CodexThreadRow | null = null;
     for (const f of stateFiles) {
       let db: Database | null = null;
       try {
         db = openSqliteReadonlySafe(join(codexHome, f));
-        row =
-          db
-            .query<{ title?: string; cwd?: string; rollout_path?: string; updated_at_ms?: number }, [string]>(
-              "SELECT title, cwd, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1",
-            )
-            .get(tid) ?? null;
+        try {
+          row =
+            db
+              .query<CodexThreadRow, [string]>(
+                "SELECT title, cwd, rollout_path, updated_at_ms, source, agent_path, archived FROM threads WHERE id = ? LIMIT 1",
+              )
+              .get(tid) ?? null;
+        } catch {
+          // Older Codex SQLite schema fallback without `agent_path` / `archived`
+          row =
+            db
+              .query<CodexThreadRow, [string]>(
+                "SELECT title, cwd, rollout_path, updated_at_ms, source FROM threads WHERE id = ? LIMIT 1",
+              )
+              .get(tid) ?? null;
+        }
         if (row) break;
       } catch {
         /* try next sqlite */
@@ -795,10 +876,16 @@ function scanUnjoinedCodexThreads(
       }
     }
 
+    // Skip internal Codex subagents (thread_spawn, guardian review, etc.), archived threads,
+    // and ephemeral unindexed threads that never appear as real user sessions!
+    if (!row) continue;
+    if (row.archived === 1) continue;
+    if (isCodexSubagentThreadRow(row)) continue;
+
     let state: "busy" | "idle" = "idle";
-    let updatedAt = row?.updated_at_ms ?? Date.now();
+    let updatedAt = row.updated_at_ms ?? Date.now();
     let activeTool = "";
-    if (row?.rollout_path) {
+    if (row.rollout_path) {
       const parsed = inspectCodexRolloutState(row.rollout_path);
       if (parsed) {
         state = parsed.state;
@@ -807,10 +894,15 @@ function scanUnjoinedCodexThreads(
       }
     }
 
+    // Filter out long-idle background threads whose writer lock is merely cached by ChatGPT.app (> 45m inactive)
+    if (state === "idle" && updatedAt > 0 && Date.now() - updatedAt > 45 * 60 * 1000) {
+      continue;
+    }
+
     const surface = threadOwnerSurface.get(tid) ?? "gui";
     const ownerPid = threadOwnerPid.get(tid);
-    const proj = row?.cwd ? basename(row.cwd) : tid.slice(0, 6);
-    const title = row?.title ? sanitizeInline(row.title, 42) : undefined;
+    const proj = row.cwd ? basename(row.cwd) : tid.slice(0, 6);
+    const title = row.title ? sanitizeInline(row.title, 42) : undefined;
     const displayBase = title && title.length <= 22 ? `Codex·${title}` : `Codex·${proj}`;
     out.push({
       id: `solo:codex:${tid}`,
@@ -819,7 +911,7 @@ function scanUnjoinedCodexThreads(
       surface,
       movable: true,
       ...(ownerPid ? { pid: ownerPid } : {}),
-      cwd: row?.cwd,
+      cwd: row.cwd,
       state,
       summary: state === "busy" && activeTool ? `调用 ${activeTool}` : title || `${surface === "gui" ? "GUI" : "CLI"} · ${proj}`,
       updatedAt,
@@ -831,21 +923,74 @@ function scanUnjoinedCodexThreads(
 }
 
 /**
- * Scan active unjoined Antigravity GUI conversations via the live in-memory local Hub LS endpoint.
+ * Discover the live local Antigravity GUI Hub Language Server endpoint from
+ * `~/.gemini/antigravity/daemon/hub_*.json` (owner-only 0600 file written by Antigravity.app).
+ * Only returns an endpoint whose `pid` is currently alive (never exposes or logs `csrfToken`).
+ */
+export function discoverLiveAgyGuiHubEndpoint(
+  homeDir = homedir(),
+): { lsAddress: string; csrfToken: string } | null {
+  const daemonDir = join(homeDir, ".gemini", "antigravity", "daemon");
+  if (!existsSync(daemonDir)) return null;
+  let files: string[] = [];
+  try {
+    files = readdirSync(daemonDir)
+      .filter((f) => /^hub_\d+\.json$/.test(f))
+      .sort((a, b) => {
+        try {
+          return statSync(join(daemonDir, b)).mtimeMs - statSync(join(daemonDir, a)).mtimeMs;
+        } catch {
+          return 0;
+        }
+      });
+  } catch {
+    return null;
+  }
+  for (const f of files) {
+    try {
+      const raw = JSON.parse(readFileSync(join(daemonDir, f), "utf-8")) as {
+        pid?: number;
+        httpPort?: number;
+        csrfToken?: string;
+      };
+      if (typeof raw.pid !== "number" || raw.pid <= 0) continue;
+      if (typeof raw.httpPort !== "number" || raw.httpPort <= 0 || raw.httpPort > 65535) continue;
+      if (typeof raw.csrfToken !== "string" || !raw.csrfToken.trim()) continue;
+      try {
+        process.kill(raw.pid, 0);
+      } catch {
+        continue;
+      }
+      return {
+        lsAddress: `127.0.0.1:${raw.httpPort}`,
+        csrfToken: raw.csrfToken.trim(),
+      };
+    } catch {
+      /* ignore corrupt or stale hub file */
+    }
+  }
+  return null;
+}
+
+/**
+ * Scan active unjoined Antigravity GUI conversations via the live local Hub LS endpoint
+ * (falling back to `~/.gemini/antigravity/daemon/hub_*.json` when no AGY GUI session has
+ * previously called `abg` against this gateway instance).
  * Properly reads `c.state?.updateTime` (fixing the stale-conversation flood!) and tags `surface: "gui"`.
  */
 async function scanUnjoinedAgyConversations(
   endpoint: { lsAddress: string; csrfToken: string } | null,
   hostedSessionKeys: Set<string>,
 ): Promise<UiSoloSession[]> {
-  if (!endpoint) return [];
+  const effectiveEndpoint = endpoint ?? discoverLiveAgyGuiHubEndpoint();
+  if (!effectiveEndpoint) return [];
   try {
-    const res = await fetch(`http://${endpoint.lsAddress}/product.v1.ConversationService/ListConversations`, {
+    const res = await fetch(`http://${effectiveEndpoint.lsAddress}/product.v1.ConversationService/ListConversations`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": endpoint.csrfToken,
+        "x-antigravity-csrf-token": effectiveEndpoint.csrfToken,
       },
       body: JSON.stringify({ pageSize: 20 }),
       signal: AbortSignal.timeout(800),
@@ -1032,12 +1177,21 @@ async function scanStandaloneCliProcesses(opts: {
       label = `Agy-CLI·${shortModel}`;
       summary = `终端 CLI (${proc.tty})`;
       agyPids.add(proc.pid);
+    } else if (/^(?:\/\S+\/)?tcoder-ui(?:\.exe)?(?:\s|$)/.test(cmd)) {
+      agentType = "tcoder";
+      label = `T-Coder·${proc.tty || `#${proc.pid}`}`;
+      summary = `终端 TUI (${proc.tty})`;
     } else if (/^(?:\/\S+\/)?codex(?:\s|$)/.test(cmd)) {
-      if (cmd.includes("--remote ") && cmd.includes("tcoder")) continue; // T-Desk private worker
-      agentType = "codex";
-      const isExec = /\bcodex\s+exec\b/.test(cmd);
-      label = isExec ? `Codex-exec·#${proc.pid}` : `Codex-CLI·${proc.tty}`;
-      summary = isExec ? "无头 codex exec" : `终端 CLI (${proc.tty})`;
+      if (cmd.includes("--remote ") && (cmd.includes("TCODER_BRIDGE_TOKEN") || cmd.includes("tcoder"))) {
+        agentType = "tcoder";
+        label = `T-Coder·${proc.tty || `#${proc.pid}`}`;
+        summary = `终端 TUI (${proc.tty})`;
+      } else {
+        agentType = "codex";
+        const isExec = /\bcodex\s+exec\b/.test(cmd);
+        label = isExec ? `Codex-exec·#${proc.pid}` : `Codex-CLI·${proc.tty}`;
+        summary = isExec ? "无头 codex exec" : `终端 CLI (${proc.tty})`;
+      }
     } else if (/^(?:\/\S+\/)?claude(?:\.exe)?(?:\s|$)/.test(cmd)) {
       agentType = "claude";
       const isHeadless = /\s(?:-p|--print)(?:\s|$)/.test(cmd);

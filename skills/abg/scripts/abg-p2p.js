@@ -189,7 +189,7 @@ function parsePositiveIntEnv(name, fallback, log = () => {}, env = process.env) 
 var require_package = __commonJS(function(exports, module) {
   module.exports = {
     name: "@raysonmeng/agentbridge",
-    version: "0.2.0-alpha.8",
+    version: "0.2.0-alpha.9",
     description: "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
     type: "module",
     packageManager: "bun@1.4.3",
@@ -518,7 +518,7 @@ function defaultDisplayName(agentType, customName) {
   try {
     user = userInfo().username;
   } catch {}
-  const tag = agentType === "claude" ? "Claude" : agentType === "codex" ? "Codex" : agentType === "agy" ? "Antigravity" : "ABG";
+  const tag = agentType === "claude" ? "Claude" : agentType === "codex" ? "Codex" : agentType === "agy" ? "Antigravity" : agentType === "tcoder" ? "T-Coder" : agentType === "tdesk" ? "T-Desk" : "ABG";
   return user ? `${user}/${tag}` : tag;
 }
 function sanitizeInline(value, maxLen = 200) {
@@ -3685,7 +3685,7 @@ function findLatestCodexThread(cwd, codexHome = join10(homedir5(), ".codex")) {
     let db = null;
     try {
       db = new Database(join10(codexHome, file), { readonly: true });
-      const row = db.query("SELECT id FROM threads WHERE cwd = ? AND archived = 0 ORDER BY updated_at DESC LIMIT 1").get(cwd);
+      const row = db.query("SELECT id FROM threads WHERE cwd = ? AND archived = 0 AND (source IS NULL OR source NOT LIKE '%subagent%') ORDER BY updated_at DESC LIMIT 1").get(cwd);
       if (row?.id)
         return row.id;
     } catch {} finally {
@@ -3824,11 +3824,11 @@ function formatBuildInfo(build) {
 var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
-    version: defineString("0.2.0-alpha.8", "0.0.0-source"),
-    commit: defineString("cb0039a", "source"),
+    version: defineString("0.2.0-alpha.9", "0.0.0-source"),
+    commit: defineString("c671bc7", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("ff68f19121f3", "source")
+    codeHash: defineString("cc30246c3caa", "source")
   });
 });
 
@@ -3883,7 +3883,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     key: typeof raw.key === "string" ? raw.key : null,
     peerId: raw.peerId,
     displayName: typeof raw.displayName === "string" && raw.displayName ? raw.displayName : raw.peerId,
-    agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli" ? raw.agentType : "cli",
+    agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "tcoder" || raw.agentType === "tdesk" || raw.agentType === "cli" ? raw.agentType : "cli",
     ...identity ? { identity } : {},
     ...peerPublicKeys ? { peerPublicKeys } : {},
     ...typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {},
@@ -3898,6 +3898,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     ...typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1 ? { joinNumber: raw.joinNumber } : {},
+    ...typeof raw.highestJoinNumber === "number" && Number.isInteger(raw.highestJoinNumber) && raw.highestJoinNumber >= 1 ? { highestJoinNumber: raw.highestJoinNumber } : {},
     ...typeof raw.role === "string" && raw.role.trim().length > 0 ? { role: raw.role.trim().slice(0, 80) } : {},
     ...raw.lastActivity && typeof raw.lastActivity === "object" && (raw.lastActivity.state === "busy" || raw.lastActivity.state === "idle") ? {
       lastActivity: {
@@ -4894,11 +4895,28 @@ function readHistoryFile(roomId, dir = defaultHistoryDir()) {
         version: 1,
         roomId: typeof raw.roomId === "string" && raw.roomId ? raw.roomId : roomId,
         updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+        ...typeof raw.highestJoinNumber === "number" && Number.isInteger(raw.highestJoinNumber) && raw.highestJoinNumber >= 1 ? { highestJoinNumber: raw.highestJoinNumber } : {},
         records: raw.records.filter((r) => Boolean(r && typeof r.peerId === "string" && r.peerId))
       };
     }
   } catch {}
   return { version: 1, roomId, updatedAt: 0, records: [] };
+}
+function extractJoinNumberFromRecord(r) {
+  if (typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1) {
+    return r.joinNumber;
+  }
+  const m = /^#0*(\d{1,4})\b/.exec(r.displayName || "");
+  return m ? Number.parseInt(m[1], 10) : 0;
+}
+function computeHistoryHighWater(data) {
+  let maxNum = typeof data.highestJoinNumber === "number" && Number.isInteger(data.highestJoinNumber) && data.highestJoinNumber >= 1 ? data.highestJoinNumber : 0;
+  for (const r of data.records) {
+    const n = extractJoinNumberFromRecord(r);
+    if (n > maxNum)
+      maxNum = n;
+  }
+  return maxNum;
 }
 function writeHistoryFile(data, dir = defaultHistoryDir()) {
   try {
@@ -4906,20 +4924,46 @@ function writeHistoryFile(data, dir = defaultHistoryDir()) {
     try {
       chmodSync7(dir, 448);
     } catch {}
+    const highestJoinNumber = computeHistoryHighWater(data);
     const trimmed = data.records.sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt)).slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
     const file = historyFilePath(data.roomId, dir);
-    atomicWriteJson(file, { version: 1, roomId: data.roomId, updatedAt: Date.now(), records: trimmed }, { mode: 384 });
+    atomicWriteJson(file, {
+      version: 1,
+      roomId: data.roomId,
+      updatedAt: Date.now(),
+      ...highestJoinNumber >= 1 ? { highestJoinNumber } : {},
+      records: trimmed
+    }, { mode: 384 });
   } catch {}
+}
+function getRoomHighestJoinNumber(roomId, dir = defaultHistoryDir()) {
+  if (!roomId)
+    return 0;
+  return computeHistoryHighWater(readHistoryFile(roomId, dir));
+}
+function resetRoomHighestJoinNumber(roomId, dir = defaultHistoryDir()) {
+  if (!roomId)
+    return;
+  const data = readHistoryFile(roomId, dir);
+  if (data.records.length === 0 && !data.highestJoinNumber)
+    return;
+  writeHistoryFile({ version: 1, roomId: data.roomId, updatedAt: Date.now(), highestJoinNumber: 0, records: [] }, dir);
 }
 function recordRoomJoin(params, dir = defaultHistoryDir()) {
   if (!params.roomId || !params.peerId)
     return;
   const now = params.now ?? Date.now();
   const data = readHistoryFile(params.roomId, dir);
+  const parsedNum = typeof params.joinNumber === "number" && Number.isInteger(params.joinNumber) && params.joinNumber >= 1 ? params.joinNumber : extractJoinNumberFromRecord({ displayName: params.displayName });
+  if (parsedNum > (data.highestJoinNumber ?? 0)) {
+    data.highestJoinNumber = parsedNum;
+  }
   const existing = data.records.find((r) => r.peerId === params.peerId);
   if (existing) {
     existing.displayName = params.displayName || existing.displayName;
     existing.agentType = params.agentType || existing.agentType;
+    if (parsedNum >= 1)
+      existing.joinNumber = parsedNum;
     if (params.sessionKey)
       existing.sessionKey = params.sessionKey;
     existing.lastJoinedAt = Math.max(existing.lastJoinedAt, now);
@@ -4931,6 +4975,7 @@ function recordRoomJoin(params, dir = defaultHistoryDir()) {
       peerId: params.peerId,
       displayName: params.displayName || params.peerId,
       agentType: params.agentType || "cli",
+      ...parsedNum >= 1 ? { joinNumber: parsedNum } : {},
       ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
       firstJoinedAt: now,
       lastJoinedAt: now,
@@ -6150,7 +6195,7 @@ function sanitizePeerInfo(raw) {
   if (!peerId)
     return null;
   const displayName = sanitizeInline(r.displayName ?? peerId, 60) || peerId;
-  const agentType = r.agentType === "claude" || r.agentType === "codex" || r.agentType === "agy" || r.agentType === "cli" ? r.agentType : "cli";
+  const agentType = r.agentType === "claude" || r.agentType === "codex" || r.agentType === "agy" || r.agentType === "tcoder" || r.agentType === "tdesk" || r.agentType === "cli" ? r.agentType : "cli";
   const endpoints = Array.isArray(r.endpoints) ? parsePeerUrls(r.endpoints.filter((e) => typeof e === "string")).slice(0, 8) : [];
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
@@ -6219,6 +6264,7 @@ var init_p2p_room_node = __esm(() => {
     roomId = null;
     roomKey = null;
     locked = false;
+    highestJoinNumber = 0;
     selfPeer = null;
     identity = null;
     peerPublicKeys = new Map;
@@ -6330,8 +6376,21 @@ var init_p2p_room_node = __esm(() => {
             peerId: this.selfPeer.peerId,
             displayName: this.selfPeer.displayName,
             agentType: this.opts.agentType,
+            ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
             sessionKey: clean
           }, this.opts.historyDir);
+          if (this.externalProxyRegistered && this.server?.port) {
+            registerGatewayProxyRoute({
+              roomId: this.roomId,
+              peerId: this.selfPeer.peerId,
+              locked: this.locked,
+              loopbackUrl: `ws://127.0.0.1:${this.server.port}`,
+              ownerPid: process.pid,
+              agentType: this.opts.agentType,
+              sessionKey: clean,
+              ...this.roomKey ? { roomKey: this.roomKey } : {}
+            }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).catch(() => {});
+          }
         }
       }
     }
@@ -6685,6 +6744,37 @@ var init_p2p_room_node = __esm(() => {
         expiresAt: Date.now() + 8000
       };
     }
+    observeJoinNumber(n) {
+      if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 && n > this.highestJoinNumber) {
+        this.highestJoinNumber = n;
+      }
+    }
+    observePeerJoinNumber(peer) {
+      if (!peer)
+        return;
+      if (typeof peer.joinNumber === "number") {
+        this.observeJoinNumber(peer.joinNumber);
+        return;
+      }
+      const hm = /^#0*(\d{1,4})\b/.exec(peer.displayName || "");
+      if (hm)
+        this.observeJoinNumber(Number.parseInt(hm[1], 10));
+    }
+    computeCurrentHighestJoinNumber() {
+      let maxNum = this.highestJoinNumber;
+      for (const p of this.knownPeers.values()) {
+        if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
+          maxNum = p.joinNumber;
+        } else {
+          const hm = /^#0*(\d{1,4})\b/.exec(p.displayName || "");
+          if (hm)
+            maxNum = Math.max(maxNum, Number.parseInt(hm[1], 10));
+        }
+      }
+      if (maxNum > this.highestJoinNumber)
+        this.highestJoinNumber = maxNum;
+      return maxNum;
+    }
     enqueueOp(fn) {
       const run = this.opChain.then(fn, fn);
       this.opChain = run.then(() => {
@@ -6764,6 +6854,7 @@ var init_p2p_room_node = __esm(() => {
         ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
         ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
         ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
+        ...this.computeCurrentHighestJoinNumber() >= 1 ? { highestJoinNumber: this.computeCurrentHighestJoinNumber() } : {},
         ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
         ...this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {},
         ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
@@ -6847,6 +6938,7 @@ var init_p2p_room_node = __esm(() => {
           loopbackUrl: localUrl,
           ownerPid: process.pid,
           agentType: this.opts.agentType,
+          ...this.opts.snapshotKey ? { sessionKey: this.opts.snapshotKey } : {},
           ...params.roomKey || this.roomKey ? { roomKey: params.roomKey ?? this.roomKey } : {}
         }, { runtimeRoot: this.opts.gatewayRuntimeRoot });
         if (!reg.ok) {
@@ -6960,6 +7052,10 @@ var init_p2p_room_node = __esm(() => {
       this.roomId = snap.roomId;
       this.roomKey = snap.key;
       this.locked = snap.locked;
+      this.highestJoinNumber = 0;
+      this.observeJoinNumber(snap.highestJoinNumber);
+      this.observeJoinNumber(snap.joinNumber);
+      this.observeJoinNumber(getRoomHighestJoinNumber(snap.roomId, this.opts.historyDir));
       this.identity = snap.identity ?? generateIdentityKeypair();
       if (snap.sessionToken)
         this.sessionToken = snap.sessionToken;
@@ -6992,6 +7088,7 @@ var init_p2p_room_node = __esm(() => {
       for (const p of snap.knownPeers) {
         if (p.peerId !== snap.peerId) {
           this.knownPeers.set(p.peerId, p);
+          this.observePeerJoinNumber(p);
         }
       }
       this.seenMessages.clear();
@@ -7065,6 +7162,7 @@ var init_p2p_room_node = __esm(() => {
         peerId: snap.peerId,
         displayName: snap.displayName,
         agentType: this.opts.agentType,
+        ...typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {},
         sessionKey: this.opts.snapshotKey
       }, this.opts.historyDir);
       if (notifyReOnline && (this.links.size > 0 || this.notifyTargets.length > 0)) {
@@ -7075,10 +7173,12 @@ var init_p2p_room_node = __esm(() => {
       const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
       this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
       const policySnap = this.policy.snapshot();
+      const restoredJoinNumber = this.selfPeer?.joinNumber;
       return {
         roomId: snap.roomId,
         peerId: snap.peerId,
         displayName: snap.displayName,
+        ...typeof restoredJoinNumber === "number" ? { joinNumber: restoredJoinNumber, joinTag: formatJoinNumber(restoredJoinNumber) } : {},
         ...this.selfPeer?.role ? { role: this.selfPeer.role } : {},
         locked: snap.locked,
         key: snap.key,
@@ -7150,6 +7250,22 @@ var init_p2p_room_node = __esm(() => {
           };
           this.selfPeer = nextSelf;
           this.knownPeers.set(nextSelf.peerId, nextSelf);
+          const highWater = this.computeCurrentHighestJoinNumber();
+          const trustedFrame = {
+            type: "peer_list",
+            roomId,
+            peers: this.listLivePeersForGossip(true),
+            ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
+          };
+          const externalFrame = {
+            type: "peer_list",
+            roomId,
+            peers: this.listLivePeersForGossip(false),
+            ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
+          };
+          for (const [pid, link] of this.links) {
+            link.send(this.isPeerActivityVisibleTo(pid) ? trustedFrame : externalFrame);
+          }
           this.scheduleGossip();
         }
         this.lastControlActivityAt = Date.now();
@@ -7176,10 +7292,12 @@ var init_p2p_room_node = __esm(() => {
         this.drainPendingMeshDials();
         const policySnap = this.policy.snapshot();
         const uiUrl = this.resolveLocalUiUrl();
+        const keepJoinNumber = this.selfPeer.joinNumber;
         return {
           roomId,
           peerId: this.selfPeer.peerId,
           displayName: this.selfPeer.displayName,
+          ...typeof keepJoinNumber === "number" ? { joinNumber: keepJoinNumber, joinTag: formatJoinNumber(keepJoinNumber) } : {},
           ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
           locked: this.locked,
           key: this.roomKey,
@@ -7279,6 +7397,13 @@ var init_p2p_room_node = __esm(() => {
       this.roomId = roomId;
       this.roomKey = key;
       this.locked = locked;
+      this.highestJoinNumber = 0;
+      if (!joiningExisting) {
+        resetRoomHighestJoinNumber(roomId, this.opts.historyDir);
+        this.highestJoinNumber = 1;
+      } else {
+        this.observeJoinNumber(getRoomHighestJoinNumber(roomId, this.opts.historyDir));
+      }
       this.identity = generateIdentityKeypair();
       this.lastControlActivityAt = Date.now();
       this.peerPublicKeys.clear();
@@ -7315,20 +7440,10 @@ var init_p2p_room_node = __esm(() => {
           await this.leaveInternal({ explicit: true });
           throw err;
         }
-        let maxNum = 0;
-        for (const p of this.knownPeers.values()) {
-          if (p.peerId === peerId)
-            continue;
-          if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
-            maxNum = p.joinNumber;
-          } else {
-            const hm = /^#0*(\d{1,4})\b/.exec(p.displayName);
-            if (hm)
-              maxNum = Math.max(maxNum, Number.parseInt(hm[1], 10));
-          }
-        }
+        const maxNum = this.computeCurrentHighestJoinNumber();
         const otherCount = Math.max(0, this.knownPeers.size - 1);
         const nextNum = Math.max(maxNum, otherCount) + 1;
+        this.observeJoinNumber(nextNum);
         let baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
         if (options.explicitName === false) {
           const takenNames = new Set;
@@ -7354,7 +7469,8 @@ var init_p2p_room_node = __esm(() => {
         const numFrame = {
           type: "peer_list",
           roomId,
-          peers: this.listLivePeersForGossip(false)
+          peers: this.listLivePeersForGossip(false),
+          highestJoinNumber: this.computeCurrentHighestJoinNumber()
         };
         for (const link of this.links.values()) {
           link.send(numFrame);
@@ -7364,6 +7480,7 @@ var init_p2p_room_node = __esm(() => {
         this.registerLocalIndex(loopbackUrl);
       }
       const displayName = this.selfPeer.displayName;
+      const assignedJoinNumber = this.selfPeer.joinNumber;
       this.startHeartbeat();
       this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
       recordRoomJoin({
@@ -7371,6 +7488,7 @@ var init_p2p_room_node = __esm(() => {
         peerId,
         displayName,
         agentType: this.opts.agentType,
+        ...typeof assignedJoinNumber === "number" ? { joinNumber: assignedJoinNumber } : {},
         sessionKey: this.opts.snapshotKey
       }, this.opts.historyDir);
       if (joiningExisting && (this.links.size > 0 || this.notifyTargets.length > 0)) {
@@ -7386,6 +7504,7 @@ var init_p2p_room_node = __esm(() => {
         roomId,
         peerId,
         displayName,
+        ...typeof assignedJoinNumber === "number" ? { joinNumber: assignedJoinNumber, joinTag: formatJoinNumber(assignedJoinNumber) } : {},
         ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
         locked,
         key,
@@ -7906,7 +8025,8 @@ var init_p2p_room_node = __esm(() => {
         this.sendInboundSession(sess, {
           type: "welcome",
           roomId: this.roomId,
-          peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId))
+          peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId)),
+          highestJoinNumber: this.computeCurrentHighestJoinNumber()
         });
         this.flushPeerOfflineOutbox(peer.peerId, link);
         this.flushPendingCheckInForPeer(peer, link);
@@ -8242,6 +8362,7 @@ var init_p2p_room_node = __esm(() => {
             if (!admitted) {
               socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
             } else {
+              this.observeJoinNumber(frame.highestJoinNumber);
               this.mergePeers(frame.peers, remotePeer.peerId);
               this.flushPeerOfflineOutbox(remotePeer.peerId, link);
               this.flushPendingCheckInForPeer(remotePeer, link);
@@ -8293,13 +8414,16 @@ var init_p2p_room_node = __esm(() => {
       }
       this.links.set(peer.peerId, link);
       this.knownPeers.set(peer.peerId, peer);
+      this.meshDialBackoffUntil.delete(peer.peerId);
+      this.observePeerJoinNumber(peer);
       this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
       if (this.roomId) {
         recordRoomJoin({
           roomId: this.roomId,
           peerId: peer.peerId,
           displayName: peer.displayName,
-          agentType: peer.agentType
+          agentType: peer.agentType,
+          ...typeof peer.joinNumber === "number" ? { joinNumber: peer.joinNumber } : {}
         }, this.opts.historyDir);
       }
       if (!wasKnown && !wasReconnecting && !wasOffline) {
@@ -8373,15 +8497,12 @@ var init_p2p_room_node = __esm(() => {
         const gainedActivity = Boolean(existing && p.seq === existing.seq && p.activity && !existing.activity);
         if (!existing || p.seq > existing.seq || gainedActivity) {
           this.knownPeers.set(p.peerId, p);
+          this.observePeerJoinNumber(p);
           changed = true;
         }
         if (typeof p.joinNumber === "number" && typeof selfPeer.joinNumber === "number" && p.joinNumber === selfPeer.joinNumber && p.peerId < selfPeer.peerId) {
-          let maxNum = p.joinNumber;
-          for (const kp of this.knownPeers.values()) {
-            if (typeof kp.joinNumber === "number" && kp.joinNumber > maxNum)
-              maxNum = kp.joinNumber;
-          }
-          const bumped = maxNum + 1;
+          const bumped = Math.max(p.joinNumber, this.computeCurrentHighestJoinNumber()) + 1;
+          this.observeJoinNumber(bumped);
           const baseName = selfPeer.displayName.replace(/^#\d+\s+/, "").trim() || selfPeer.peerId;
           const updatedSelf = {
             ...selfPeer,
@@ -8483,15 +8604,18 @@ var init_p2p_room_node = __esm(() => {
         this.gossipTimer = null;
         if (!this.roomId)
           return;
+        const highWater = this.computeCurrentHighestJoinNumber();
         const trustedFrame = {
           type: "peer_list",
           roomId: this.roomId,
-          peers: this.listLivePeersForGossip(true)
+          peers: this.listLivePeersForGossip(true),
+          ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
         };
         const externalFrame = {
           type: "peer_list",
           roomId: this.roomId,
-          peers: this.listLivePeersForGossip(false)
+          peers: this.listLivePeersForGossip(false),
+          ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
         };
         for (const [peerId, link] of this.links) {
           link.send(this.isPeerActivityVisibleTo(peerId) ? trustedFrame : externalFrame);
@@ -8513,6 +8637,11 @@ var init_p2p_room_node = __esm(() => {
       }
       if (frame.type === "peer_list") {
         if (frame.roomId === this.roomId && Array.isArray(frame.peers)) {
+          const prevHigh = this.highestJoinNumber;
+          this.observeJoinNumber(frame.highestJoinNumber);
+          if (this.highestJoinNumber > prevHigh) {
+            this.persistSnapshotNow();
+          }
           this.mergePeers(frame.peers, fromPeerId);
         }
         return;
@@ -9067,7 +9196,7 @@ var init_p2p_room_node = __esm(() => {
       if (isTargetLocal) {
         const isOnlineLinked = this.links.has(targetPeerId);
         const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
-        const targetWindowOpen = opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+        const targetWindowOpen = !isOnlineLinked || isOfflineOrReconnecting ? false : opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : targetPeer?.windowOpen !== false;
         if (targetWindowOpen && !opts.force) {
           return {
             ok: false,
@@ -9216,6 +9345,9 @@ var init_p2p_room_node = __esm(() => {
       this.offlinePeers.delete(peerId);
       this.offlinePeerSince.delete(peerId);
       this.offlineOutboxByPeer.delete(peerId);
+      if (leaveReason === "kicked") {
+        this.meshDialBackoffUntil.set(peerId, Date.now() + 5000);
+      }
       this.policy.revokeTrust(peerId);
       if (peer && this.roomId) {
         recordRoomLeave({
@@ -9374,6 +9506,7 @@ var init_p2p_room_node = __esm(() => {
           loopbackUrl: localUrl,
           ownerPid: process.pid,
           agentType: this.opts.agentType,
+          ...this.opts.snapshotKey ? { sessionKey: this.opts.snapshotKey } : {},
           ...this.roomKey ? { roomKey: this.roomKey } : {}
         }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).then((res) => {
           if (res.ok && this.selfPeer && this.roomEpoch === epoch) {
@@ -10150,7 +10283,7 @@ function resolveStandaloneCodexCliThreadId(pid) {
       let db = null;
       try {
         db = openSqliteReadonlySafe(join19(codexHome, f));
-        const row = db.query("SELECT id FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT 1").get(cwd);
+        const row = db.query("SELECT id FROM threads WHERE cwd = ? AND (source IS NULL OR source NOT LIKE '%subagent%') ORDER BY updated_at DESC LIMIT 1").get(cwd);
         if (row?.id && /^[0-9a-f-]{16,64}$/i.test(row.id))
           return row.id;
       } catch {} finally {
@@ -10175,7 +10308,7 @@ async function sendJoinCommandToGhosttyTty(opts) {
   if (!tty) {
     return { ok: false, message: "\u8BE5\u65E0\u5934\u540E\u53F0\u8FDB\u7A0B\u6CA1\u6709\u4EA4\u4E92\u5F0F\u7EC8\u7AEF\uFF0C\u65E0\u6CD5\u76F4\u63A5\u62C9\u5165\u623F\u95F4" };
   }
-  const cmdText = opts.agentType === "codex" ? `$abg join ${opts.roomId}` : `/abg join ${opts.roomId}`;
+  const cmdText = opts.agentType === "codex" || opts.agentType === "tcoder" ? `$abg join ${opts.roomId}` : `/abg join ${opts.roomId}`;
   const script = [
     'if application "Ghostty" is running then',
     '  tell application "Ghostty"',
@@ -10318,7 +10451,7 @@ var init_ui_focus = __esm(() => {
 });
 
 // src/p2p/ui-state.ts
-import { execFileSync as execFileSync8 } from "child_process";
+import { execFileSync as execFileSync8, spawnSync as spawnSync3 } from "child_process";
 import { closeSync as closeSync5, existsSync as existsSync19, openSync as openSync6, readdirSync as readdirSync7, readFileSync as readFileSync13, readSync, statSync as statSync6 } from "fs";
 import { homedir as homedir9 } from "os";
 import { basename as basename2, join as join20 } from "path";
@@ -10527,7 +10660,11 @@ function inspectCodexRolloutState(rolloutPath, nowMs = Date.now()) {
         if (sawActiveEvent) {
           return { state: "busy", ...lastToolName ? { lastToolName } : {}, updatedAt: st.mtimeMs };
         }
-        return { state: "idle", updatedAt: st.mtimeMs };
+        return {
+          state: "idle",
+          updatedAt: st.mtimeMs,
+          lastTermination: pType === "turn_aborted" ? "turn_aborted" : "task_complete"
+        };
       }
       if (ev.type === "response_item" && (pType === "function_call" || pType === "custom_tool_call" || pType === "computer_call" || pType === "local_shell_call") && !lastToolName) {
         lastToolName = typeof ev.payload?.name === "string" && ev.payload.name ? ev.payload.name : pType;
@@ -10614,6 +10751,8 @@ async function scanLocalClaudeBridges(runtimeRoot, activeRoomPeerIds, psTable) {
   }
   const solos = [];
   const roomEnrichments = [];
+  const activeInRoomSessionIds = new Set;
+  const pendingSoloCandidates = [];
   await Promise.all(entries.map(async (raw) => {
     try {
       let inRoom = false;
@@ -10636,6 +10775,8 @@ async function scanLocalClaudeBridges(runtimeRoot, activeRoomPeerIds, psTable) {
               sessionId = data.sessionId;
             if (data.roomId) {
               inRoom = true;
+              if (sessionId)
+                activeInRoomSessionIds.add(sessionId);
               const allowFallback = !raw.cwd || (cwdCounts.get(raw.cwd) ?? 0) <= 1;
               const selfAct = probeClaudeActivity({
                 cwd: raw.cwd,
@@ -10696,32 +10837,59 @@ async function scanLocalClaudeBridges(runtimeRoot, activeRoomPeerIds, psTable) {
       }
       if (inRoom || peerId && activeRoomPeerIds.has(peerId))
         return;
-      const proj = raw.cwd ? basename2(raw.cwd) : `pid-${raw.claudePid ?? raw.file}`;
-      const allowFallback = !raw.cwd || (cwdCounts.get(raw.cwd) ?? 0) <= 1;
-      const probed = probeClaudeActivity({
-        cwd: raw.cwd,
-        sessionId,
-        claudePid: raw.claudePid,
-        allowCwdFallback: allowFallback,
-        psTable
-      });
-      solos.push({
-        id: `solo:claude:${raw.claudePid ?? raw.file}`,
-        displayName: sanitizeInline(`Claude\xB7${proj}`, 36),
-        agentType: "claude",
-        surface: "cli",
-        movable: Boolean(typeof raw.port === "number" && raw.port > 0 && typeof raw.secret === "string" && raw.secret),
-        ...typeof raw.claudePid === "number" ? { pid: raw.claudePid } : {},
-        cwd: raw.cwd,
-        state: probed.state,
-        summary: probed.state === "busy" ? probed.summary ? `${probed.summary} \xB7 ${proj}` : `CLI \u8FD0\u884C\u4E2D \xB7 ${proj}` : raw.cwd ? `CLI \u7A7A\u95F2 \xB7 ${proj}` : "CLI \u4F1A\u8BDD",
-        updatedAt: probed.updatedAt ?? (typeof raw.startedAt === "number" ? raw.startedAt : Date.now()),
-        ...typeof probed.updatedAt === "number" && probed.updatedAt > 0 ? { lastWorkedAt: probed.updatedAt } : {},
-        source: "claude-bridge"
-      });
+      pendingSoloCandidates.push({ raw, sessionId });
     } catch {}
   }));
+  for (const { raw, sessionId } of pendingSoloCandidates) {
+    if (sessionId && activeInRoomSessionIds.has(sessionId))
+      continue;
+    const proj = raw.cwd ? basename2(raw.cwd) : `pid-${raw.claudePid ?? raw.file}`;
+    const allowFallback = !raw.cwd || (cwdCounts.get(raw.cwd) ?? 0) <= 1;
+    const probed = probeClaudeActivity({
+      cwd: raw.cwd,
+      sessionId,
+      claudePid: raw.claudePid,
+      allowCwdFallback: allowFallback,
+      psTable
+    });
+    solos.push({
+      id: `solo:claude:${raw.claudePid ?? raw.file}`,
+      displayName: sanitizeInline(`Claude\xB7${proj}`, 36),
+      agentType: "claude",
+      surface: "cli",
+      movable: Boolean(typeof raw.port === "number" && raw.port > 0 && typeof raw.secret === "string" && raw.secret),
+      ...typeof raw.claudePid === "number" ? { pid: raw.claudePid } : {},
+      cwd: raw.cwd,
+      state: probed.state,
+      summary: probed.state === "busy" ? probed.summary ? `${probed.summary} \xB7 ${proj}` : `CLI \u8FD0\u884C\u4E2D \xB7 ${proj}` : raw.cwd ? `CLI \u7A7A\u95F2 \xB7 ${proj}` : "CLI \u4F1A\u8BDD",
+      updatedAt: probed.updatedAt ?? (typeof raw.startedAt === "number" ? raw.startedAt : Date.now()),
+      ...typeof probed.updatedAt === "number" && probed.updatedAt > 0 ? { lastWorkedAt: probed.updatedAt } : {},
+      source: "claude-bridge"
+    });
+  }
   return { solos, roomEnrichments, knownClaudePids };
+}
+function isCodexSubagentThreadRow(row) {
+  if (typeof row.agent_path === "string" && row.agent_path.trim().length > 0) {
+    return true;
+  }
+  const src = typeof row.source === "string" ? row.source.trim() : "";
+  if (src) {
+    if (src.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(src);
+        if (parsed && typeof parsed === "object" && "subagent" in parsed) {
+          return true;
+        }
+      } catch {
+        if (src.includes('"subagent"'))
+          return true;
+      }
+    } else if (src.toLowerCase().includes("subagent")) {
+      return true;
+    }
+  }
+  return false;
 }
 function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
   const codexHome = process.env.CODEX_HOME?.trim() || join20(homedir9(), ".codex");
@@ -10733,11 +10901,12 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
   const uuidRe = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
   if (process.platform !== "win32") {
     try {
-      const lsofOut = execFileSync8("lsof", ["+D", locksDir], {
+      const lsofRes = spawnSync3("lsof", ["+D", locksDir], {
         encoding: "utf-8",
         timeout: 1500,
         stdio: ["ignore", "pipe", "ignore"]
       });
+      const lsofOut = typeof lsofRes.stdout === "string" ? lsofRes.stdout : "";
       for (const line of lsofOut.split(`
 `)) {
         const parts = line.trim().split(/\s+/);
@@ -10787,13 +10956,19 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
     return [];
   }
   const out = [];
-  for (const tid of candidateIds.slice(0, 16)) {
+  for (const tid of candidateIds) {
+    if (out.length >= 16)
+      break;
     let row = null;
     for (const f of stateFiles) {
       let db = null;
       try {
         db = openSqliteReadonlySafe(join20(codexHome, f));
-        row = db.query("SELECT title, cwd, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1").get(tid) ?? null;
+        try {
+          row = db.query("SELECT title, cwd, rollout_path, updated_at_ms, source, agent_path, archived FROM threads WHERE id = ? LIMIT 1").get(tid) ?? null;
+        } catch {
+          row = db.query("SELECT title, cwd, rollout_path, updated_at_ms, source FROM threads WHERE id = ? LIMIT 1").get(tid) ?? null;
+        }
         if (row)
           break;
       } catch {} finally {
@@ -10802,10 +10977,16 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
         } catch {}
       }
     }
+    if (!row)
+      continue;
+    if (row.archived === 1)
+      continue;
+    if (isCodexSubagentThreadRow(row))
+      continue;
     let state = "idle";
-    let updatedAt = row?.updated_at_ms ?? Date.now();
+    let updatedAt = row.updated_at_ms ?? Date.now();
     let activeTool = "";
-    if (row?.rollout_path) {
+    if (row.rollout_path) {
       const parsed = inspectCodexRolloutState(row.rollout_path);
       if (parsed) {
         state = parsed.state;
@@ -10814,10 +10995,13 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
           activeTool = parsed.lastToolName;
       }
     }
+    if (state === "idle" && updatedAt > 0 && Date.now() - updatedAt > 45 * 60 * 1000) {
+      continue;
+    }
     const surface = threadOwnerSurface.get(tid) ?? "gui";
     const ownerPid = threadOwnerPid.get(tid);
-    const proj = row?.cwd ? basename2(row.cwd) : tid.slice(0, 6);
-    const title = row?.title ? sanitizeInline(row.title, 42) : undefined;
+    const proj = row.cwd ? basename2(row.cwd) : tid.slice(0, 6);
+    const title = row.title ? sanitizeInline(row.title, 42) : undefined;
     const displayBase = title && title.length <= 22 ? `Codex\xB7${title}` : `Codex\xB7${proj}`;
     out.push({
       id: `solo:codex:${tid}`,
@@ -10826,7 +11010,7 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
       surface,
       movable: true,
       ...ownerPid ? { pid: ownerPid } : {},
-      cwd: row?.cwd,
+      cwd: row.cwd,
       state,
       summary: state === "busy" && activeTool ? `\u8C03\u7528 ${activeTool}` : title || `${surface === "gui" ? "GUI" : "CLI"} \xB7 ${proj}`,
       updatedAt,
@@ -10836,16 +11020,55 @@ function scanUnjoinedCodexThreads(hostedSessionKeys, psTable) {
   }
   return out;
 }
+function discoverLiveAgyGuiHubEndpoint(homeDir = homedir9()) {
+  const daemonDir = join20(homeDir, ".gemini", "antigravity", "daemon");
+  if (!existsSync19(daemonDir))
+    return null;
+  let files = [];
+  try {
+    files = readdirSync7(daemonDir).filter((f) => /^hub_\d+\.json$/.test(f)).sort((a, b) => {
+      try {
+        return statSync6(join20(daemonDir, b)).mtimeMs - statSync6(join20(daemonDir, a)).mtimeMs;
+      } catch {
+        return 0;
+      }
+    });
+  } catch {
+    return null;
+  }
+  for (const f of files) {
+    try {
+      const raw = JSON.parse(readFileSync13(join20(daemonDir, f), "utf-8"));
+      if (typeof raw.pid !== "number" || raw.pid <= 0)
+        continue;
+      if (typeof raw.httpPort !== "number" || raw.httpPort <= 0 || raw.httpPort > 65535)
+        continue;
+      if (typeof raw.csrfToken !== "string" || !raw.csrfToken.trim())
+        continue;
+      try {
+        process.kill(raw.pid, 0);
+      } catch {
+        continue;
+      }
+      return {
+        lsAddress: `127.0.0.1:${raw.httpPort}`,
+        csrfToken: raw.csrfToken.trim()
+      };
+    } catch {}
+  }
+  return null;
+}
 async function scanUnjoinedAgyConversations(endpoint, hostedSessionKeys) {
-  if (!endpoint)
+  const effectiveEndpoint = endpoint ?? discoverLiveAgyGuiHubEndpoint();
+  if (!effectiveEndpoint)
     return [];
   try {
-    const res = await fetch(`http://${endpoint.lsAddress}/product.v1.ConversationService/ListConversations`, {
+    const res = await fetch(`http://${effectiveEndpoint.lsAddress}/product.v1.ConversationService/ListConversations`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": endpoint.csrfToken
+        "x-antigravity-csrf-token": effectiveEndpoint.csrfToken
       },
       body: JSON.stringify({ pageSize: 20 }),
       signal: AbortSignal.timeout(800)
@@ -10966,13 +11189,21 @@ async function scanStandaloneCliProcesses(opts) {
       label = `Agy-CLI\xB7${shortModel}`;
       summary = `\u7EC8\u7AEF CLI (${proc.tty})`;
       agyPids.add(proc.pid);
+    } else if (/^(?:\/\S+\/)?tcoder-ui(?:\.exe)?(?:\s|$)/.test(cmd)) {
+      agentType = "tcoder";
+      label = `T-Coder\xB7${proc.tty || `#${proc.pid}`}`;
+      summary = `\u7EC8\u7AEF TUI (${proc.tty})`;
     } else if (/^(?:\/\S+\/)?codex(?:\s|$)/.test(cmd)) {
-      if (cmd.includes("--remote ") && cmd.includes("tcoder"))
-        continue;
-      agentType = "codex";
-      const isExec = /\bcodex\s+exec\b/.test(cmd);
-      label = isExec ? `Codex-exec\xB7#${proc.pid}` : `Codex-CLI\xB7${proc.tty}`;
-      summary = isExec ? "\u65E0\u5934 codex exec" : `\u7EC8\u7AEF CLI (${proc.tty})`;
+      if (cmd.includes("--remote ") && (cmd.includes("TCODER_BRIDGE_TOKEN") || cmd.includes("tcoder"))) {
+        agentType = "tcoder";
+        label = `T-Coder\xB7${proc.tty || `#${proc.pid}`}`;
+        summary = `\u7EC8\u7AEF TUI (${proc.tty})`;
+      } else {
+        agentType = "codex";
+        const isExec = /\bcodex\s+exec\b/.test(cmd);
+        label = isExec ? `Codex-exec\xB7#${proc.pid}` : `Codex-CLI\xB7${proc.tty}`;
+        summary = isExec ? "\u65E0\u5934 codex exec" : `\u7EC8\u7AEF CLI (${proc.tty})`;
+      }
     } else if (/^(?:\/\S+\/)?claude(?:\.exe)?(?:\s|$)/.test(cmd)) {
       agentType = "claude";
       const isHeadless = /\s(?:-p|--print)(?:\s|$)/.test(cmd);
@@ -11132,8 +11363,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
     button:hover { background: var(--btn-hover); border-color: var(--accent); }
     button.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; font-weight: 600; }
     .main { flex: 1; min-height: 0; display: flex; position: relative; }
-    .stage { flex: 1; min-width: 0; position: relative; overflow: hidden; cursor: grab; }
-    .stage:active { cursor: grabbing; }
+    .stage { flex: 1; min-width: 0; position: relative; overflow: hidden; cursor: default; }
+    .stage.free-cam { cursor: grab; }
+    .stage.free-cam:active { cursor: grabbing; }
     .stage.pointer { cursor: pointer; }
     canvas#world { width: 100%; height: 100%; display: block; }
     .hud-bottom-left { position: absolute; left: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; z-index: 12; }
@@ -11147,6 +11379,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
     .minimap-wrap { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 12; }
     .zoom-bar { display: flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--border); font-family: ui-monospace, monospace; font-size: 11px; }
     .zoom-bar button { padding: 1px 6px; border: none; background: transparent; font-weight: 700; font-size: 13px; }
+    .zoom-bar button:disabled { opacity: 0.35; cursor: not-allowed; }
+    .zoom-bar .lock-btn { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--card-2); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .zoom-bar .lock-btn.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; }
     canvas#minimap { border-radius: 8px; border: 1px solid var(--border); background: var(--card); cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,0.28); }
     aside { width: 292px; flex-shrink: 0; display: flex; flex-direction: column; background: var(--card); border-left: 1px solid var(--border); }
     @media (max-width: 920px) { aside { display: none; } }
@@ -11192,6 +11427,33 @@ function renderGatewayUiHtml(uiActionToken = "") {
     .inspector-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .inspector-actions select { background: var(--card-2); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; font-size: 11px; max-width: 150px; }
     .stage.dragging-actor { cursor: grabbing !important; }
+    /* Compact embedded mode (?embed=1) for T-Desk keep-alive iframe */
+    body.embed header { padding: 4px 10px; min-height: 36px; gap: 6px; }
+    body.embed .brand .pill#connLabel { display: none; }
+    body.embed #btnMode,
+    body.embed #btnDemoThrow,
+    body.embed #btnHideStale,
+    body.embed #btnRecompact,
+    body.embed #btnTheme { display: none !important; }
+    body.embed aside { width: 276px; }
+    body.embed.embed-no-aside aside { display: none; }
+    body.embed .hud-hint { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Direct click-to-command box in Inspector + compact floating command bar */
+    .cmd-box { margin-top: 8px; padding: 8px; border-radius: 8px; background: var(--card-2); border: 1px solid rgba(56,189,248,0.42); display: flex; flex-direction: column; gap: 6px; }
+    .cmd-box-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; color: var(--accent); }
+    .cmd-row { display: flex; gap: 5px; align-items: center; }
+    .cmd-input { flex: 1; min-width: 0; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 11.5px; outline: none; user-select: text; }
+    .cmd-input:focus { border-color: var(--accent); }
+    .cmd-send { padding: 5px 9px; font-size: 11px; font-weight: 600; background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; flex-shrink: 0; }
+    .cmd-send:disabled { opacity: 0.5; cursor: not-allowed; }
+    .cmd-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .cmd-chip { padding: 2px 6px; border-radius: 999px; font-size: 10.5px; background: var(--card); border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
+    .cmd-chip:hover { color: var(--fg); border-color: var(--accent); }
+    .cmd-float-bar { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 22; display: none; flex-direction: column; gap: 5px; width: min(520px, calc(100% - 28px)); padding: 8px 10px; border-radius: 10px; background: var(--card); border: 1px solid rgba(56,189,248,0.55); box-shadow: 0 10px 28px rgba(0,0,0,0.42); }
+    .cmd-float-bar.open { display: flex; }
+    @media (min-width: 921px) {
+      body:not(.embed-no-aside) .cmd-float-bar { display: none !important; }
+    }
   </style>
 </head>
 <body>
@@ -11209,6 +11471,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
       <div class="controls">
         <button id="btnFocusAll" title="\u56DE\u5230\u5168\u666F\u89C6\u89D2 (Esc)">\u5168\u666F</button>
         <button id="btnFocusPlaza" title="\u805A\u7126\u672A\u5165\u623F\u5EAD\u9662">\u5EAD\u9662</button>
+        <button id="btnViewLock" class="active" title="\u89C6\u89D2\u9501\u5B9A\u4E2D\uFF1A\u9ED8\u8BA4\u5168\u666F\uFF0C\u70B9\u51FB\u623F\u95F4\u805A\u7126\uFF0C\u70B9\u51FB\u7A7A\u767D\u56DE\u5168\u666F\uFF1B\u70B9\u6B64\u89E3\u9501\u540E\u53EF\u81EA\u7531\u6EDA\u8F6E\u7F29\u653E\u4E0E\u62D6\u52A8\u753B\u5E03">\uD83D\uDD12 \u9501\u5B9A\u89C6\u89D2</button>
         <button id="btnRecompact" title="\u6574\u7406\u5DE5\u4F4D\u4E0E\u623F\u95F4\u5C3A\u5BF8\uFF08\u6D88\u9664\u79BB\u623F\u7A7A\u4F4D\uFF09">\u6574\u7406\u5DE5\u4F4D</button>
         <button id="btnCurfew" title="\u5BB5\u7981\u6A21\u5F0F\uFF1A\u6240\u6709\u4EBA\u56DE\u81EA\u5DF1\u5DE5\u4F4D\u5750\u597D\uFF08\u6478\u9C7C\u4E5F\u5728\u5DE5\u4F4D\u4E0A\uFF0C\u4ECD\u53EF\u6B63\u5E38\u8BF4\u8BDD\u4E0E\u804A\u5929\uFF09">\u5BB5\u7981</button>
         <button id="btnHideStale" title="\u9690\u85CF\u8D85\u8FC7 24 \u5C0F\u65F6\u65E0\u6D3B\u52A8\u7684\u65E7\u623F\u95F4">\u8FC7\u6EE4\u65E7\u623F</button>
@@ -11224,6 +11487,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         <div id="emptyBanner" class="empty-banner">\u672C\u673A\u5F53\u524D\u6682\u65E0\u6D3B\u8DC3\u623F\u95F4\u6216\u4F1A\u8BDD\uFF0C\u53EF\u70B9\u53F3\u4E0A\u89D2\u300C\u6F14\u793A\u6A21\u5F0F\u300D\u9884\u89C8</div>
         <div id="toast" class="toast"></div>
         <div id="hoverTip" class="tooltip"></div>
+        <div id="cmdFloatBar" class="cmd-float-bar"></div>
 
         <div class="hud-bottom-left">
           <div id="legendPop" class="legend-pop">
@@ -11232,6 +11496,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
               <span><i class="swatch" style="background:#e07a3f"></i>Claude</span>
               <span><i class="swatch" style="background:#22c55e"></i>Codex</span>
               <span><i class="swatch" style="background:#6366f1"></i>Antigravity</span>
+              <span><i class="swatch" style="background:#7d54ec"></i>T-Coder</span>
+              <span><i class="swatch" style="background:#0ea5e9"></i>T-Desk</span>
               <span><i class="swatch" style="background:#d6b384"></i>CLI/\u672A\u77E5(\u7EB8\u7BB1)</span>
               <span><i class="swatch" style="background:#475569;border:1px dashed #38bdf8"></i>\u5916\u90E8\u8BBF\u5BA2</span>
               <span><i class="swatch" style="background:#fbbf24;border:1px solid #b45309"></i>\u91D1\u8272\u7687\u51A0 = \u623F\u95F4 Leader</span>
@@ -11258,9 +11524,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
         <div class="minimap-wrap">
           <div class="zoom-bar">
-            <button id="btnZoomOut">\u2212</button>
+            <button id="btnZoomLock" class="lock-btn active" title="\u5207\u6362\u89C6\u89D2\u9501\u5B9A / \u81EA\u7531\u6EDA\u52A8\u7F29\u653E">\uD83D\uDD12 \u5DF2\u9501</button>
+            <button id="btnZoomOut" title="\u7F29\u5C0F\uFF08\u9700\u5148\u89E3\u9501\u89C6\u89D2\uFF09" disabled>\u2212</button>
             <span id="zoomLabel">90%</span>
-            <button id="btnZoomIn">+</button>
+            <button id="btnZoomIn" title="\u653E\u5927\uFF08\u9700\u5148\u89E3\u9501\u89C6\u89D2\uFF09" disabled>+</button>
           </div>
           <canvas id="minimap" width="196" height="122"></canvas>
         </div>
@@ -11308,6 +11575,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
     const inspectorEl = document.getElementById('inspector');
     const btnFollow = document.getElementById('btnFollow');
     const zoomLabel = document.getElementById('zoomLabel');
+    const btnViewLock = document.getElementById('btnViewLock');
+    const btnZoomLock = document.getElementById('btnZoomLock');
+    const btnZoomIn = document.getElementById('btnZoomIn');
+    const btnZoomOut = document.getElementById('btnZoomOut');
     const roomTabsEl = document.getElementById('roomTabs');
     const connDot = document.getElementById('connDot');
     const connLabel = document.getElementById('connLabel');
@@ -11321,6 +11592,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
     const hoverTip = document.getElementById('hoverTip');
     const focusHint = document.getElementById('focusHint');
     const toastEl = document.getElementById('toast');
+    const cmdFloatBar = document.getElementById('cmdFloatBar');
     const confirmModal = document.getElementById('confirmModal');
     const modalTitleEl = document.getElementById('modalTitle');
     const modalBodyEl = document.getElementById('modalBody');
@@ -11496,6 +11768,15 @@ function renderGatewayUiHtml(uiActionToken = "") {
     let mapTheme = 'dark';
     let demoMode = false;
     let hideStaleRooms = false;
+    const urlParams = new URLSearchParams(window.location.search || '');
+    const isEmbedMode = urlParams.get('embed') === '1' || urlParams.get('embed') === 'true';
+    const initialRoomParam = (urlParams.get('room') || '').trim();
+    const embedHideAside = urlParams.get('aside') === '0' || urlParams.get('compact') === '1';
+    let pendingInitialRoom = initialRoomParam || null;
+    if (isEmbedMode) {
+      document.body.classList.add('embed');
+      if (embedHideAside) document.body.classList.add('embed-no-aside');
+    }
     let curfewMode = false;
     try { curfewMode = localStorage.getItem('abg_ui_curfew') === '1'; } catch {}
     const btnCurfew = document.getElementById('btnCurfew');
@@ -11506,6 +11787,49 @@ function renderGatewayUiHtml(uiActionToken = "") {
     let lastHoveredActorId = null;
     let followSelected = false;
     let userHasCamera = false;
+    let cameraLocked = true;
+    let lockHintCooldownAt = 0;
+
+    function syncCameraLockUi() {
+      stageWrap.classList.toggle('free-cam', !cameraLocked);
+      if (btnViewLock) {
+        btnViewLock.classList.toggle('active', cameraLocked);
+        btnViewLock.textContent = cameraLocked ? '\uD83D\uDD12 \u9501\u5B9A\u89C6\u89D2' : '\uD83D\uDD13 \u81EA\u7531\u89C6\u89D2';
+        btnViewLock.title = cameraLocked
+          ? '\u89C6\u89D2\u5DF2\u9501\u5B9A\uFF1A\u9ED8\u8BA4\u5168\u666F\uFF0C\u70B9\u51FB\u623F\u95F4\u805A\u7126\uFF0C\u79FB\u51FA/\u70B9\u7A7A\u767D\u56DE\u5168\u666F\uFF1B\u70B9\u6B64\u89E3\u9501\u540E\u53EF\u6EDA\u8F6E\u7F29\u653E\u4E0E\u62D6\u52A8\u753B\u5E03'
+          : '\u81EA\u7531\u89C6\u89D2\u5DF2\u5F00\u542F\uFF1A\u652F\u6301\u6EDA\u8F6E\u7F29\u653E\u4E0E\u62D6\u52A8\u753B\u5E03\uFF1B\u70B9\u6B64\u91CD\u65B0\u9501\u5B9A\u89C6\u89D2';
+      }
+      if (btnZoomLock) {
+        btnZoomLock.classList.toggle('active', cameraLocked);
+        btnZoomLock.textContent = cameraLocked ? '\uD83D\uDD12 \u5DF2\u9501' : '\uD83D\uDD13 \u81EA\u7531';
+      }
+      if (btnZoomIn) btnZoomIn.disabled = cameraLocked;
+      if (btnZoomOut) btnZoomOut.disabled = cameraLocked;
+      renderRoomTabs();
+    }
+
+    function setCameraLocked(nextLocked, silent) {
+      cameraLocked = Boolean(nextLocked);
+      if (cameraLocked) {
+        userHasCamera = false;
+        followSelected = false;
+        btnFollow.classList.remove('active');
+        if (focusedRoomId && zoneById.has(focusedRoomId)) {
+          focusRoom(focusedRoomId);
+        } else {
+          focusAll(false);
+        }
+      }
+      syncCameraLockUi();
+      if (!silent) {
+        showToast(
+          cameraLocked
+            ? '\u5DF2\u9501\u5B9A\u89C6\u89D2\uFF1A\u9ED8\u8BA4\u5168\u666F\uFF0C\u70B9\u623F\u95F4\u805A\u7126\uFF0C\u70B9\u7A7A\u767D\u56DE\u5230\u5168\u666F'
+            : '\u5DF2\u89E3\u9501\u89C6\u89D2\uFF1A\u73B0\u5728\u53EF\u4EE5\u81EA\u7531\u6EDA\u8F6E\u7F29\u653E\u4E0E\u62D6\u52A8\u753B\u5E03',
+          false,
+        );
+      }
+    }
     let time = 0;
     let es = null;
     let lastSnapshot = null;
@@ -11523,6 +11847,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
      */
     const roomSeatSlots = new Map();
     const roomHighWater = new Map();
+    /** Smooth visual interpolation states for room bounds, desks, and reorg flash bursts! */
+    const zoneAnimState = new Map();
+    const deskAnimState = new Map();
     const plazaSeatSlots = new Map();
     let plazaHighWaterCols = 0;
     let plazaHighWaterRows = 0;
@@ -11540,11 +11867,13 @@ function renderGatewayUiHtml(uiActionToken = "") {
     const WALL_H = 22;
 
     const AGENT_STYLE = {
-      claude:  { name: 'Claude',      jacket: '#d97236', trim: '#f5b076', dark: '#8d3f18', skin: '#f6d2b6', hair: '#3b2419', glow: '#f97316' },
-      codex:   { name: 'Codex',       jacket: '#1ea355', trim: '#6ee7b7', dark: '#115e32', skin: '#f4d3b8', hair: '#1d293b', glow: '#22c55e' },
-      agy:     { name: 'Antigravity', jacket: '#5755d6', trim: '#a5b4fc', dark: '#312e81', skin: '#f5d6be', hair: '#1f2347', glow: '#818cf8' },
-      cli:     { name: 'CLI',         jacket: '#64748b', trim: '#cbd5e1', dark: '#334155', skin: '#e6c5a7', hair: '#334155', glow: '#94a3b8' },
-      unknown: { name: '\u672A\u77E5/CLI',    jacket: '#7c6a56', trim: '#e2c496', dark: '#4c3f32', skin: '#d8b485', hair: '#4c3f32', glow: '#d6b384' },
+      claude:  { name: 'Claude',      short: 'Claude', pillBg: 'rgba(180,83,9,0.92)',   pillFg: '#fed7aa', jacket: '#d97236', trim: '#f5b076', dark: '#8d3f18', skin: '#f6d2b6', hair: '#3b2419', glow: '#f97316' },
+      codex:   { name: 'Codex',       short: 'Codex',  pillBg: 'rgba(21,128,61,0.92)',  pillFg: '#bbf7d0', jacket: '#1ea355', trim: '#6ee7b7', dark: '#115e32', skin: '#f4d3b8', hair: '#1d293b', glow: '#22c55e' },
+      agy:     { name: 'Antigravity', short: 'AGY',    pillBg: 'rgba(67,56,202,0.92)',  pillFg: '#c7d2fe', jacket: '#5755d6', trim: '#a5b4fc', dark: '#312e81', skin: '#f5d6be', hair: '#1f2347', glow: '#818cf8' },
+      tcoder:  { name: 'T-Coder',     short: 'T-Coder',pillBg: 'rgba(85,0,200,0.92)',   pillFg: '#e9d5ff', jacket: '#7d54ec', trim: '#c9b3ff', dark: '#5500c8', skin: '#f5d6be', hair: '#2a1854', glow: '#a586f6' },
+      tdesk:   { name: 'T-Desk',      short: 'T-Desk', pillBg: 'rgba(3,105,161,0.92)',  pillFg: '#bae6fd', jacket: '#0ea5e9', trim: '#7dd3fc', dark: '#0369a1', skin: '#f5d6be', hair: '#0c4a6e', glow: '#38bdf8' },
+      cli:     { name: 'CLI',         short: 'CLI',    pillBg: 'rgba(51,65,85,0.92)',   pillFg: '#cbd5e1', jacket: '#64748b', trim: '#cbd5e1', dark: '#334155', skin: '#e6c5a7', hair: '#334155', glow: '#94a3b8' },
+      unknown: { name: '\u672A\u77E5/CLI',    short: 'CLI',    pillBg: 'rgba(76,63,50,0.92)',   pillFg: '#e2c496', jacket: '#7c6a56', trim: '#e2c496', dark: '#4c3f32', skin: '#d8b485', hair: '#4c3f32', glow: '#d6b384' },
     };
 
     const STATUS_COLOR = {
@@ -11735,39 +12064,47 @@ function renderGatewayUiHtml(uiActionToken = "") {
       return maxSlot + 1;
     }
 
-    function computeRoomLayout(room, nowMs) {
-      const peers = room.peers || [];
-      const regulars = peers.filter(p => p.local || p.pairedMachine);
-      const visitors = peers.filter(p => !p.local && !p.pairedMachine);
-      const hasRemote = peers.some(p => !p.local);
-      let slotMap = roomSeatSlots.get(room.roomId);
+    function remoteHostKeyForPeer(p) {
+      if (p.local) return null;
+      const label = p.pairedMachineLabel || p.remoteHost || '\u8FDC\u7A0B\u673A\u5668';
+      return (p.pairedMachine ? 'paired:' : 'ext:') + label;
+    }
+
+    function computeRoomLayoutForPeers(roomKey, peers, hasCrossMachineLink, isStale, hasExternalVisitorZone) {
+      const nPeers = peers || [];
+      let slotMap = roomSeatSlots.get(roomKey);
       if (!slotMap) {
         slotMap = new Map();
-        roomSeatSlots.set(room.roomId, slotMap);
+        roomSeatSlots.set(roomKey, slotMap);
       }
-      const slotCount = Math.max(1, allocateStickySlots(slotMap, regulars.map(p => p.peerId)));
-      const prevHW = roomHighWater.get(room.roomId);
-      const targetCols = slotCount <= 2 ? slotCount : slotCount <= 6 ? 3 : slotCount <= 12 ? 4 : 5;
-      // Keep columns sticky once set so existing peers stay in the exact same (col, row) coordinates!
-      const cols = prevHW ? prevHW.cols : targetCols;
+      const slotCount = Math.max(1, allocateStickySlots(slotMap, nPeers.map(p => p.peerId)));
+      const prevHW = roomHighWater.get(roomKey);
+      const targetCols = slotCount <= 1 ? 1 : slotCount <= 2 ? 2 : slotCount <= 6 ? 3 : slotCount <= 12 ? 4 : 5;
+      // Monotonically expand columns horizontally as more peers join (1 -> 2 -> 3 -> 4 -> 5), NEVER lock at 1 col!
+      const cols = prevHW ? Math.max(prevHW.cols, targetCols) : targetCols;
+      const expandedCols = Boolean(prevHW && cols > prevHW.cols);
       const neededRows = Math.max(1, Math.ceil(slotCount / cols));
-      const rows = prevHW ? Math.max(prevHW.rows, neededRows) : neededRows;
+      // When columns expand, recompute rows for the new wider matrix so no dead vertical void remains;
+      // otherwise keep monotonic row height so existing desks never jump up/down.
+      const rows = prevHW && !expandedCols ? Math.max(prevHW.rows, neededRows) : neededRows;
       const deskStepX = 116;
       const deskStepY = 98;
-      const padX = 46;
-      const visitorW = visitors.length > 0 ? 128 : (prevHW ? prevHW.visitorW : 0);
-      const minRoomW = cols === 1 ? 260 : cols === 2 ? 330 : 370;
+      const padX = 42;
+      const visitorW = hasExternalVisitorZone ? 104 : (prevHW ? prevHW.visitorW : 0);
+      const minRoomW = cols === 1 ? 248 : cols === 2 ? 324 : 370;
       const gridW = cols * deskStepX;
-      const rawW = Math.max(minRoomW, padX * 2 + gridW + visitorW + (visitorW > 0 ? 22 : 0));
+      const rawW = Math.max(minRoomW, padX * 2 + gridW + visitorW + (visitorW > 0 ? 18 : 0));
       const w = prevHW ? Math.max(prevHW.w, rawW) : rawW;
-      const visitorMinH = visitors.length > 0 ? Math.max(130, 52 + visitors.length * 42) : 0;
-      const mainH = WALL_H + 56 + rows * deskStepY + 66;
-      const rawH = Math.max(246, mainH, WALL_H + 46 + visitorMinH);
-      const h = prevHW ? Math.max(prevHW.h, rawH) : rawH;
-      roomHighWater.set(room.roomId, { cols, rows, w, h, visitorW });
+      const mainH = WALL_H + 56 + rows * deskStepY + 62;
+      const rawH = Math.max(236, mainH);
+      const h = prevHW && !expandedCols ? Math.max(prevHW.h, rawH) : rawH;
+      roomHighWater.set(roomKey, { cols, rows, w, h, visitorW });
       return {
-        regulars, visitors, hasRemote, cols, rows, deskStepX, deskStepY, visitorW, w, h, slotMap,
-        stale: isRoomStale(room, nowMs),
+        peers: nPeers,
+        hasRemote: Boolean(hasCrossMachineLink),
+        cols, rows, deskStepX, deskStepY, visitorW, w, h, slotMap,
+        expandedCols,
+        stale: Boolean(isStale),
       };
     }
 
@@ -11790,20 +12127,58 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
     function inferSurface(peer) {
       if (peer.surface === 'gui' || peer.surface === 'cli') return peer.surface;
-      if (peer.agentType === 'agy') return 'gui';
+      if (peer.agentType === 'agy' || peer.agentType === 'tdesk') return 'gui';
       return 'cli';
     }
 
     function placeDeskSlot(z, d, idx, ownerId, ownerName, agentType, surface) {
+      const animKey = ownerId ? ((z || 'room') + '\x00' + ownerId) : null;
+      const prev = animKey ? deskAnimState.get(animKey) : null;
+      const movedDist = prev ? Math.hypot(prev.x - d.x, prev.y - d.y) : 0;
+      const animX = prev ? prev.x : d.x;
+      const animY = prev ? prev.y : d.y;
+      const reorgFlash = prev && movedDist > 6 ? 1.0 : (prev ? (prev.reorgFlash || 0) : 0);
+      if (animKey) {
+        deskAnimState.set(animKey, { x: animX, y: animY, tx: d.x, ty: d.y, reorgFlash });
+      }
       return {
         x: d.x,
         y: d.y,
+        animX,
+        animY,
+        animKey,
+        reorgFlash,
         slotIndex: idx,
         ownerId: ownerId || null,
         ownerName: ownerName || '',
         agentType: agentType || 'unknown',
         surface: surface || 'cli',
       };
+    }
+
+    function attachZoneAnimState(z, meta) {
+      const prev = zoneAnimState.get(z.id);
+      if (!prev) {
+        const st = {
+          animX: z.x, animY: z.y, animW: z.w, animH: z.h,
+          reorgFlash: 0,
+          reorgNoticeText: '',
+          reorgNoticeTtl: 0,
+        };
+        zoneAnimState.set(z.id, st);
+        z.animX = st.animX; z.animY = st.animY; z.animW = st.animW; z.animH = st.animH;
+        z.reorgFlash = 0; z.reorgNoticeText = ''; z.reorgNoticeTtl = 0;
+        return;
+      }
+      if (meta && meta.expandedCols) {
+        prev.reorgFlash = 1.0;
+        prev.reorgNoticeText = '\u2728 \u81EA\u52A8\u6269\u5EFA\u5DE5\u4F4D (' + meta.cols + '\u5217)';
+        prev.reorgNoticeTtl = 2.4;
+      }
+      z.animX = prev.animX; z.animY = prev.animY; z.animW = prev.animW; z.animH = prev.animH;
+      z.reorgFlash = prev.reorgFlash || 0;
+      z.reorgNoticeText = prev.reorgNoticeText || '';
+      z.reorgNoticeTtl = prev.reorgNoticeTtl || 0;
     }
 
     function seatPosForDesk(d) {
@@ -11844,12 +12219,61 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const roomGapY = 34;
       const maxRowW = 1120;
 
+      // Separate local peers (inside local hostFrame) vs remote peers (inside each remote machine's OWN device frame!).
+      // Cross-machine rooms appear as matching rooms inside each participating machine chassis, linked by glowing channels!
+      const activeRoomSlotKeys = new Set();
+      const remoteHostBuckets = new Map();
+      const localRoomEntries = [];
+
+      for (const r of filteredRooms) {
+        const allPeers = r.peers || [];
+        const localPeers = allPeers.filter(p => p.local);
+        const remotePeers = allPeers.filter(p => !p.local);
+        const hasRemote = remotePeers.length > 0;
+        const hasExternalRemote = remotePeers.some(p => !p.pairedMachine);
+        const stale = isRoomStale(r, nowMs);
+        activeRoomSlotKeys.add(r.roomId);
+        localRoomEntries.push({
+          room: r,
+          localPeers,
+          totalPeerCount: allPeers.length,
+          hasRemote,
+          hasExternalRemote,
+          stale,
+        });
+        for (const p of remotePeers) {
+          const rKey = remoteHostKeyForPeer(p);
+          let hostRec = remoteHostBuckets.get(rKey);
+          if (!hostRec) {
+            hostRec = {
+              key: rKey,
+              label: p.pairedMachineLabel || p.remoteHost || '\u8FDC\u7A0B\u673A\u5668',
+              remoteIp: p.remoteHost || '',
+              paired: Boolean(p.pairedMachine),
+              rooms: new Map(),
+              totalPeers: 0,
+            };
+            remoteHostBuckets.set(rKey, hostRec);
+          }
+          if (p.remoteHost && !hostRec.remoteIp) hostRec.remoteIp = p.remoteHost;
+          if (p.pairedMachine) hostRec.paired = true;
+          let rRoom = hostRec.rooms.get(r.roomId);
+          if (!rRoom) {
+            rRoom = { room: r, peers: [], stale };
+            hostRec.rooms.set(r.roomId, rRoom);
+          }
+          rRoom.peers.push(p);
+          hostRec.totalPeers++;
+          activeRoomSlotKeys.add(rKey + '::' + r.roomId);
+        }
+      }
+
       // Clean up sticky maps for rooms that completely disappeared from snapshot
-      const activeRoomIdSet = new Set(filteredRooms.map(r => r.roomId));
-      for (const rid of [...roomSeatSlots.keys()]) {
-        if (!activeRoomIdSet.has(rid)) {
-          roomSeatSlots.delete(rid);
-          roomHighWater.delete(rid);
+      for (const rk of [...roomSeatSlots.keys()]) {
+        if (!activeRoomSlotKeys.has(rk)) {
+          roomSeatSlots.delete(rk);
+          roomHighWater.delete(rk);
+          zoneAnimState.delete(rk);
         }
       }
 
@@ -11859,14 +12283,23 @@ function renderGatewayUiHtml(uiActionToken = "") {
       let rowH = 0;
       let contentRight = hostPadX + 520;
 
-      for (const r of filteredRooms) {
-        const m = computeRoomLayout(r, nowMs);
+      for (const entry of localRoomEntries) {
+        const m = computeRoomLayoutForPeers(entry.room.roomId, entry.localPeers, entry.hasRemote, entry.stale, entry.hasExternalRemote);
         if (curX > hostPadX && curX + m.w > maxRowW) {
           curX = hostPadX;
           curY += rowH + roomGapY;
           rowH = 0;
         }
-        roomRects.push({ room: r, meta: m, x: curX, y: curY, w: m.w, h: m.h });
+        roomRects.push({
+          room: entry.room,
+          meta: m,
+          totalPeerCount: entry.totalPeerCount,
+          hasExternalRemote: entry.hasExternalRemote,
+          x: curX,
+          y: curY,
+          w: m.w,
+          h: m.h,
+        });
         contentRight = Math.max(contentRight, curX + m.w);
         curX += m.w + roomGapX;
         rowH = Math.max(rowH, m.h);
@@ -11913,77 +12346,27 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
       const seenIds = new Set();
 
-      // Build rooms
-      for (const rr of roomRects) {
-        const { room, meta, x, y, w, h } = rr;
-        const mainAreaW = w - meta.visitorW - (meta.visitorW > 0 ? 18 : 0);
-        const gridW = meta.cols * meta.deskStepX;
-        const gridOriginX = x + Math.max(28, (mainAreaW - gridW) / 2);
-        const gridOriginY = y + WALL_H + 54;
-
-        const desks = [];
-        const deskByPeerId = new Map();
-        for (let i = 0; i < meta.regulars.length; i++) {
-          const p = meta.regulars[i];
-          const slotIdx = meta.slotMap.get(p.peerId) ?? i;
-          const col = slotIdx % meta.cols;
-          const row = Math.floor(slotIdx / meta.cols);
-          const dx = Math.round(gridOriginX + col * meta.deskStepX + meta.deskStepX * 0.5);
-          const dy = Math.round(gridOriginY + row * meta.deskStepY);
-          const desk = placeDeskSlot(null, { x: dx, y: dy }, slotIdx, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
-          desks.push(desk);
-          deskByPeerId.set(p.peerId, desk);
+      // Shared helper to instantiate or update a peer actor inside its owning machine's room zone
+      const upsertRoomPeerActor = (room, z, p, myDesk) => {
+        const aid = 'peer:' + room.roomId + ':' + p.peerId;
+        seenIds.add(aid);
+        const trust = inferTrust(p);
+        const state = inferState(p);
+        const surface = inferSurface(p);
+        let homeX, homeY;
+        if (myDesk) {
+          const seat = seatPosForDesk(myDesk);
+          homeX = seat.x; homeY = seat.y;
+        } else {
+          homeX = z.x + z.w * 0.5; homeY = z.y + z.h - 40;
         }
 
-        const visitorArea = meta.visitors.length > 0
-          ? { x: x + w - meta.visitorW - 14, y: y + WALL_H + 14, w: meta.visitorW, h: h - WALL_H - 28 }
-          : null;
-        const portal = meta.hasRemote ? { x: x + w - 24, y: y + WALL_H + 34 } : null;
-
-        const z = {
-          id: room.roomId,
-          label: room.roomId,
-          type: 'room',
-          locked: Boolean(room.locked),
-          stale: meta.stale,
-          hasRemote: meta.hasRemote,
-          x, y, w, h,
-          floorY: y + WALL_H,
-          desks,
-          visitorArea,
-          portal,
-          peerCount: (room.peers || []).length,
-        };
-        zones.push(z);
-        zoneById.set(z.id, z);
-
-        let visIdx = 0;
-        for (const p of (room.peers || [])) {
-          const aid = 'peer:' + room.roomId + ':' + p.peerId;
-          seenIds.add(aid);
-          const trust = inferTrust(p);
-          const state = inferState(p);
-          const surface = inferSurface(p);
-          const myDesk = deskByPeerId.get(p.peerId) || null;
-          let homeX, homeY;
-          if (myDesk) {
-            const seat = seatPosForDesk(myDesk);
-            homeX = seat.x; homeY = seat.y;
-          } else if (visitorArea) {
-            const stepY = Math.max(40, (visitorArea.h - 46) / Math.max(1, meta.visitors.length));
-            homeX = Math.round(visitorArea.x + visitorArea.w * 0.5);
-            homeY = Math.round(visitorArea.y + 34 + visIdx * stepY);
-            visIdx++;
-          } else {
-            homeX = x + w * 0.5; homeY = y + h - 40;
-          }
-
-          let a = actorById.get(aid);
-          if (!a) {
-            // Check if this peer just landed from a user drag-and-drop -> spawn at exact drop spot & walk to seat!
-            let initX = homeX, initY = homeY;
-            let dropBubble = null;
-            let spawnedFresh = false;
+        let a = actorById.get(aid);
+        if (!a) {
+          let initX = homeX, initY = homeY;
+          let dropBubble = null;
+          let spawnedFresh = false;
+          if (p.local) {
             for (const [key, drop] of [...pendingDrops.entries()]) {
               if (drop.targetRoomId === room.roomId && (Date.now() - drop.ts < 8000)) {
                 const matchName = drop.name && (p.displayName || '').includes(drop.name.replace(/^#d+s+/, ''));
@@ -11998,132 +12381,484 @@ function renderGatewayUiHtml(uiActionToken = "") {
                 }
               }
             }
-            // Genuine new arrival into an already-loaded room -> crisp emerald warp-in beam + landing bounce!
-            let spawnBeam = 0;
-            if (!spawnedFresh && hasLoadedInitialSnapshot) {
-              spawnBeam = 1.0;
-              dropBubble = { text: '\u62A5\u5230\uFF01', ttl: 2.2, maxTtl: 2.2, kind: 'chat', ambient: false };
-              rings.push({ x: initX, y: initY - 6, r: 6, maxR: 46, alpha: 0.9, color: '#22c55e' });
-              spawnParticles(initX, initY - 18, '#34d399', 14);
-            }
-            a = {
-              id: aid,
-              actorKind: 'peer',
-              movable: Boolean(p.movable),
-              peerId: p.peerId,
-              roomId: room.roomId,
-              zone: z,
-              name: p.displayName || p.peerId,
-              agent: AGENT_STYLE[p.agentType] ? p.agentType : 'unknown',
-              surface,
-              isLeader: Boolean(p.isLeader),
-              role: p.role || (p.isLeader ? '\u623F\u4E3B' : ''),
-              joinNumber: p.joinNumber,
-              modeTag: p.modeTag || '',
-              trust,
-              state,
-              activitySummary: (p.activity && p.activity.summary) || '',
-              activityUpdatedAt: (p.activity && p.activity.updatedAt) || 0,
-              lastWorkedAt: typeof p.lastWorkedAt === 'number' && p.lastWorkedAt > 0 ? p.lastWorkedAt : 0,
-              remoteHost: p.remoteHost || '',
-              pairedMachineLabel: p.pairedMachineLabel || '',
-              recentMsgCount: p.recentMsgCount || 0,
-              backlogCount: p.backlogCount || 0,
-              connected: Boolean(p.connected),
-              offline: Boolean(p.offline),
-              windowOpen: p.windowOpen,
-              desk: myDesk,
-              x: initX, y: initY,
-              homeX, homeY,
-              tx: homeX, ty: homeY,
-              waypoints: [],
-              facing: 1,
-              walkPhase: (hashStr(aid) % 100) * 0.1,
-              moving: false,
-              wanderWait: 1.0 + (hashStr(aid) % 30) * 0.12,
-              chatterWait: 2.2 + (hashStr(aid) % 45) * 0.22,
-              greetCooldown: 0,
-              idleMode: (hashStr(aid) % 3 === 0 && myDesk) ? 'slack' : 'roam',
-              idleModeTimer: 6 + (hashStr(aid) % 10),
-              headingToDeskTimer: 0,
-              chatPartnerId: null,
-              chatScript: null,
-              chatStep: 0,
-              chatTimer: 0,
-              bubble: dropBubble,
-              hitFlash: dropBubble ? 1.0 : 0,
-              spawnBeam,
-              selectPop: spawnBeam > 0 ? 0.9 : 0,
-              waveTimer: spawnBeam > 0 ? 1.2 : 0,
-              mailboxCount: p.backlogCount || 0,
-              stuckTime: 0,
-              hash: hashStr(aid),
-            };
-            resolveActorStaticCollisions(a);
-            actorById.set(aid, a);
-          } else {
-            const prevZoneX = a.zone ? a.zone.x : z.x;
-            const prevZoneY = a.zone ? a.zone.y : z.y;
-            const zoneMoved = Math.abs(prevZoneX - z.x) > 2 || Math.abs(prevZoneY - z.y) > 2;
-            const layoutMoved = Math.hypot(a.homeX - homeX, a.homeY - homeY) > 6 || a.zone?.id !== z.id || zoneMoved;
-            const prevState = a.state;
+          }
+          let spawnBeam = 0;
+          if (!spawnedFresh && hasLoadedInitialSnapshot) {
+            spawnBeam = 1.0;
+            dropBubble = { text: p.local ? '\u62A5\u5230\uFF01' : '\u8DE8\u673A\u8FDE\u5165\uFF01', ttl: 2.2, maxTtl: 2.2, kind: 'chat', ambient: false };
+            rings.push({ x: initX, y: initY - 6, r: 6, maxR: 46, alpha: 0.9, color: p.local ? '#22c55e' : '#38bdf8' });
+            spawnParticles(initX, initY - 18, p.local ? '#34d399' : '#38bdf8', 14);
+          }
+          a = {
+            id: aid,
+            actorKind: 'peer',
+            movable: Boolean(p.movable && p.local),
+            peerId: p.peerId,
+            sessionKey: p.sessionKey || '',
+            roomId: room.roomId,
+            homeZoneId: z.id,
+            zoneId: z.id,
+            zone: z,
+            visitingZoneId: null,
+            inCorridor: false,
+            visitTimer: 0,
+            name: p.displayName || p.peerId,
+            agent: AGENT_STYLE[p.agentType] ? p.agentType : 'unknown',
+            surface,
+            isLeader: Boolean(p.isLeader),
+            role: p.role || (p.isLeader ? '\u623F\u4E3B' : ''),
+            joinNumber: p.joinNumber,
+            modeTag: p.modeTag || '',
+            trust,
+            state,
+            activitySummary: (p.activity && p.activity.summary) || '',
+            activityUpdatedAt: (p.activity && p.activity.updatedAt) || 0,
+            lastWorkedAt: typeof p.lastWorkedAt === 'number' && p.lastWorkedAt > 0 ? p.lastWorkedAt : 0,
+            remoteHost: p.remoteHost || '',
+            pairedMachineLabel: p.pairedMachineLabel || '',
+            recentMsgCount: p.recentMsgCount || 0,
+            backlogCount: p.backlogCount || 0,
+            connected: Boolean(p.connected),
+            offline: Boolean(p.offline),
+            windowOpen: p.windowOpen,
+            desk: myDesk,
+            x: initX, y: initY,
+            homeX, homeY,
+            tx: homeX, ty: homeY,
+            waypoints: [],
+            facing: 1,
+            walkPhase: (hashStr(aid) % 100) * 0.1,
+            moving: false,
+            wanderWait: 1.0 + (hashStr(aid) % 30) * 0.12,
+            chatterWait: 2.2 + (hashStr(aid) % 45) * 0.22,
+            greetCooldown: 0,
+            idleMode: (hashStr(aid) % 3 === 0 && myDesk) ? 'slack' : 'roam',
+            idleModeTimer: 6 + (hashStr(aid) % 10),
+            headingToDeskTimer: 0,
+            chatPartnerId: null,
+            chatScript: null,
+            chatStep: 0,
+            chatTimer: 0,
+            bubble: dropBubble,
+            hitFlash: dropBubble ? 1.0 : 0,
+            spawnBeam,
+            selectPop: spawnBeam > 0 ? 0.9 : 0,
+            waveTimer: spawnBeam > 0 ? 1.2 : 0,
+            mailboxCount: p.backlogCount || 0,
+            stuckTime: 0,
+            hash: hashStr(aid),
+          };
+          resolveActorStaticCollisions(a);
+          actorById.set(aid, a);
+        } else {
+          const prevZoneX = a.homeZone ? a.homeZone.x : (a.zone ? a.zone.x : z.x);
+          const prevZoneY = a.homeZone ? a.homeZone.y : (a.zone ? a.zone.y : z.y);
+          const prevHomeX = a.homeX;
+          const prevHomeY = a.homeY;
+          const zoneMoved = Math.abs(prevZoneX - z.x) > 2 || Math.abs(prevZoneY - z.y) > 2;
+          const switchedHomeZone = (a.homeZoneId || a.zone?.id) !== z.id;
+          const seatShifted = Math.hypot(prevHomeX - homeX, prevHomeY - homeY) > 6;
+          const layoutMoved = seatShifted || switchedHomeZone || zoneMoved;
+          const prevState = a.state;
+          a.homeZoneId = z.id;
+          a.homeZone = z;
+          if (!a.visitingZoneId && !a.inCorridor) {
             a.zone = z;
-            a.actorKind = 'peer';
-            a.movable = Boolean(p.movable);
-            a.roomId = room.roomId;
-            a.name = p.displayName || p.peerId;
-            a.agent = AGENT_STYLE[p.agentType] ? p.agentType : 'unknown';
-            a.surface = surface;
-            a.isLeader = Boolean(p.isLeader);
-            a.role = p.role || (p.isLeader ? '\u623F\u4E3B' : '');
-            a.joinNumber = p.joinNumber;
-            a.modeTag = p.modeTag || '';
-            a.trust = trust;
-            a.state = state;
-            a.activitySummary = (p.activity && p.activity.summary) || '';
-            if (a.activitySummary && a.activitySummary !== a._lastSpokenSummary && (state === 'busy' || state === 'super')) {
-              a._lastSpokenSummary = a.activitySummary;
-              if (!a.bubble || a.bubble.ambient) {
-                const txt = chkPrivacy.checked ? '\u5904\u7406\u4EFB\u52A1\u4E2D\u2026' : shortLabel(a.activitySummary, 18);
-                a.bubble = { text: txt, ttl: 3.4, maxTtl: 3.4, kind: 'work', ambient: true };
-                a.chatterWait = 7.5 + Math.random() * 5;
-              }
+            a.zoneId = z.id;
+          } else if (a.visitingZoneId && zoneById.has(a.visitingZoneId)) {
+            a.zone = zoneById.get(a.visitingZoneId);
+            a.zoneId = a.visitingZoneId;
+          }
+          a.actorKind = 'peer';
+          a.movable = Boolean(p.movable && p.local);
+          a.sessionKey = p.sessionKey || a.sessionKey || '';
+          a.roomId = room.roomId;
+          a.name = p.displayName || p.peerId;
+          a.agent = AGENT_STYLE[p.agentType] ? p.agentType : 'unknown';
+          a.surface = surface;
+          a.isLeader = Boolean(p.isLeader);
+          a.role = p.role || (p.isLeader ? '\u623F\u4E3B' : '');
+          a.joinNumber = p.joinNumber;
+          a.modeTag = p.modeTag || '';
+          a.trust = trust;
+          a.state = state;
+          a.activitySummary = (p.activity && p.activity.summary) || '';
+          if (a.activitySummary && a.activitySummary !== a._lastSpokenSummary && (state === 'busy' || state === 'super')) {
+            a._lastSpokenSummary = a.activitySummary;
+            if (!a.bubble || a.bubble.ambient) {
+              const txt = chkPrivacy.checked ? '\u5904\u7406\u4EFB\u52A1\u4E2D\u2026' : shortLabel(a.activitySummary, 18);
+              a.bubble = { text: txt, ttl: 3.4, maxTtl: 3.4, kind: 'work', ambient: true };
+              a.chatterWait = 7.5 + Math.random() * 5;
             }
-            a.activityUpdatedAt = (p.activity && p.activity.updatedAt) || 0;
-            if (state === 'busy' || state === 'super') {
-              a.lastWorkedAt = Date.now();
-            } else if (typeof p.lastWorkedAt === 'number' && p.lastWorkedAt > 0) {
-              a.lastWorkedAt = p.lastWorkedAt;
-            }
-            a.remoteHost = p.remoteHost || '';
-            a.pairedMachineLabel = p.pairedMachineLabel || '';
-            a.recentMsgCount = p.recentMsgCount || 0;
-            a.backlogCount = p.backlogCount || 0;
-            a.connected = Boolean(p.connected);
-            a.offline = Boolean(p.offline);
-            a.windowOpen = p.windowOpen;
-            a.desk = myDesk;
-            a.homeX = homeX; a.homeY = homeY;
-            if (p.backlogCount) a.mailboxCount = Math.max(a.mailboxCount, p.backlogCount);
-            if (layoutMoved) {
-              // Shift roaming actor by the exact zone delta so everyone rides smoothly with their room/courtyard!
+          }
+          a.activityUpdatedAt = (p.activity && p.activity.updatedAt) || 0;
+          if (state === 'busy' || state === 'super') {
+            a.lastWorkedAt = Date.now();
+          } else if (typeof p.lastWorkedAt === 'number' && p.lastWorkedAt > 0) {
+            a.lastWorkedAt = p.lastWorkedAt;
+          }
+          a.remoteHost = p.remoteHost || '';
+          a.pairedMachineLabel = p.pairedMachineLabel || '';
+          a.recentMsgCount = p.recentMsgCount || 0;
+          a.backlogCount = p.backlogCount || 0;
+          a.connected = Boolean(p.connected);
+          a.offline = Boolean(p.offline);
+          a.windowOpen = p.windowOpen;
+          a.desk = myDesk;
+          a.homeX = homeX; a.homeY = homeY;
+          if (p.backlogCount) a.mailboxCount = Math.max(a.mailboxCount, p.backlogCount);
+          if (layoutMoved && !a.inCorridor && !a.visitingZoneId) {
+            if (switchedHomeZone) {
+              a.x = homeX; a.y = homeY; a.tx = homeX; a.ty = homeY;
+              a.waypoints = [];
+            } else {
               if (zoneMoved) {
                 a.x += (z.x - prevZoneX);
                 a.y += (z.y - prevZoneY);
               }
-              a.waypoints = [];
-              if (state !== 'idle' || a.x < z.x + 16 || a.x > z.x + z.w - 16 || a.y < z.floorY + 16 || a.y > z.y + z.h - 16) {
-                a.x = homeX; a.y = homeY; a.tx = homeX; a.ty = homeY;
+              // Reorg flash & smooth slide: keep current (a.x, a.y) inside the expanded room, pop a subtle flash/ring,
+              // and let the actor smoothly glide/walk to its new desk seat instead of snapping abruptly!
+              const clampedX = Math.max(z.x + 16, Math.min(z.x + z.w - 16, a.x));
+              const clampedY = Math.max(z.floorY + 16, Math.min(z.y + z.h - 16, a.y));
+              a.x = clampedX;
+              a.y = clampedY;
+              if (seatShifted && hasLoadedInitialSnapshot) {
+                a.hitFlash = Math.max(a.hitFlash || 0, 0.85);
+                a.selectPop = Math.max(a.selectPop || 0, 0.65);
+                a.reorgGlideTimer = 0.65;
+                rings.push({ x: homeX, y: homeY - 6, r: 5, maxR: 34, alpha: 0.88, color: '#38bdf8' });
+                spawnParticles(homeX, homeY - 14, '#7dd3fc', 8);
+              }
+              if (state !== 'idle' || a.idleMode === 'slack' || curfewMode) {
+                a.waypoints = [{ x: homeX, y: homeY }];
+                a.phaseTimer = Math.max(a.phaseTimer || 0, 0.85);
               } else {
+                a.waypoints = [];
                 resolveActorStaticCollisions(a);
               }
-            } else if (prevState === 'idle' && state !== 'idle') {
-              // Session actually woke up and lit the monitor -> clear slow stroll timer and SPRINT to desk!
-              a.headingToDeskTimer = 0;
-              a.waypoints = [];
             }
+          } else if (prevState === 'idle' && state !== 'idle') {
+            a.headingToDeskTimer = 0;
+            // Never clear waypoints mid-wire! Wait until the wire transit finishes, then head straight home.
+            if (!a.inCorridor) a.waypoints = [];
           }
         }
+      };
+
+      // Build LOCAL rooms inside local hostFrame (only local peers have desks here; untrusted external guests get an isolation vestibule on the right edge!)
+      for (const rr of roomRects) {
+        const { room, meta, totalPeerCount, hasExternalRemote, x, y, w, h } = rr;
+        const mainAreaW = w - meta.visitorW - (meta.visitorW > 0 ? 14 : 0);
+        const gridW = meta.cols * meta.deskStepX;
+        const gridOriginX = x + Math.max(24, (mainAreaW - gridW) / 2);
+        const gridOriginY = y + WALL_H + 54;
+
+        const desks = [];
+        const deskByPeerId = new Map();
+        for (let i = 0; i < meta.peers.length; i++) {
+          const p = meta.peers[i];
+          const slotIdx = meta.slotMap.get(p.peerId) ?? i;
+          const col = slotIdx % meta.cols;
+          const row = Math.floor(slotIdx / meta.cols);
+          const dx = Math.round(gridOriginX + col * meta.deskStepX + meta.deskStepX * 0.5);
+          const dy = Math.round(gridOriginY + row * meta.deskStepY);
+          const desk = placeDeskSlot(room.roomId, { x: dx, y: dy }, slotIdx, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
+          desks.push(desk);
+          deskByPeerId.set(p.peerId, desk);
+        }
+
+        const visitorArea = (hasExternalRemote || meta.visitorW > 0)
+          ? { x: x + w - Math.max(96, meta.visitorW) - 10, y: y + WALL_H + 12, w: Math.max(96, meta.visitorW), h: h - WALL_H - 24 }
+          : null;
+        const portal = meta.hasRemote ? { x: x + w, y: Math.round(y + WALL_H + (h - WALL_H) * 0.5), side: 'right' } : null;
+
+        const z = {
+          id: room.roomId,
+          roomId: room.roomId,
+          label: room.roomId,
+          type: 'room',
+          isRemote: false,
+          hostKey: 'local',
+          hostLabel: hostFrame.hostName,
+          locked: Boolean(room.locked),
+          stale: meta.stale,
+          hasRemote: meta.hasRemote,
+          x, y, w, h,
+          floorY: y + WALL_H,
+          desks,
+          visitorArea,
+          portal,
+          peerCount: meta.peers.length,
+          totalPeerCount,
+        };
+        attachZoneAnimState(z, meta);
+        zones.push(z);
+        zoneById.set(z.id, z);
+
+        for (const p of meta.peers) {
+          upsertRoomPeerActor(room, z, p, deskByPeerId.get(p.peerId) || null);
+        }
+      }
+
+      // Build REMOTE machine device frames on the right of hostFrame, each with its own real rooms & desks!
+      const remoteGapFromHost = 128;
+      const remoteChassisPadX = 28;
+      const remoteChassisHeadH = 38;
+      const remoteRoomGapY = 26;
+      const remoteFrameX = hostFrame.x + hostFrame.w + remoteGapFromHost;
+      let remoteFrameY = hostFrame.y;
+      let globalChannelIdx = 0;
+
+      for (const hostRec of remoteHostBuckets.values()) {
+        const hostRooms = [...hostRec.rooms.values()];
+        hostRooms.sort((a, b) => (roomOrderIndex.get(a.room.roomId) ?? 9999) - (roomOrderIndex.get(b.room.roomId) ?? 9999));
+
+        const rRoomRects = [];
+        let rCurY = remoteFrameY + remoteChassisHeadH + 22;
+        let maxInnerW = 268;
+
+        for (const rr of hostRooms) {
+          const slotKey = hostRec.key + '::' + rr.room.roomId;
+          const m = computeRoomLayoutForPeers(slotKey, rr.peers, true, rr.stale, false);
+          rRoomRects.push({ room: rr.room, meta: m, x: remoteFrameX + remoteChassisPadX, y: rCurY, w: m.w, h: m.h });
+          maxInnerW = Math.max(maxInnerW, m.w);
+          rCurY += m.h + remoteRoomGapY;
+        }
+
+        const frameW = maxInnerW + remoteChassisPadX * 2;
+        const frameH = Math.max(180, (rCurY - remoteRoomGapY) + 24 - remoteFrameY);
+        const rFrame = {
+          key: hostRec.key,
+          label: hostRec.label,
+          remoteIp: hostRec.remoteIp,
+          paired: hostRec.paired,
+          x: remoteFrameX,
+          y: remoteFrameY,
+          w: frameW,
+          h: frameH,
+          headH: remoteChassisHeadH,
+          roomCount: hostRooms.length,
+          peerCount: hostRec.totalPeers,
+        };
+        remoteIslands.push(rFrame);
+
+        for (const rr of rRoomRects) {
+          const { room, meta, x, y, w, h } = rr;
+          const gridW = meta.cols * meta.deskStepX;
+          const gridOriginX = x + Math.max(24, (w - gridW) / 2);
+          const gridOriginY = y + WALL_H + 54;
+
+          const desks = [];
+          const deskByPeerId = new Map();
+          for (let i = 0; i < meta.peers.length; i++) {
+            const p = meta.peers[i];
+            const slotIdx = meta.slotMap.get(p.peerId) ?? i;
+            const col = slotIdx % meta.cols;
+            const row = Math.floor(slotIdx / meta.cols);
+            const dx = Math.round(gridOriginX + col * meta.deskStepX + meta.deskStepX * 0.5);
+            const dy = Math.round(gridOriginY + row * meta.deskStepY);
+            const desk = placeDeskSlot(hostRec.key + ':' + room.roomId, { x: dx, y: dy }, slotIdx, p.peerId, p.displayName || p.peerId, p.agentType, inferSurface(p));
+            desks.push(desk);
+            deskByPeerId.set(p.peerId, desk);
+          }
+
+          const remoteZoneId = 'remote:' + hostRec.key + ':' + room.roomId;
+          const portal = { x: x, y: Math.round(y + WALL_H + (h - WALL_H) * 0.5), side: 'left' };
+          const rz = {
+            id: remoteZoneId,
+            roomId: room.roomId,
+            label: room.roomId,
+            type: 'room',
+            isRemote: true,
+            paired: hostRec.paired,
+            hostKey: hostRec.key,
+            hostLabel: hostRec.label,
+            locked: Boolean(room.locked),
+            stale: meta.stale,
+            hasRemote: true,
+            x, y, w, h,
+            floorY: y + WALL_H,
+            desks,
+            visitorArea: null,
+            portal,
+            peerCount: meta.peers.length,
+            totalPeerCount: (room.peers || []).length,
+          };
+          attachZoneAnimState(rz, meta);
+          zones.push(rz);
+          zoneById.set(rz.id, rz);
+
+          for (const p of meta.peers) {
+            upsertRoomPeerActor(room, rz, p, deskByPeerId.get(p.peerId) || null);
+          }
+
+          // Collect raw local-to-remote channel specs first, then assign clean non-crossing corridor lanes
+          // and deduplicated orthogonal tracks so wires never share horizontal segments or tangle!
+          const localZ = zoneById.get(room.roomId);
+          if (localZ && localZ.portal) {
+            const localBlockers = zones.filter(
+              oz => oz.type === 'room' && !oz.isRemote && oz.id !== localZ.id &&
+                oz.x >= localZ.x + localZ.w - 4 &&
+                localZ.portal.y >= oz.y - 10 && localZ.portal.y <= oz.y + oz.h + 10,
+            );
+            let exitY = localZ.portal.y;
+            let gapStepX = null;
+            if (localBlockers.length > 0) {
+              gapStepX = localZ.x + localZ.w + 15 + (globalChannelIdx % 3) * 4;
+              const laneOff = (globalChannelIdx % 4) * 5;
+              const topAisleY = Math.min(localZ.y, ...localBlockers.map(b => b.y)) - 13 - laneOff;
+              const botAisleY = Math.max(localZ.y + localZ.h, ...localBlockers.map(b => b.y + b.h)) + 13 + laneOff;
+              const isHorizontalClear = (ay) => !zones.some(
+                oz => oz.type === 'room' && !oz.isRemote &&
+                  oz.x + oz.w > gapStepX - 4 && oz.x < hostFrame.x + hostFrame.w &&
+                  ay >= oz.y - 6 && ay <= oz.y + oz.h + 6,
+              );
+              const topClear = topAisleY > hostFrame.y + hostFrame.headH + 4 && isHorizontalClear(topAisleY);
+              const botClear = isHorizontalClear(botAisleY);
+              if (topClear && botClear) {
+                exitY = Math.abs(topAisleY - rz.portal.y) <= Math.abs(botAisleY - rz.portal.y) ? topAisleY : botAisleY;
+              } else if (botClear) {
+                exitY = botAisleY;
+              } else if (topClear) {
+                exitY = topAisleY;
+              } else {
+                exitY = hostFrame.y + hostFrame.headH + 10 + laneOff;
+              }
+            }
+            remoteCables.push({
+              localZoneId: localZ.id,
+              remoteZoneId: rz.id,
+              fromX: localZ.portal.x,
+              fromY: localZ.portal.y,
+              exitY,
+              gapStepX,
+              toX: rz.portal.x,
+              toY: rz.portal.y,
+              corridorX: hostFrame.x + hostFrame.w + 48,
+              points: [],
+              paired: hostRec.paired,
+              roomId: room.roomId,
+              label: room.roomId,
+              remoteHostLabel: hostRec.label,
+            });
+            globalChannelIdx++;
+          }
+        }
+
+        remoteFrameY += frameH + 30;
+      }
+
+      // Assign exterior vertical corridor lanes to MINIMIZE crossings AND keep every wire strictly distinct (zero overlapping T-junctions!):
+      // - Wires going UP (toY < exitY) or sitting higher in the corridor take lanes closer to the target side (right)
+      //   so wires going DOWN (toY > exitY) turn down earlier (left) without crossing!
+      if (remoteCables.length > 0) {
+        const laneLeft = hostFrame.x + hostFrame.w + 26;
+        const laneRight = remoteFrameX - 26;
+        const nCables = remoteCables.length;
+        // Sort so downward wires (exitY < toY) with higher exitY turn earliest on the left,
+        // and upward/upper-target wires sit cleanly on the right -> zero crossings in typical 2-room & multi-room layouts!
+        const sortedForLanes = [...remoteCables].sort((a, b) => {
+          const aDown = a.toY >= a.exitY ? 0 : 1;
+          const bDown = b.toY >= b.exitY ? 0 : 1;
+          if (aDown !== bDown) return aDown - bDown;
+          if (aDown === 0) return (b.exitY - a.exitY) || (a.toY - b.toY);
+          return (a.exitY - b.exitY) || (a.toY - b.toY);
+        });
+        const sampleCubic = (p0, p1, p2, p3, steps) => {
+          const out = [];
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps;
+            const mt = 1 - t;
+            const x = mt * mt * mt * p0.x + 3 * mt * mt * t * p1.x + 3 * mt * t * t * p2.x + t * t * t * p3.x;
+            const y = mt * mt * mt * p0.y + 3 * mt * mt * t * p1.y + 3 * mt * t * t * p2.y + t * t * t * p3.y;
+            out.push({ x, y });
+          }
+          return out;
+        };
+        const sampleRoundedCorners = (pts, radius) => {
+          if (pts.length <= 2) return pts.slice();
+          const out = [pts[0]];
+          for (let k = 1; k < pts.length - 1; k++) {
+            const a = pts[k - 1], b = pts[k], d = pts[k + 1];
+            const v1x = a.x - b.x, v1y = a.y - b.y;
+            const v2x = d.x - b.x, v2y = d.y - b.y;
+            const l1 = Math.hypot(v1x, v1y);
+            const l2 = Math.hypot(v2x, v2y);
+            const r = Math.min(radius, l1 * 0.45, l2 * 0.45);
+            if (r < 1.5) {
+              out.push(b);
+              continue;
+            }
+            const sPt = { x: b.x + (v1x / l1) * r, y: b.y + (v1y / l1) * r };
+            const ePt = { x: b.x + (v2x / l2) * r, y: b.y + (v2y / l2) * r };
+            for (let j = 0; j <= 6; j++) {
+              const t = j / 6;
+              const mt = 1 - t;
+              out.push({
+                x: mt * mt * sPt.x + 2 * mt * t * b.x + t * t * ePt.x,
+                y: mt * mt * sPt.y + 2 * mt * t * b.y + t * t * ePt.y,
+              });
+            }
+          }
+          out.push(pts[pts.length - 1]);
+          return out;
+        };
+
+        sortedForLanes.forEach((c, idx) => {
+          const frac = nCables === 1 ? 0.5 : (idx + 0.5) / nCables;
+          c.corridorX = Math.round(laneLeft + (laneRight - laneLeft) * frac);
+          const hostExitX = hostFrame.x + hostFrame.w + 6;
+          let sampled;
+          if (c.gapStepX !== null) {
+            // Gutter-routed curve: hug the clear inter-room gap & horizontal aisle with smooth rounded arcs
+            // (radius <= 11px keeps curve strictly inside the 34px gap, mathematically clear of every room!),
+            // then sweep cleanly across the open exterior corridor via a silky cubic Bezier S-curve!
+            const gutterPts = sampleRoundedCorners(
+              [
+                { x: c.fromX, y: c.fromY },
+                { x: c.gapStepX, y: c.fromY },
+                { x: c.gapStepX, y: c.exitY },
+                { x: hostExitX, y: c.exitY },
+              ],
+              11,
+            );
+            const sCurve = sampleCubic(
+              { x: hostExitX, y: c.exitY },
+              { x: c.corridorX, y: c.exitY },
+              { x: c.corridorX, y: c.toY },
+              { x: c.toX, y: c.toY },
+              18,
+            );
+            sampled = [...gutterPts, ...sCurve.slice(1)];
+          } else if (Math.abs(c.fromY - c.toY) <= 2) {
+            // Already aligned horizontally -> crisp gentle straight wire (zero bends!)
+            sampled = [
+              { x: c.fromX, y: c.fromY },
+              { x: c.toX, y: c.toY },
+            ];
+          } else {
+            // Unobstructed direct link -> silky horizontal-tangent cubic Bezier S-curve!
+            // Stays strictly inside the convex hull [fromX..toX] x [minY..maxY], guaranteed clear of all rooms!
+            const cp1x = Math.max(c.fromX + 18, c.corridorX);
+            const cp2x = Math.min(c.toX - 18, c.corridorX);
+            sampled = sampleCubic(
+              { x: c.fromX, y: c.fromY },
+              { x: cp1x, y: c.fromY },
+              { x: cp2x, y: c.toY },
+              { x: c.toX, y: c.toY },
+              22,
+            );
+          }
+          // Deduplicate consecutive near-identical points
+          const clean = [sampled[0]];
+          for (let k = 1; k < sampled.length; k++) {
+            const prev = clean[clean.length - 1];
+            if (Math.hypot(sampled[k].x - prev.x, sampled[k].y - prev.y) >= 1.5 || k === sampled.length - 1) {
+              clean.push(sampled[k]);
+            }
+          }
+          c.points = clean;
+        });
       }
 
       // Build solo courtyard inside hostFrame (fixed-origin sticky grid so adding/removing a solo NEVER shifts others!)
@@ -12158,6 +12893,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         portal: null,
         peerCount: solos.length,
       };
+      attachZoneAnimState(plazaZone, null);
       zones.push(plazaZone);
       zoneById.set(plazaZone.id, plazaZone);
 
@@ -12175,7 +12911,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           for (const [key, drop] of [...pendingDrops.entries()]) {
             if (drop.targetRoomId === '__plaza__' && (Date.now() - drop.ts < 8000)) {
               const cleanDrop = (drop.name || '').replace(/^#d+s+/, '');
-              if (drop.agent === s.agentType && (!cleanDrop || (s.displayName || '').includes(cleanDrop) || cleanDrop.includes((s.displayName || '').replace(/^Claude\xB7|^Codex\xB7|^Agy\xB7/i, '')))) {
+              if (drop.agent === s.agentType && (!cleanDrop || (s.displayName || '').includes(cleanDrop) || cleanDrop.includes((s.displayName || '').replace(/^Claude\xB7|^Codex\xB7|^Agy\xB7|^T-Coder\xB7|^T-Desk\xB7/i, '')))) {
                 initX = Math.max(plazaZone.x + 20, Math.min(plazaZone.x + plazaZone.w - 20, drop.x));
                 initY = Math.max(plazaZone.floorY + 20, Math.min(plazaZone.y + plazaZone.h - 20, drop.y));
                 dropBubble = { text: '\u56DE\u5EAD\u9662\u5566', ttl: 2.0, maxTtl: 2.0, kind: 'idle', ambient: false };
@@ -12192,6 +12928,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
             movable: Boolean(s.movable),
             peerId: s.id,
             roomId: '__plaza__',
+            zoneId: plazaZone.id,
             zone: plazaZone,
             name: s.displayName || s.id,
             agent: AGENT_STYLE[s.agentType] ? s.agentType : 'unknown',
@@ -12244,6 +12981,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           const zoneMoved = Math.abs(prevZoneX - plazaZone.x) > 2 || Math.abs(prevZoneY - plazaZone.y) > 2;
           const layoutMoved = Math.hypot(a.homeX - seat.x, a.homeY - seat.y) > 6 || a.zone?.id !== plazaZone.id || zoneMoved;
           a.zone = plazaZone;
+          a.zoneId = plazaZone.id;
           a.actorKind = 'solo';
           a.soloId = s.id;
           a.movable = Boolean(s.movable);
@@ -12300,48 +13038,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
       }
       actors = [...actorById.values()];
+      const wasFirstLoad = !hasLoadedInitialSnapshot;
       hasLoadedInitialSnapshot = true;
-
-      // Build remote satellite machine islands (outside hostFrame, neatly aligned on the right)
-      const remoteHostMap = new Map();
-      for (const a of actors) {
-        if (a.trust === 'local') continue;
-        const label = a.pairedMachineLabel || a.remoteHost || '\u8FDC\u7A0B\u673A\u5668';
-        const key = (a.pairedMachineLabel ? 'paired:' : 'ext:') + label;
-        let rec = remoteHostMap.get(key);
-        if (!rec) {
-          rec = { key, label, paired: a.trust === 'paired', peers: [], roomIds: new Set() };
-          remoteHostMap.set(key, rec);
-        }
-        rec.peers.push(a);
-        rec.roomIds.add(a.roomId);
-      }
-
-      const islandX = hostFrame.x + hostFrame.w + 86;
-      let islandY = hostFrame.y + 42;
-      for (const rec of remoteHostMap.values()) {
-        const ih = Math.max(76, 44 + rec.peers.length * 16);
-        const isl = { ...rec, x: islandX, y: islandY, w: 204, h: ih };
-        remoteIslands.push(isl);
-        islandY += ih + 22;
-
-        // Deduplicated orthogonal corridor fiber cables (1 cable per remote island -> room portal)
-        let cableIdx = 0;
-        for (const rid of rec.roomIds) {
-          const z = zoneById.get(rid);
-          if (!z || !z.portal) continue;
-          remoteCables.push({
-            fromX: z.portal.x + 12,
-            fromY: z.portal.y,
-            toX: isl.x,
-            toY: isl.y + 28 + cableIdx * 10,
-            corridorX: hostFrame.x + hostFrame.w + 26 + (cableIdx % 4) * 12,
-            paired: rec.paired,
-            roomId: rid,
-          });
-          cableIdx++;
-        }
-      }
 
       // Sync recent throws (deduped)
       for (const ev of (snap.recentThrows || [])) {
@@ -12351,15 +13049,34 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
       }
 
+      let pendingRoomJustFocused = false;
+      if (pendingInitialRoom && zoneById.has(pendingInitialRoom)) {
+        focusedRoomId = pendingInitialRoom;
+        pendingInitialRoom = null;
+        pendingRoomJustFocused = true;
+      }
+
       if (focusedRoomId && !zoneById.has(focusedRoomId)) {
         focusedRoomId = null;
+        if (cameraLocked) focusAll(false);
       }
 
       renderRoomTabs();
       updateHeaderStats(rawRooms, filteredRooms, solos);
       emptyBanner.style.display = (rawRooms.length === 0 && solos.length === 0) ? 'block' : 'none';
       if (selectedId) renderInspector();
-      if (!userHasCamera) focusAll(true);
+      if (pendingRoomJustFocused && focusedRoomId && zoneById.has(focusedRoomId)) {
+        // Smooth camera push-in when host requested abg:focus-room for a newly spawned room!
+        focusRoom(focusedRoomId, false);
+      } else if (cameraLocked) {
+        if (focusedRoomId && zoneById.has(focusedRoomId)) {
+          focusRoom(focusedRoomId, wasFirstLoad);
+        } else {
+          focusAll(wasFirstLoad);
+        }
+      } else if (!userHasCamera) {
+        focusAll(true);
+      }
     }
 
     function updateHeaderStats(rawRooms, filteredRooms, solos) {
@@ -12371,17 +13088,23 @@ function renderGatewayUiHtml(uiActionToken = "") {
     function renderRoomTabs() {
       roomTabsEl.innerHTML = '';
       for (const z of zones) {
-        if (z.type !== 'room') continue;
+        if (z.type !== 'room' || z.isRemote) continue;
         const btn = document.createElement('button');
-        btn.textContent = z.label + ' (' + z.peerCount + ')';
-        if (focusedRoomId === z.id) btn.classList.add('active');
+        const total = typeof z.totalPeerCount === 'number' ? z.totalPeerCount : z.peerCount;
+        btn.textContent = z.label + ' (' + total + (z.hasRemote ? ' \xB7 \u8DE8\u673A' : '') + ')';
+        if (focusedRoomId === z.roomId) btn.classList.add('active');
         if (z.stale) btn.style.opacity = '0.62';
-        btn.onclick = () => focusRoom(z.id);
+        btn.onclick = () => {
+          if (focusedRoomId === z.roomId) focusAll(false);
+          else focusRoom(z.roomId);
+        };
         roomTabsEl.appendChild(btn);
       }
       focusHint.textContent = focusedRoomId
-        ? ('\u5DF2\u805A\u7126: ' + (zoneById.get(focusedRoomId)?.label || focusedRoomId) + ' \xB7 \u53CC\u51FB\u5C0F\u4EBA\u8DF3\u7A97\u53E3 \xB7 \u62D6\u5230\u7A7A\u767D\u5904\u53EF\u65B0\u5EFA\u623F\u95F4')
-        : '\u62D6\u62FD\u5C0F\u4EBA\u8FDB\u51FA\u623F\u95F4 \xB7 \u62D6\u5230\u7A7A\u767D\u5904\u65B0\u5EFA\u623F\u95F4 \xB7 \u53CC\u51FB\u5C0F\u4EBA\u8DF3\u7A97\u53E3 \xB7 \u70B9\u623F\u95F4\u53F3\u4E0A \xD7 \u5173\u95ED';
+        ? ('\u5DF2\u805A\u7126: ' + (zoneById.get(focusedRoomId)?.label || focusedRoomId) + ' \xB7 \u70B9\u51FB\u623F\u95F4\u5916\u7A7A\u767D/\u6309 Esc \u56DE\u5168\u666F \xB7 \u53CC\u51FB\u5C0F\u4EBA\u8DF3\u7A97\u53E3')
+        : (cameraLocked
+          ? '\u9501\u5B9A\u89C6\u89D2\uFF1A\u9ED8\u8BA4\u5168\u666F \xB7 \u70B9\u51FB\u623F\u95F4\u805A\u7126 \xB7 \u53CC\u51FB\u5C0F\u4EBA\u8DF3\u7A97\u53E3 \xB7 \u70B9\u53F3\u4E0A\u300C\uD83D\uDD12 \u9501\u5B9A\u89C6\u89D2\u300D\u89E3\u9501\u81EA\u7531\u7F29\u653E'
+          : '\u81EA\u7531\u89C6\u89D2\uFF1A\u6EDA\u8F6E\u7F29\u653E \xB7 \u62D6\u52A8\u753B\u5E03\u5E73\u79FB \xB7 \u53CC\u51FB\u5C0F\u4EBA\u8DF3\u7A97\u53E3 \xB7 \u70B9\u623F\u95F4\u53F3\u4E0A \xD7 \u5173\u95ED');
     }
 
     function worldBounds() {
@@ -12415,14 +13138,21 @@ function renderGatewayUiHtml(uiActionToken = "") {
       renderRoomTabs();
     }
 
-    function focusRoom(roomId) {
-      const z = zoneById.get(roomId);
-      if (!z) return;
-      userHasCamera = true;
-      focusedRoomId = roomId;
+    function focusRoom(roomId, instant) {
+      const targetZones = zones.filter(z => z.id === roomId || (z.type === 'room' && z.roomId === roomId));
+      if (targetZones.length === 0) return;
+      if (!cameraLocked) userHasCamera = true;
+      focusedRoomId = targetZones[0].type === 'room' ? targetZones[0].roomId : targetZones[0].id;
       followSelected = false;
       btnFollow.classList.remove('active');
-      focusRect(z.x - 16, z.y - 16, z.w + 32, z.h + 32, false);
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const z of targetZones) {
+        minX = Math.min(minX, z.x);
+        minY = Math.min(minY, z.y);
+        maxX = Math.max(maxX, z.x + z.w);
+        maxY = Math.max(maxY, z.y + z.h);
+      }
+      focusRect(minX - 24, minY - 24, (maxX - minX) + 48, (maxY - minY) + 48, Boolean(instant));
       renderRoomTabs();
     }
 
@@ -12435,6 +13165,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
     }
 
     function resolveActorStaticCollisions(a) {
+      // Zero volume collision while walking across the cross-machine skybridge corridor!
+      if (a.inCorridor) return;
       const z = a.zone;
       if (!z) return;
       const pad = ACTOR_RADIUS + 3;
@@ -12443,7 +13175,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const minY = z.floorY + pad;
       const maxY = z.y + z.h - pad;
 
-      if (a.trust === 'external' && z.visitorArea) {
+      // Untrusted external guests visiting the local room are strictly confined to the right-side isolation zone!
+      if (a.trust === 'external' && z.visitorArea && !z.isRemote) {
         const v = z.visitorArea;
         a.x = Math.max(v.x + pad, Math.min(v.x + v.w - pad, a.x));
         a.y = Math.max(v.y + 20, Math.min(v.y + v.h - pad, a.y));
@@ -12482,22 +13215,34 @@ function renderGatewayUiHtml(uiActionToken = "") {
       a.y = Math.max(minY, Math.min(maxY, a.y));
     }
 
-    function lineClearInZone(z, x0, y0, x1, y1, actor) {
+    function lineClearInZone(z, x0, y0, x1, y1, actor, blockSeatedPeers) {
       const dist = Math.hypot(x1 - x0, y1 - y0);
-      const steps = Math.max(2, Math.ceil(dist / 12));
+      const steps = Math.max(2, Math.ceil(dist / 10));
+      const peerClear = ACTOR_RADIUS * 2 + 4;
       for (let i = 1; i < steps; i++) {
         const u = i / steps;
         const px = x0 + (x1 - x0) * u;
         const py = y0 + (y1 - y0) * u;
         for (const d of z.desks) {
-          if (isPointInsideDesk(px, py, d, ACTOR_RADIUS - 1)) return false;
+          const pad = (actor && actor.desk === d) ? (ACTOR_RADIUS - 4) : (ACTOR_RADIUS + 1);
+          if (isPointInsideDesk(px, py, d, pad)) return false;
+        }
+        if (blockSeatedPeers) {
+          for (const other of actors) {
+            if (other === actor || other.inCorridor || other.zoneId !== z.id) continue;
+            // Treat anchored/seated peers as solid obstacles during string-pulling so shortcuts never cut into a seated neighbor!
+            const anchored = (other.state !== 'idle' || other.idleMode === 'slack' || other.idleMode === 'chat') && !other.moving;
+            if (!anchored) continue;
+            if (Math.hypot(px - other.x, py - other.y) < peerClear) return false;
+          }
         }
       }
       return true;
     }
 
-    function planRoomPath(z, sx, sy, gx, gy, actor) {
-      const cell = 20;
+    function planRoomPath(z, sx, sy, gx, gy, actor, opts) {
+      const ignorePeers = Boolean(opts && opts.ignorePeers);
+      const cell = 14;
       const ox = z.x + 14;
       const oy = z.floorY + 14;
       const maxX = (actor.trust !== 'external' && z.visitorArea) ? (z.visitorArea.x - 16) : (z.x + z.w - 14);
@@ -12523,7 +13268,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           const idx = cy * gw + cx;
           for (const d of z.desks) {
             const own = actor.desk === d;
-            const pad = own ? (ACTOR_RADIUS - 4) : (ACTOR_RADIUS - 1);
+            const pad = own ? (ACTOR_RADIUS - 4) : (ACTOR_RADIUS + 1);
             if (isPointInsideDesk(w.x, w.y, d, pad)) {
               blocked[idx] = 1;
               break;
@@ -12532,15 +13277,29 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
       }
 
-      // Other peers contribute SOFT traversal cost (+4.5) instead of hard walls \u2014 prevents corridor deadlock!
-      for (const other of actors) {
-        if (other === actor || other.roomId !== z.id) continue;
-        const oc = toCell(other.x, other.y);
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const nx = oc.cx + dx, ny = oc.cy + dy;
-            if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
-            softCost[ny * gw + nx] += (dx === 0 && dy === 0) ? 5.5 : 1.6;
+      // Seated / anchored peers (busy, sleep, slacking at desk, chatting) act as hard obstacles on the
+      // primary pass so walkers route cleanly around another person's desk+seat pair instead of wedging
+      // into the narrow gap between a seated peer and the row behind them! Moving roamers add soft cost.
+      if (!ignorePeers) {
+        const hardPeerDist = ACTOR_RADIUS * 2 + 2;
+        const softPeerDist = ACTOR_RADIUS * 2 + 16;
+        for (const other of actors) {
+          if (other === actor || other.inCorridor || other.zoneId !== z.id) continue;
+          const anchored = (other.state !== 'idle' || other.idleMode === 'slack' || other.idleMode === 'chat') && !other.moving;
+          const oc = toCell(other.x, other.y);
+          for (let dy = -3; dy <= 3; dy++) {
+            for (let dx = -3; dx <= 3; dx++) {
+              const nx = oc.cx + dx, ny = oc.cy + dy;
+              if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+              const nIdx = ny * gw + nx;
+              const w = toWorld(nx, ny);
+              const dist = Math.hypot(w.x - other.x, w.y - other.y);
+              if (anchored && dist < hardPeerDist) {
+                blocked[nIdx] = 1;
+              } else if (dist < softPeerDist) {
+                softCost[nIdx] += anchored ? 8.0 : (dist < hardPeerDist ? 5.5 : 1.8);
+              }
+            }
           }
         }
       }
@@ -12570,7 +13329,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
       let found = false;
       let expanded = 0;
-      while (open.length > 0 && expanded < 1400) {
+      while (open.length > 0 && expanded < 2800) {
         let bestPos = 0;
         for (let i = 1; i < open.length; i++) {
           if (fScore[open[i]] < fScore[open[bestPos]]) bestPos = i;
@@ -12588,7 +13347,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
           const nIdx = ny * gw + nx;
           if (blocked[nIdx] || closed[nIdx]) continue;
-          // Prevent diagonal corner-cutting across blocked desk corners
+          // Prevent diagonal corner-cutting across blocked desk/seat corners
           if (dx !== 0 && dy !== 0 && (blocked[cy * gw + nx] || blocked[ny * gw + cx])) continue;
           const tentativeG = gScore[cur] + stepCost + softCost[nIdx];
           if (tentativeG < gScore[nIdx]) {
@@ -12600,7 +13359,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
       }
 
-      if (!found) return null;
+      // If strict peer-avoidance found no route (e.g. crowded room), fall back to desk-only A*
+      if (!found) {
+        if (!ignorePeers) return planRoomPath(z, sx, sy, gx, gy, actor, { ignorePeers: true });
+        return null;
+      }
 
       const raw = [];
       let trace = goalIdx;
@@ -12612,14 +13375,14 @@ function renderGatewayUiHtml(uiActionToken = "") {
       if (raw.length === 0) return [{ x: gx, y: gy }];
       raw[raw.length - 1] = { x: gx, y: gy };
 
-      // Line-of-sight string pulling for natural non-zig-zag walking
+      // Line-of-sight string pulling for natural non-zig-zag walking (also respects seated peers!)
       const smooth = [];
       let anchorX = sx, anchorY = sy;
       let idx = 0;
       while (idx < raw.length) {
         let furthest = idx;
         for (let probe = raw.length - 1; probe > idx; probe--) {
-          if (lineClearInZone(z, anchorX, anchorY, raw[probe].x, raw[probe].y, actor)) {
+          if (lineClearInZone(z, anchorX, anchorY, raw[probe].x, raw[probe].y, actor, !ignorePeers)) {
             furthest = probe;
             break;
           }
@@ -12651,7 +13414,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         if (hit) continue;
         // Avoid picking a wander destination right on top of another peer's position or active target!
         for (const other of actors) {
-          if (other === actor || other.roomId !== z.id) continue;
+          if (other === actor || other.zoneId !== z.id) continue;
           if (Math.hypot(px - other.x, py - other.y) < ACTOR_RADIUS * 2 + 10) { hit = true; break; }
           if (other.waypoints && other.waypoints.length > 0) {
             const oEnd = other.waypoints[other.waypoints.length - 1];
@@ -12714,7 +13477,22 @@ function renderGatewayUiHtml(uiActionToken = "") {
       }
 
       targets.forEach((toActor, idx) => {
+        const crossMachine = fromActor.zoneId !== toActor.zoneId;
         const dist = Math.hypot(toActor.x - fromActor.x, toActor.y - fromActor.y);
+        // When crossing between two machine device frames, route the projectile through the room's channel portals!
+        let viaPoints = null;
+        if (crossMachine && fromActor.zone && toActor.zone && fromActor.zone.portal && toActor.zone.portal) {
+          const cable = findCorridorBetweenZones(fromActor.zone, toActor.zone) || remoteCables.find(c => c.roomId === ev.roomId);
+          if (cable && cable.points && cable.points.length >= 2) {
+            const goingRight = fromActor.zone.id === cable.localZoneId;
+            const wirePts = goingRight ? cable.points : [...cable.points].reverse();
+            viaPoints = [
+              { x: fromActor.x, y: fromActor.y - 26 },
+              ...wirePts.map(pt => ({ x: pt.x, y: pt.y })),
+              { x: toActor.x, y: toActor.y - 24 },
+            ];
+          }
+        }
         projectiles.push({
           from: fromActor,
           to: toActor,
@@ -12723,9 +13501,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
           cx: fromActor.x, cy: fromActor.y - 26,
           angle: 0,
           t: -idx * 0.08,
-          duration: Math.max(0.42, Math.min(0.95, dist / 340)),
-          arc: Math.min(95, 34 + dist * 0.14),
+          duration: crossMachine ? Math.max(0.75, Math.min(1.25, dist / 420)) : Math.max(0.42, Math.min(0.95, dist / 340)),
+          arc: crossMachine ? 18 : Math.min(95, 34 + dist * 0.14),
           kind: ev.kind,
+          crossMachine,
+          viaPoints,
           trail: [],
         });
       });
@@ -12828,14 +13608,176 @@ function renderGatewayUiHtml(uiActionToken = "") {
       }
     }
 
+    /** Build a collision-free cross-machine wire path from fromZone to toZone and land inside destPoint. */
+    function buildCrossMachineWalk(fromZone, toZone, cable, actor, destPoint) {
+      if (!fromZone || !toZone || !cable) return null;
+      const goingRight = fromZone.id === cable.localZoneId;
+      const exitDoor = goingRight
+        ? { x: fromZone.x + fromZone.w - 18, y: cable.fromY }
+        : { x: fromZone.x + 18, y: cable.toY };
+      const enterDoor = goingRight
+        ? { x: toZone.x + 18, y: cable.toY }
+        : { x: toZone.x + toZone.w - 18, y: cable.fromY };
+      const rawPts = (cable.points && cable.points.length >= 2)
+        ? cable.points
+        : [
+            { x: cable.fromX, y: cable.fromY },
+            { x: cable.corridorX, y: cable.fromY },
+            { x: cable.corridorX, y: cable.toY },
+            { x: cable.toX, y: cable.toY },
+          ];
+      const orderedPts = goingRight ? rawPts : [...rawPts].reverse();
+      const bridgePts = orderedPts.map(pt => ({ x: pt.x, y: pt.y, corridor: true }));
+      const leg1 = planRoomPath(fromZone, actor.x, actor.y, exitDoor.x, exitDoor.y, actor) || [exitDoor];
+      const leg3 = planRoomPath(toZone, enterDoor.x, enterDoor.y, destPoint.x, destPoint.y, actor) || [destPoint];
+      const taggedLeg3 = leg3.map((pt, idx) => ({
+        x: pt.x,
+        y: pt.y,
+        corridor: false,
+        enterZoneId: idx === 0 ? toZone.id : undefined,
+      }));
+      return [...leg1, ...bridgePts, ...taggedLeg3];
+    }
+
+    /**
+     * Smoothly finish or reverse an active wire transit without EVER derailing off the wire!
+     * - If the actor was already heading home on the wire -> keep its remaining wire waypoints intact.
+     * - If the actor was heading OUT to visit -> reverse cleanly back along the wire toward home!
+     */
+    function rerouteMidWireToHome(a, homeZ) {
+      if (!a.inCorridor || !homeZ) return false;
+      const wps = a.waypoints || [];
+      const enterIdx = wps.findIndex(w => w.enterZoneId);
+      const enterTargetId = enterIdx >= 0 ? wps[enterIdx].enterZoneId : null;
+      const homeDoor = homeZ.portal
+        ? { x: homeZ.portal.side === 'right' ? homeZ.x + homeZ.w - 18 : homeZ.x + 18, y: homeZ.portal.y }
+        : { x: a.homeX, y: a.homeY };
+      const legHome = (planRoomPath(homeZ, homeDoor.x, homeDoor.y, a.homeX, a.homeY, a) || [{ x: a.homeX, y: a.homeY }]).map((pt, idx) => ({
+        x: pt.x,
+        y: pt.y,
+        corridor: false,
+        enterZoneId: idx === 0 ? homeZ.id : undefined,
+      }));
+
+      if (enterTargetId === homeZ.id) {
+        // Already heading home along the wire -> keep remaining wire points & replace only the final room leg to desk!
+        const remWire = wps.slice(0, enterIdx).filter(w => w.corridor);
+        a.waypoints = [...remWire, ...legHome];
+        return true;
+      }
+
+      // Heading away from home on the wire -> find nearest point on the wire and zip smoothly BACK toward home!
+      const cable = remoteCables.find(c => c.localZoneId === homeZ.id || c.remoteZoneId === homeZ.id);
+      if (cable && cable.points && cable.points.length >= 2) {
+        const homeIsLocal = cable.localZoneId === homeZ.id;
+        // Points ordered TOWARD home
+        const towardHome = homeIsLocal ? [...cable.points].reverse() : [...cable.points];
+        // Pick the closest segment on towardHome and keep all subsequent vertices leading home
+        let bestSeg = 0;
+        let bestD = Infinity;
+        for (let i = 0; i < towardHome.length - 1; i++) {
+          const ax = towardHome[i].x, ay = towardHome[i].y;
+          const bx = towardHome[i + 1].x, by = towardHome[i + 1].y;
+          const vx = bx - ax, vy = by - ay;
+          const l2 = vx * vx + vy * vy || 1;
+          const t = Math.max(0, Math.min(1, ((a.x - ax) * vx + (a.y - ay) * vy) / l2));
+          const px = ax + vx * t, py = ay + vy * t;
+          const d = Math.hypot(a.x - px, a.y - py);
+          if (d < bestD) { bestD = d; bestSeg = i; }
+        }
+        const remBack = towardHome.slice(bestSeg + 1).map(pt => ({ x: pt.x, y: pt.y, corridor: true }));
+        a.waypoints = [...remBack, ...legHome];
+        return true;
+      }
+      return false;
+    }
+
+    function findCorridorBetweenZones(zA, zB) {
+      if (!zA || !zB) return null;
+      return remoteCables.find(
+        c => (c.localZoneId === zA.id && c.remoteZoneId === zB.id) || (c.remoteZoneId === zA.id && c.localZoneId === zB.id),
+      ) || null;
+    }
+
+    function sendActorHome(a) {
+      const homeZ = zoneById.get(a.homeZoneId) || a.homeZone || a.zone;
+      if (!homeZ) return;
+      if (a.inCorridor) {
+        if (rerouteMidWireToHome(a, homeZ)) return;
+      }
+      if (a.zone && a.zone.id !== homeZ.id) {
+        const cable = findCorridorBetweenZones(a.zone, homeZ);
+        if (cable) {
+          const path = buildCrossMachineWalk(a.zone, homeZ, cable, a, { x: a.homeX, y: a.homeY });
+          if (path && path.length > 0) {
+            a.waypoints = path;
+            return;
+          }
+        }
+        // Fallback if corridor disappeared
+        a.zone = homeZ; a.zoneId = homeZ.id; a.visitingZoneId = null; a.inCorridor = false;
+        a.x = a.homeX; a.y = a.homeY; a.waypoints = [];
+        return;
+      }
+      const p = planRoomPath(homeZ, a.x, a.y, a.homeX, a.homeY, a);
+      if (p && p.length > 0) {
+        a.waypoints = p;
+      } else {
+        // Fallback: never leave a returning actor stranded without waypoints!
+        a.phaseTimer = Math.max(a.phaseTimer || 0, 1.8);
+        a.waypoints = [{ x: a.homeX, y: a.homeY }];
+      }
+    }
+
     // ------------------------------------------------------------
     // Simulation Tick
     // ------------------------------------------------------------
     function updateSim(dt) {
       time += dt;
-      cam.x += (cam.tx - cam.x) * Math.min(1, dt * 10);
-      cam.y += (cam.ty - cam.y) * Math.min(1, dt * 10);
-      cam.zoom += (cam.tzoom - cam.zoom) * Math.min(1, dt * 10);
+      // Smoothly expand/slide room boundaries, desks, and decay reorg flash effects!
+      const layoutLerp = 1 - Math.exp(-10 * dt);
+      for (const z of zones) {
+        const st = zoneAnimState.get(z.id);
+        if (st) {
+          st.animX += (z.x - st.animX) * layoutLerp;
+          st.animY += (z.y - st.animY) * layoutLerp;
+          st.animW += (z.w - st.animW) * layoutLerp;
+          st.animH += (z.h - st.animH) * layoutLerp;
+          if (Math.abs(z.x - st.animX) < 0.35) st.animX = z.x;
+          if (Math.abs(z.y - st.animY) < 0.35) st.animY = z.y;
+          if (Math.abs(z.w - st.animW) < 0.35) st.animW = z.w;
+          if (Math.abs(z.h - st.animH) < 0.35) st.animH = z.h;
+          if (st.reorgFlash > 0) st.reorgFlash = Math.max(0, st.reorgFlash - dt * 1.35);
+          if (st.reorgNoticeTtl > 0) st.reorgNoticeTtl = Math.max(0, st.reorgNoticeTtl - dt);
+          z.animX = st.animX;
+          z.animY = st.animY;
+          z.animW = st.animW;
+          z.animH = st.animH;
+          z.reorgFlash = st.reorgFlash;
+          z.reorgNoticeText = st.reorgNoticeText;
+          z.reorgNoticeTtl = st.reorgNoticeTtl;
+        }
+        for (const d of z.desks) {
+          const dst = d.animKey ? deskAnimState.get(d.animKey) : null;
+          if (dst) {
+            dst.x += (d.x - dst.x) * layoutLerp;
+            dst.y += (d.y - dst.y) * layoutLerp;
+            if (Math.abs(d.x - dst.x) < 0.35) dst.x = d.x;
+            if (Math.abs(d.y - dst.y) < 0.35) dst.y = d.y;
+            if (dst.reorgFlash > 0) dst.reorgFlash = Math.max(0, dst.reorgFlash - dt * 1.6);
+            d.animX = dst.x;
+            d.animY = dst.y;
+            d.reorgFlash = dst.reorgFlash;
+          } else {
+            d.animX = d.x;
+            d.animY = d.y;
+          }
+        }
+      }
+
+      cam.x += (cam.tx - cam.x) * Math.min(1, dt * 8.5);
+      cam.y += (cam.ty - cam.y) * Math.min(1, dt * 8.5);
+      cam.zoom += (cam.tzoom - cam.zoom) * Math.min(1, dt * 8.5);
       zoomLabel.textContent = Math.round(cam.zoom * 100) + '%';
 
       if (followSelected && selectedId) {
@@ -12878,68 +13820,86 @@ function renderGatewayUiHtml(uiActionToken = "") {
           if (a.bubble.ttl <= 0) a.bubble = null;
         }
         const z = a.zone;
+        const homeZ = zoneById.get(a.homeZoneId) || a.homeZone || z;
         if (!z) continue;
 
         if (a.state !== 'idle') {
           if (a.chatPartnerId) clearChatPair(a);
           a.headingToDeskTimer = 0;
           a.idleMode = 'roam';
-          const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
-          if (distHome > 6) {
-            if (!a.waypoints || a.waypoints.length === 0) {
-              const p = planRoomPath(z, a.x, a.y, a.homeX, a.homeY, a);
-              a.waypoints = p || [];
-              if (!p && distHome < 32) { a.x = a.homeX; a.y = a.homeY; }
+          if (a.inCorridor) {
+            // Smoothly finish or reverse along the wire toward home \u2014 NEVER drop off the wire!
+            const enterIdx = (a.waypoints || []).findIndex(w => w.enterZoneId);
+            if (enterIdx < 0 || a.waypoints[enterIdx].enterZoneId !== homeZ.id) {
+              rerouteMidWireToHome(a, homeZ);
             }
           } else {
-            a.x = a.homeX; a.y = a.homeY;
-            a.waypoints = [];
+            const awayFromHomeZone = homeZ && a.zoneId !== homeZ.id;
+            const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
+            if (awayFromHomeZone || distHome > 6) {
+              if (!a.waypoints || a.waypoints.length === 0) {
+                sendActorHome(a);
+              }
+            } else {
+              a.x = a.homeX; a.y = a.homeY;
+              a.inCorridor = false; a.visitingZoneId = null;
+              a.waypoints = [];
+            }
           }
         } else if (a.headingToDeskTimer > 0 && a.desk) {
-          // Received a message while away from desk, before session wakes up -> walk calmly back toward computer!
-          // As soon as a.state flips to busy/super (computer lights up), the branch above takes over and sprints!
           a.headingToDeskTimer = Math.max(0, a.headingToDeskTimer - dt);
           if (a.chatPartnerId) clearChatPair(a);
           a.idleMode = 'heading';
-          const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
-          if (distHome > 6) {
-            if (!a.waypoints || a.waypoints.length === 0) {
-              const p = planRoomPath(z, a.x, a.y, a.homeX, a.homeY, a);
-              a.waypoints = p || [];
-              if (!p && distHome < 32) { a.x = a.homeX; a.y = a.homeY; }
+          if (a.inCorridor) {
+            const enterIdx = (a.waypoints || []).findIndex(w => w.enterZoneId);
+            if (enterIdx < 0 || a.waypoints[enterIdx].enterZoneId !== homeZ.id) {
+              rerouteMidWireToHome(a, homeZ);
             }
           } else {
-            a.x = a.homeX; a.y = a.homeY;
-            a.waypoints = [];
-            a.moving = false;
-            // Arrived at desk waiting for session to boot; once timer expires without turning busy, relax into slacking/roaming
-            if (a.headingToDeskTimer <= 0) {
-              a.idleMode = 'slack';
-              a.idleModeTimer = 6 + Math.random() * 6;
+            const awayFromHomeZone = homeZ && a.zoneId !== homeZ.id;
+            const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
+            if (awayFromHomeZone || distHome > 6) {
+              if (!a.waypoints || a.waypoints.length === 0) {
+                sendActorHome(a);
+              }
+            } else {
+              a.x = a.homeX; a.y = a.homeY;
+              a.inCorridor = false; a.visitingZoneId = null;
+              a.waypoints = [];
+              a.moving = false;
+              if (a.headingToDeskTimer <= 0) {
+                a.idleMode = 'slack';
+                a.idleModeTimer = 6 + Math.random() * 6;
+              }
             }
           }
         } else if (curfewMode) {
-          // Curfew mode ("\u5BB5\u7981"): everyone stays seated at their own desk (slacking/coffee/chatting at desk, no roaming!)
           if (a.chatPartnerId && a.idleMode === 'chat') {
             const partner = actorById.get(a.chatPartnerId);
             const bothAtHome = partner && Math.hypot(a.x - a.homeX, a.y - a.homeY) <= 10 && Math.hypot(partner.x - partner.homeX, partner.y - partner.homeY) <= 10;
             if (!bothAtHome) clearChatPair(a);
           }
           if (a.idleMode !== 'chat') a.idleMode = a.desk ? 'slack' : 'roam';
-          const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
-          if (distHome > 6) {
-            if (!a.waypoints || a.waypoints.length === 0) {
-              const p = planRoomPath(z, a.x, a.y, a.homeX, a.homeY, a);
-              a.waypoints = p || [];
-              if (!p && distHome < 32) { a.x = a.homeX; a.y = a.homeY; }
+          if (a.inCorridor) {
+            const enterIdx = (a.waypoints || []).findIndex(w => w.enterZoneId);
+            if (enterIdx < 0 || a.waypoints[enterIdx].enterZoneId !== homeZ.id) {
+              rerouteMidWireToHome(a, homeZ);
             }
           } else {
-            a.x = a.homeX; a.y = a.homeY;
-            a.waypoints = [];
-            a.moving = false;
+            const awayFromHomeZone = homeZ && a.zoneId !== homeZ.id;
+            const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
+            if (awayFromHomeZone || distHome > 6) {
+              if (!a.waypoints || a.waypoints.length === 0) {
+                sendActorHome(a);
+              }
+            } else {
+              a.x = a.homeX; a.y = a.homeY;
+              a.inCorridor = false; a.visitingZoneId = null;
+              a.waypoints = [];
+              a.moving = false;
             if (a.idleMode === 'chat' && a.chatPartnerId) {
               const partner = actorById.get(a.chatPartnerId);
-              if (!partner || partner.roomId !== a.roomId || partner.state !== 'idle' || partner.chatPartnerId !== a.id) {
+              if (!partner || partner.zoneId !== a.zoneId || partner.state !== 'idle' || partner.chatPartnerId !== a.id) {
                 clearChatPair(a);
                 a.idleMode = a.desk ? 'slack' : 'roam';
               } else if (a.chatScript && a.id < partner.id) {
@@ -12959,6 +13919,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
                   }
                 }
               }
+            }
             }
           }
         } else {
@@ -12997,28 +13958,35 @@ function renderGatewayUiHtml(uiActionToken = "") {
               }
             }
           } else if (a.idleMode === 'slack' && a.desk) {
+            const awayFromHomeZone = homeZ && a.zoneId !== homeZ.id;
             const distHome = Math.hypot(a.homeX - a.x, a.homeY - a.y);
-            if (distHome > 6) {
+            if (awayFromHomeZone || distHome > 6) {
               if (!a.waypoints || a.waypoints.length === 0) {
-                const p = planRoomPath(z, a.x, a.y, a.homeX, a.homeY, a);
-                a.waypoints = p || [];
-                if (!p && distHome < 32) { a.x = a.homeX; a.y = a.homeY; }
+                sendActorHome(a);
               }
             } else {
               a.x = a.homeX; a.y = a.homeY;
+              a.inCorridor = false; a.visitingZoneId = null;
               a.waypoints = [];
               if (a.idleModeTimer <= 0) {
-                // Finish slacking at desk -> get up to roam or find a buddy to chat
                 a.idleMode = 'roam';
                 a.idleModeTimer = 7 + Math.random() * 9;
                 a.wanderWait = 0.3;
               }
             }
           } else {
-            // 'roam' mode: stroll around, occasionally head back to desk to slack or walk over to chat with a buddy
+            // 'roam' mode: stroll inside own room OR cross the walkable skybridge to visit linked machine's room!
+            if (a.visitingZoneId && a.visitingZoneId !== a.homeZoneId) {
+              a.visitTimer = (a.visitTimer ?? 14) - dt;
+            }
             if (a.idleModeTimer <= 0 && (!a.waypoints || a.waypoints.length === 0)) {
               const roll = Math.random();
-              if (a.desk && roll < 0.46) {
+              if (a.visitingZoneId && a.visitingZoneId !== a.homeZoneId && (a.visitTimer <= 0 || roll < 0.5)) {
+                // Head back home across the skybridge!
+                a.idleMode = a.desk ? 'slack' : 'roam';
+                a.idleModeTimer = 9 + Math.random() * 10;
+                sendActorHome(a);
+              } else if (a.desk && roll < 0.44) {
                 a.idleMode = 'slack';
                 a.idleModeTimer = 9 + Math.random() * 11;
               } else {
@@ -13028,10 +13996,37 @@ function renderGatewayUiHtml(uiActionToken = "") {
             if (a.idleMode === 'roam' && (!a.waypoints || a.waypoints.length === 0)) {
               a.wanderWait -= dt;
               if (a.wanderWait <= 0) {
-                // 35% chance to stroll near another idle buddy in the same room to spark a chat!
                 let chosen = null;
-                if (a.greetCooldown <= 0 && Math.random() < 0.35) {
-                  const buddies = actors.filter(o => o !== a && o.roomId === a.roomId && o.state === 'idle' && o.idleMode === 'roam' && !o.chatPartnerId && o.greetCooldown <= 0);
+                // Cross-machine skybridge visiting!
+                // - Trusted (local or paired) agents can walk freely across the corridor straight into the partner room!
+                // - Untrusted external guests can cross the corridor ONLY into the local room's isolation/visitor zone!
+                if (!a.visitingZoneId && a.roomId !== '__plaza__' && Math.random() < 0.42) {
+                  const linkedCables = remoteCables.filter(
+                    c => c.roomId === a.roomId && (c.localZoneId === z.id || c.remoteZoneId === z.id),
+                  );
+                  if (linkedCables.length > 0) {
+                    const cable = linkedCables[Math.floor(Math.random() * linkedCables.length)];
+                    const targetZId = cable.localZoneId === z.id ? cable.remoteZoneId : cable.localZoneId;
+                    const targetZ = zoneById.get(targetZId);
+                    // Local agents only cross into paired rooms (or visit to greet); external guests enter isolation zone only!
+                    const allowed = targetZ && (
+                      a.trust === 'paired' ||
+                      (a.trust === 'local' && targetZ.paired) ||
+                      (a.trust === 'external' && !targetZ.isRemote && Boolean(targetZ.visitorArea))
+                    );
+                    if (allowed) {
+                      const dest = pickWalkablePoint(targetZ, a.trust === 'external', a);
+                      const crossPath = buildCrossMachineWalk(z, targetZ, cable, a, dest);
+                      if (crossPath && crossPath.length > 0) {
+                        chosen = crossPath;
+                        a.visitTimer = 11 + Math.random() * 10;
+                        portalFlashes.set(a.roomId, 0.7);
+                      }
+                    }
+                  }
+                }
+                if (!chosen && a.greetCooldown <= 0 && Math.random() < 0.35) {
+                  const buddies = actors.filter(o => o !== a && !o.inCorridor && o.zoneId === a.zoneId && o.state === 'idle' && o.idleMode === 'roam' && !o.chatPartnerId && o.greetCooldown <= 0);
                   if (buddies.length > 0) {
                     const buddy = buddies[Math.floor(Math.random() * buddies.length)];
                     const side = a.x <= buddy.x ? -34 : 34;
@@ -13043,7 +14038,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
                 }
                 if (!chosen) {
                   for (let k = 0; k < 4; k++) {
-                    const dest = pickWalkablePoint(z, a.trust === 'external', a);
+                    const dest = pickWalkablePoint(z, a.trust === 'external' && !z.isRemote, a);
                     const path = planRoomPath(z, a.x, a.y, dest.x, dest.y, a);
                     if (path && path.length > 0) { chosen = path; break; }
                   }
@@ -13060,44 +14055,84 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
 
         const wp = a.waypoints && a.waypoints.length > 0 ? a.waypoints[0] : null;
-        if (wp) { a.tx = wp.x; a.ty = wp.y; }
+        if (wp) {
+          a.tx = wp.x; a.ty = wp.y;
+          if (wp.corridor) {
+            if (!a.inCorridor) {
+              // Entering the wire! Flash spark + ring at the socket terminal
+              const style = AGENT_STYLE[a.agent] || AGENT_STYLE.unknown;
+              rings.push({ x: a.x, y: a.y - 8, r: 4, maxR: 26, alpha: 0.9, color: '#38bdf8' });
+              spawnParticles(a.x, a.y - 8, style.glow || '#38bdf8', 8);
+              portalFlashes.set(a.roomId, 1.0);
+            }
+            a.inCorridor = true;
+          } else if (wp.enterZoneId) {
+            const nz = zoneById.get(wp.enterZoneId);
+            if (nz) {
+              a.zone = nz;
+              a.zoneId = nz.id;
+              a.visitingZoneId = (nz.id === a.homeZoneId) ? null : nz.id;
+            }
+            if (a.inCorridor) {
+              // Popping out of the wire into the room! Crisp electric rematerialize burst
+              const style = AGENT_STYLE[a.agent] || AGENT_STYLE.unknown;
+              rings.push({ x: a.x, y: a.y - 6, r: 5, maxR: 32, alpha: 0.95, color: '#38bdf8' });
+              spawnParticles(a.x, a.y - 12, style.glow || '#38bdf8', 10);
+              a.selectPop = 0.65;
+              portalFlashes.set(a.roomId, 1.0);
+            }
+            a.inCorridor = false;
+          }
+        } else {
+          a.inCorridor = false;
+        }
         const dx = a.tx - a.x, dy = a.ty - a.y;
         const dist = Math.hypot(dx, dy);
         a._preDist = dist;
-        const speed = a.state === 'super'
-          ? 175
-          : a.state === 'busy'
-            ? 142
-            : (a.headingToDeskTimer > 0 ? 48 : 56);
+        const speed = a.inCorridor
+          ? 270
+          : a.state === 'super'
+            ? 175
+            : a.state === 'busy'
+              ? 142
+              : (a.headingToDeskTimer > 0 ? 48 : 56);
         if (wp && dist > 5) {
           const step = Math.min(dist, speed * dt);
           a.x += (dx / dist) * step;
           a.y += (dy / dist) * step;
-          resolveActorStaticCollisions(a);
+          if (!a.inCorridor) resolveActorStaticCollisions(a);
           a.facing = dx >= 0 ? 1 : -1;
-          a.walkPhase += dt * (a.state === 'super' ? 16 : a.state === 'busy' ? 13.5 : a.headingToDeskTimer > 0 ? 6.2 : 7.2);
+          a.walkPhase += dt * (a.inCorridor ? 18 : a.state === 'super' ? 16 : a.state === 'busy' ? 13.5 : a.headingToDeskTimer > 0 ? 6.2 : 7.2);
           a.moving = true;
         } else {
           if (a.waypoints && a.waypoints.length > 0) a.waypoints.shift();
           a.moving = Boolean(a.waypoints && a.waypoints.length > 0);
+          if (!a.moving) a.inCorridor = false;
           a.walkPhase += dt * (a.state === 'super' ? 22 : a.state === 'busy' ? 11 : 2.2);
         }
       }
 
-      // Iterative Circle-vs-Circle + Circle-vs-Desk solver (3 passes)
-      // IMPORTANT: NO unconditional perpendicular sidestep torque! That torque created orbital
-      // "\u4E8C\u4EBA\u8F6C" (two actors spinning endlessly around each other when their targets overlapped).
-      // Instead, separate purely along the contact normal, and only give a tiny directional nudge
-      // when two actors are genuinely moving head-on in opposite directions (dot < -0.35).
+      // Helper: is this actor actively trying to return to its own desk?
+      const isReturningHome = (actor) => {
+        if (!actor || !actor.desk) return false;
+        const wantsDesk = actor.state !== 'idle' || actor.idleMode === 'slack' || actor.headingToDeskTimer > 0 || curfewMode;
+        if (!wantsDesk) return false;
+        const hz = zoneById.get(actor.homeZoneId) || actor.homeZone || actor.zone;
+        return (hz && actor.zoneId !== hz.id) || Math.hypot(actor.homeX - actor.x, actor.homeY - actor.y) > 6;
+      };
+
+      // Iterative Circle-vs-Circle + Circle-vs-Desk solver (3 passes) \u2014 ZERO volume collision inside corridors!
+      // Actors in short ghost/phase-through mode (phaseTimer > 0, triggered only if genuinely wedged returning home)
+      // briefly slip past seated neighbors cleanly so nobody EVER gets permanently trapped behind another desk!
       const minPairDist = ACTOR_RADIUS * 2 + 4;
       const isAnchored = (actor) => (actor.state !== 'idle' || actor.idleMode === 'slack' || actor.idleMode === 'chat') && !actor.moving;
       for (let iter = 0; iter < 3; iter++) {
         for (let i = 0; i < actors.length; i++) {
           const a = actors[i];
-          if (!a.zone) continue;
+          if (!a.zone || a.inCorridor || (a.phaseTimer || 0) > 0) continue;
           for (let j = i + 1; j < actors.length; j++) {
             const b = actors[j];
-            if (b.roomId !== a.roomId || !b.zone) continue;
+            if (b.inCorridor || (b.phaseTimer || 0) > 0 || b.zoneId !== a.zoneId || !b.zone) continue;
             let dx = b.x - a.x, dy = b.y - a.y;
             let d = Math.hypot(dx, dy);
             if (d < minPairDist) {
@@ -13126,13 +14161,13 @@ function renderGatewayUiHtml(uiActionToken = "") {
                 a.x -= ux * half + tx * sidestep; a.y -= uy * half + ty * sidestep;
                 b.x += ux * half + tx * sidestep; b.y += uy * half + ty * sidestep;
               }
-              // Yield rule: if two idle roamers collide while fighting over nearby goals, the higher-hash one yields!
+              // Yield rule: only idle ROAMERS yield \u2014 NEVER clear waypoints of an actor heading back to its own desk!
               if (iter === 0 && a.state === 'idle' && b.state === 'idle') {
                 const endA = a.waypoints && a.waypoints.length ? a.waypoints[a.waypoints.length - 1] : null;
                 const endB = b.waypoints && b.waypoints.length ? b.waypoints[b.waypoints.length - 1] : null;
-                if (endA && Math.hypot(endA.x - b.x, endA.y - b.y) < minPairDist + 6) {
+                if (endA && !isReturningHome(a) && Math.hypot(endA.x - b.x, endA.y - b.y) < minPairDist + 6) {
                   a.waypoints = []; a.wanderWait = 0.9 + Math.random() * 1.4;
-                } else if (endB && Math.hypot(endB.x - a.x, endB.y - a.y) < minPairDist + 6) {
+                } else if (endB && !isReturningHome(b) && Math.hypot(endB.x - a.x, endB.y - a.y) < minPairDist + 6) {
                   b.waypoints = []; b.wanderWait = 0.9 + Math.random() * 1.4;
                 }
               }
@@ -13150,6 +14185,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
         claude: ['\u68B3\u7406\u65B9\u6848\u4E2D\u2026', '\u8BFB\u4EE3\u7801\u4E0A\u4E0B\u6587', '\u63A8\u6572\u7EC6\u8282\u2026'],
         codex:  ['\u6572\u4EE3\u7801\u5B9E\u73B0\u4E2D', '\u8DD1\u6D4B\u8BD5\u9A8C\u8BC1\u2026', '\u68C0\u67E5 diff'],
         agy:    ['\u8C03\u5EA6\u5DE5\u5177\u4E2D\u2026', '\u5DE1\u68C0\u754C\u9762\u72B6\u6001', '\u6C47\u603B\u7ED3\u8BBA\u4E2D'],
+        tcoder: ['T-Coder \u7F16\u7801\u4E2D\u2026', '\u6267\u884C\u4EFB\u52A1\u4E2D\u2026', '\u6838\u5BF9\u4E0A\u4E0B\u6587'],
+        tdesk:  ['\u4F20\u795E\u601D\u8003\u4E2D\u2026', '\u6574\u7406\u4E8B\u9879\u4E2D\u2026', '\u5904\u7406\u684C\u9762\u4F1A\u8BDD\u2026'],
         cli:    ['\u7EC8\u7AEF\u6267\u884C\u4E2D\u2026', '\u5206\u6790\u8F93\u51FA\u65E5\u5FD7'],
         unknown:['\u5904\u7406\u4EFB\u52A1\u4E2D\u2026'],
       };
@@ -13164,7 +14201,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const zoneAmbientCount = new Map();
       for (const a of actors) {
         if (a.bubble && a.bubble.ambient) {
-          zoneAmbientCount.set(a.roomId, (zoneAmbientCount.get(a.roomId) || 0) + 1);
+          zoneAmbientCount.set(a.zoneId, (zoneAmbientCount.get(a.zoneId) || 0) + 1);
         }
       }
 
@@ -13174,7 +14211,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           a.chatterWait = (a.chatterWait ?? 5) - dt;
           if (a.chatterWait <= 0) {
             const maxPerZone = a.roomId === '__plaza__' ? 3 : 2;
-            const curCnt = zoneAmbientCount.get(a.roomId) || 0;
+            const curCnt = zoneAmbientCount.get(a.zoneId) || 0;
             if (curCnt < maxPerZone) {
               if (a.state === 'busy' || a.state === 'super') {
                 const rawSum = (a.activitySummary || '').trim();
@@ -13183,18 +14220,18 @@ function renderGatewayUiHtml(uiActionToken = "") {
                   ? (chkPrivacy.checked ? '\u5904\u7406\u4EFB\u52A1\u4E2D\u2026' : shortLabel(rawSum, 18))
                   : pool[(a.hash + Math.floor(time)) % pool.length];
                 a.bubble = { text, ttl: 3.4, maxTtl: 3.4, kind: 'work', ambient: true };
-                zoneAmbientCount.set(a.roomId, curCnt + 1);
+                zoneAmbientCount.set(a.zoneId, curCnt + 1);
                 a.chatterWait = 6.5 + Math.random() * 5.5;
               } else if (a.state === 'idle' && a.idleMode !== 'chat') {
                 const isSlack = a.idleMode === 'slack' && !a.moving && a.desk;
                 const pool = isSlack ? SLACK_LINES : IDLE_LINES;
                 const text = pool[(a.hash + Math.floor(time * 0.7)) % pool.length];
                 a.bubble = { text, ttl: 2.9, maxTtl: 2.9, kind: isSlack ? 'slack' : 'idle', ambient: true };
-                zoneAmbientCount.set(a.roomId, curCnt + 1);
+                zoneAmbientCount.set(a.zoneId, curCnt + 1);
                 a.chatterWait = isSlack ? (7.5 + Math.random() * 7) : (10 + Math.random() * 9);
               } else if (a.state === 'sleep' && a.mailboxCount > 0) {
                 a.bubble = { text: '\u4FE1\u7B52\u6709 ' + a.mailboxCount + ' \u6761\u5F85\u770B', ttl: 3.0, maxTtl: 3.0, kind: 'sleep', ambient: true };
-                zoneAmbientCount.set(a.roomId, curCnt + 1);
+                zoneAmbientCount.set(a.zoneId, curCnt + 1);
                 a.chatterWait = 16 + Math.random() * 8;
               } else {
                 a.chatterWait = 9 + Math.random() * 6;
@@ -13206,19 +14243,17 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
       }
 
-      // Pair up two idle agents for multi-turn chat:
-      // - Normal mode: two roaming agents who cross paths stop and chat face-to-face
-      // - Curfew mode ("\u5BB5\u7981"): two seated neighbors at nearby desks lean over and chat from their seats!
+      // Pair up two idle agents for multi-turn chat (never interrupt anyone currently zipping inside a wire!)
       for (let i = 0; i < actors.length; i++) {
         const a = actors[i];
-        if (a.state !== 'idle' || a.chatPartnerId || a.greetCooldown > 0) continue;
+        if (a.inCorridor || a.state !== 'idle' || a.chatPartnerId || a.greetCooldown > 0) continue;
         if (!curfewMode && a.idleMode !== 'roam') continue;
         if (curfewMode && (a.moving || Math.hypot(a.x - a.homeX, a.y - a.homeY) > 10)) continue;
-        const curCnt = zoneAmbientCount.get(a.roomId) || 0;
+        const curCnt = zoneAmbientCount.get(a.zoneId) || 0;
         if (curCnt >= 2) continue;
         for (let j = i + 1; j < actors.length; j++) {
           const b = actors[j];
-          if (b.roomId !== a.roomId || b.state !== 'idle' || b.chatPartnerId || b.greetCooldown > 0) continue;
+          if (b.inCorridor || b.zoneId !== a.zoneId || b.state !== 'idle' || b.chatPartnerId || b.greetCooldown > 0) continue;
           if (!curfewMode && b.idleMode !== 'roam') continue;
           if (curfewMode && (b.moving || Math.hypot(b.x - b.homeX, b.y - b.homeY) > 10)) continue;
           const dist = Math.hypot(b.x - a.x, b.y - a.y);
@@ -13235,37 +14270,62 @@ function renderGatewayUiHtml(uiActionToken = "") {
             leader.chatScript = script;
             leader.chatStep = 0;
             leader.chatTimer = 0.05;
-            zoneAmbientCount.set(a.roomId, curCnt + 1);
+            zoneAmbientCount.set(a.zoneId, curCnt + 1);
             break;
           }
         }
       }
 
-      // Post-solver stall & orbit detector: measures ACTUAL goal-distance reduction, not raw displacement!
-      // That catches both wall-stuck AND circular "\u4E8C\u4EBA\u8F6C" orbiting where speed is high but distance-to-goal never shrinks.
+      // Post-solver stall & orbit detector (skip actors currently zipping unobstructed along a wire!)
       for (const a of actors) {
+        if (a.phaseTimer > 0) a.phaseTimer = Math.max(0, a.phaseTimer - dt);
+        if (a.inCorridor) { a.stuckTime = 0; a.homeStuckCount = 0; continue; }
+        const headingHome = isReturningHome(a);
         if (a.moving && a.waypoints && a.waypoints.length > 0) {
           const postDist = Math.hypot(a.tx - a.x, a.ty - a.y);
           const goalProgress = (a._preDist ?? postDist) - postDist;
-          const expected = (a.state === 'idle' ? 56 : 132) * dt;
+          const moveSpeed = a.state === 'super' ? 175 : a.state === 'busy' ? 142 : (a.headingToDeskTimer > 0 ? 48 : 56);
+          const expected = moveSpeed * dt;
           if (goalProgress < expected * 0.25) {
             a.stuckTime = (a.stuckTime || 0) + dt;
             if (a.stuckTime > 0.45) {
               a.stuckTime = 0;
-              if (a.state === 'idle') {
+              if (headingHome && a.zone) {
+                a.homeStuckCount = (a.homeStuckCount || 0) + 1;
+                const homeZ = zoneById.get(a.homeZoneId) || a.homeZone || a.zone;
+                if (a.zone.id !== homeZ.id) {
+                  sendActorHome(a);
+                } else if (a.homeStuckCount === 1) {
+                  // First stall: replan cleanly around seated peers with fine grid
+                  const replanned = planRoomPath(homeZ, a.x, a.y, a.homeX, a.homeY, a);
+                  if (replanned && replanned.length > 0) a.waypoints = replanned;
+                  else a.phaseTimer = 1.6;
+                } else if (a.homeStuckCount === 2) {
+                  // Second stall: briefly slip past blocking peers (keep desk AABB solid!) along a desk-only path
+                  a.phaseTimer = 1.8;
+                  const replanned = planRoomPath(homeZ, a.x, a.y, a.homeX, a.homeY, a, { ignorePeers: true });
+                  a.waypoints = (replanned && replanned.length > 0) ? replanned : [{ x: a.homeX, y: a.homeY }];
+                } else {
+                  // Final safety net: never stay permanently wedged \u2014 seat cleanly at own desk
+                  a.x = a.homeX; a.y = a.homeY; a.waypoints = []; a.moving = false;
+                  a.homeStuckCount = 0; a.phaseTimer = 0;
+                }
+              } else {
+                // Idle roamer got blocked -> pause briefly and pick a fresh roam point
                 a.waypoints = [];
                 a.wanderWait = 0.5 + Math.random() * 0.9;
-              } else if (a.zone) {
-                const replanned = planRoomPath(a.zone, a.x, a.y, a.homeX, a.homeY, a);
-                if (replanned) a.waypoints = replanned;
-                else { a.x = a.homeX; a.y = a.homeY; a.waypoints = []; }
+                a.homeStuckCount = 0;
               }
             }
           } else {
             a.stuckTime = Math.max(0, (a.stuckTime || 0) - dt * 2);
+            if (goalProgress > expected * 0.6) {
+              a.homeStuckCount = 0;
+            }
           }
         } else {
           a.stuckTime = 0;
+          if (!headingHome) a.homeStuckCount = 0;
         }
       }
 
@@ -13281,11 +14341,36 @@ function renderGatewayUiHtml(uiActionToken = "") {
         if (p.t < 0) continue;
         p.ex = p.to.x; p.ey = p.to.y - 24;
         const u = Math.min(1, p.t);
-        const px = p.sx + (p.ex - p.sx) * u;
-        const py = p.sy + (p.ey - p.sy) * u - Math.sin(u * Math.PI) * p.arc;
-        // Parabolic tangent pitch angle for smooth flight
-        const dpx = p.ex - p.sx;
-        const dpy = (p.ey - p.sy) - Math.cos(u * Math.PI) * Math.PI * p.arc;
+        let px, py, dpx, dpy;
+        if (p.viaPoints && p.viaPoints.length >= 2) {
+          p.viaPoints[p.viaPoints.length - 1] = { x: p.ex, y: p.ey };
+          let totalLen = 0;
+          const segLens = [];
+          for (let k = 0; k < p.viaPoints.length - 1; k++) {
+            const sl = Math.hypot(p.viaPoints[k + 1].x - p.viaPoints[k].x, p.viaPoints[k + 1].y - p.viaPoints[k].y);
+            segLens.push(sl);
+            totalLen += sl;
+          }
+          let targetD = u * Math.max(1, totalLen);
+          let segIdx = 0;
+          while (segIdx < segLens.length - 1 && targetD > segLens[segIdx]) {
+            targetD -= segLens[segIdx];
+            segIdx++;
+          }
+          const segL = Math.max(1, segLens[segIdx]);
+          const su = Math.min(1, targetD / segL);
+          const aPt = p.viaPoints[segIdx];
+          const bPt = p.viaPoints[segIdx + 1];
+          px = aPt.x + (bPt.x - aPt.x) * su;
+          py = aPt.y + (bPt.y - aPt.y) * su;
+          dpx = bPt.x - aPt.x;
+          dpy = bPt.y - aPt.y;
+        } else {
+          px = p.sx + (p.ex - p.sx) * u;
+          py = p.sy + (p.ey - p.sy) * u - Math.sin(u * Math.PI) * p.arc;
+          dpx = p.ex - p.sx;
+          dpy = (p.ey - p.sy) - Math.cos(u * Math.PI) * Math.PI * p.arc;
+        }
         p.angle = Math.atan2(dpy, dpx);
         p.cx = px; p.cy = py;
         p.trail.push({ x: px, y: py });
@@ -13301,12 +14386,19 @@ function renderGatewayUiHtml(uiActionToken = "") {
             target.hitFlash = 1.0;
             spawnParticles(target.x, target.y - 26, p.kind === 'ask' ? '#38bdf8' : p.kind === 'dm' ? '#a855f7' : '#f59e0b', 12);
             const awayFromDesk = target.desk && Math.hypot(target.homeX - target.x, target.homeY - target.y) > 10;
-            if (target.state === 'idle' && awayFromDesk) {
-              // Start walking calmly back to desk upon receiving a message (before session turns busy & sprints!)
+            if (target.state === 'idle' && (awayFromDesk || target.inCorridor)) {
+              // Start heading back to desk upon receiving a message!
+              // CRITICAL: If currently inside a cross-machine wire, NEVER clear waypoints (that would derail off the wire)!
+              // Instead smoothly reverse/continue along the wire directly to home!
               if (target.chatPartnerId) clearChatPair(target);
               target.headingToDeskTimer = 12;
               target.idleMode = 'heading';
-              target.waypoints = [];
+              if (target.inCorridor) {
+                const homeZ = zoneById.get(target.homeZoneId) || target.homeZone || target.zone;
+                rerouteMidWireToHome(target, homeZ);
+              } else {
+                target.waypoints = [];
+              }
             }
             target.bubble = {
               text: p.kind === 'ask'
@@ -13464,6 +14556,110 @@ function renderGatewayUiHtml(uiActionToken = "") {
       c.fillRect(x - 1, y - 10 - st, 2, 2);
     }
 
+    /** Crisp 10px pixel vector brand emblem so Agent type is recognizable visually without lengthening the nameplate! */
+    function drawAgentEmblem(c, x, y, agent, size) {
+      const s = size || 5.2;
+      c.save();
+      c.translate(x, y);
+      if (agent === 'claude') {
+        // Claude orange 6-ray starburst spark
+        c.strokeStyle = '#fb923c';
+        c.lineWidth = 1.5;
+        c.lineCap = 'round';
+        for (let k = 0; k < 3; k++) {
+          const ang = (k * Math.PI) / 3;
+          c.beginPath();
+          c.moveTo(-Math.cos(ang) * s, -Math.sin(ang) * s);
+          c.lineTo(Math.cos(ang) * s, Math.sin(ang) * s);
+          c.stroke();
+        }
+        c.fillStyle = '#fde68a';
+        c.beginPath();
+        c.arc(0, 0, 1.5, 0, Math.PI * 2);
+        c.fill();
+      } else if (agent === 'codex') {
+        // Codex emerald hexagon node
+        c.fillStyle = '#15803d';
+        c.strokeStyle = '#4ade80';
+        c.lineWidth = 1.3;
+        c.beginPath();
+        for (let k = 0; k < 6; k++) {
+          const ang = (k * Math.PI) / 3 - Math.PI / 6;
+          const px = Math.cos(ang) * s;
+          const py = Math.sin(ang) * s;
+          if (k === 0) c.moveTo(px, py);
+          else c.lineTo(px, py);
+        }
+        c.closePath();
+        c.fill();
+        c.stroke();
+        c.fillStyle = '#bbf7d0';
+        c.beginPath();
+        c.arc(0, 0, 1.5, 0, Math.PI * 2);
+        c.fill();
+      } else if (agent === 'agy') {
+        // Antigravity indigo delta-A + orbit ring
+        c.strokeStyle = '#a5b4fc';
+        c.lineWidth = 1.25;
+        c.beginPath();
+        c.ellipse(0, 0.4, s * 1.15, s * 0.45, -0.35, 0, Math.PI * 2);
+        c.stroke();
+        c.fillStyle = '#818cf8';
+        c.beginPath();
+        c.moveTo(0, -s);
+        c.lineTo(s * 0.72, s * 0.75);
+        c.lineTo(-s * 0.72, s * 0.75);
+        c.closePath();
+        c.fill();
+        c.fillStyle = '#e0e7ff';
+        c.fillRect(-1, -1.2, 2, 2);
+      } else if (agent === 'tcoder') {
+        // T-Coder Transsion-purple crisp 'T' emblem inside rounded badge
+        c.fillStyle = '#5500c8';
+        c.strokeStyle = '#c9b3ff';
+        c.lineWidth = 1.2;
+        drawRoundRect(c, -s, -s, s * 2, s * 2, 2.2);
+        c.fill();
+        c.stroke();
+        c.fillStyle = '#ffffff';
+        c.fillRect(-s * 0.62, -s * 0.56, s * 1.24, s * 0.34);
+        c.fillRect(-s * 0.18, -s * 0.25, s * 0.36, s * 0.85);
+      } else if (agent === 'tdesk') {
+        // T-Desk ocean-cyan rounded desktop badge with crisp 'D' / desktop glyph
+        c.fillStyle = '#0369a1';
+        c.strokeStyle = '#7dd3fc';
+        c.lineWidth = 1.2;
+        drawRoundRect(c, -s, -s, s * 2, s * 2, 2.4);
+        c.fill();
+        c.stroke();
+        c.fillStyle = '#ffffff';
+        c.fillRect(-s * 0.58, -s * 0.54, s * 0.34, s * 1.08);
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = Math.max(1.1, s * 0.3);
+        c.beginPath();
+        c.arc(-s * 0.24, 0, s * 0.44, -Math.PI * 0.5, Math.PI * 0.5);
+        c.stroke();
+      } else {
+        // Generic CLI terminal mini-box (prompt glyph)
+        c.fillStyle = '#334155';
+        c.strokeStyle = '#94a3b8';
+        c.lineWidth = 1.1;
+        drawRoundRect(c, -s, -s * 0.8, s * 2, s * 1.6, 2);
+        c.fill();
+        c.stroke();
+        c.strokeStyle = '#cbd5e1';
+        c.lineWidth = 1.2;
+        c.beginPath();
+        c.moveTo(-s * 0.55, -s * 0.35);
+        c.lineTo(-s * 0.1, 0);
+        c.lineTo(-s * 0.55, s * 0.35);
+        c.moveTo(s * 0.1, s * 0.35);
+        c.lineTo(s * 0.58, s * 0.35);
+        c.stroke();
+      }
+      c.restore();
+    }
+
     function drawSurfaceBadge(c, x, y, surface) {
       const isGui = surface === 'gui';
       c.fillStyle = isGui ? 'rgba(14,116,144,0.9)' : 'rgba(20,83,45,0.9)';
@@ -13523,21 +14719,26 @@ function renderGatewayUiHtml(uiActionToken = "") {
     }
 
     function drawZoneBase(z, P) {
-      const isFocused = focusedRoomId === z.id;
+      const isFocused = focusedRoomId && (focusedRoomId === z.id || (z.type === 'room' && focusedRoomId === z.roomId));
       const isHovered = hoveredTarget && hoveredTarget.type === 'zone' && hoveredTarget.zone === z;
+      const zx = typeof z.animX === 'number' ? z.animX : z.x;
+      const zy = typeof z.animY === 'number' ? z.animY : z.y;
+      const zw = typeof z.animW === 'number' ? z.animW : z.w;
+      const zh = typeof z.animH === 'number' ? z.animH : z.h;
+      const rf = z.reorgFlash || 0;
 
       ctx.save();
       if (z.stale && !isFocused) ctx.globalAlpha = 0.64;
 
-      // When dragging a movable actor, softly guide valid drop zones (rooms + courtyard) so user immediately sees where they can drop!
-      if (dragActor.active && dragActor.actor && z.id !== dragActor.actor.roomId) {
+      // When dragging a movable actor, softly guide valid local drop zones (rooms + courtyard) so user immediately sees where they can drop!
+      if (dragActor.active && dragActor.actor && !z.isRemote && z.id !== dragActor.actor.roomId) {
         const canDrop = z.type === 'room' || (z.type === 'plaza' && dragActor.actor.actorKind === 'peer');
         if (canDrop && dragActor.dropZone !== z) {
           ctx.save();
           ctx.strokeStyle = z.type === 'plaza' ? 'rgba(244,63,94,0.45)' : 'rgba(34,197,94,0.45)';
           ctx.lineWidth = 2;
           ctx.setLineDash([6, 4]);
-          drawRoundRect(ctx, z.x - 3, z.y - 3, z.w + 6, z.h + 6, 12);
+          drawRoundRect(ctx, zx - 3, zy - 3, zw + 6, zh + 6, 12);
           ctx.stroke();
           ctx.restore();
         }
@@ -13546,162 +14747,227 @@ function renderGatewayUiHtml(uiActionToken = "") {
       if (z.type === 'plaza') {
         const isDropHere = dragActor.active && dragActor.dropZone === z && dragActor.actor && dragActor.actor.roomId !== '__plaza__';
         ctx.fillStyle = floorPatternCache.yard || P.plazaFloor;
-        drawRoundRect(ctx, z.x, z.y, z.w, z.h, 12);
+        drawRoundRect(ctx, zx, zy, zw, zh, 12);
         ctx.fill();
         if (isDropHere) {
           ctx.fillStyle = 'rgba(244,63,94,0.14)';
-          drawRoundRect(ctx, z.x, z.y, z.w, z.h, 12);
+          drawRoundRect(ctx, zx, zy, zw, zh, 12);
           ctx.fill();
         }
         ctx.strokeStyle = isDropHere ? '#f43f5e' : isFocused ? '#38bdf8' : isHovered ? '#34d399' : P.plazaBorder;
         ctx.lineWidth = isDropHere ? 3 : isFocused ? 2.5 : 1.5;
         ctx.setLineDash([7, 5]);
-        drawRoundRect(ctx, z.x, z.y, z.w, z.h, 12);
+        drawRoundRect(ctx, zx, zy, zw, zh, 12);
         ctx.stroke();
         ctx.setLineDash([]);
 
         // Courtyard label plaque
         ctx.fillStyle = P.plaqueBg;
-        drawRoundRect(ctx, z.x + 12, z.y + 8, isDropHere ? 210 : 172, 20, 5);
+        drawRoundRect(ctx, zx + 12, zy + 8, isDropHere ? 210 : 172, 20, 5);
         ctx.fill();
         ctx.fillStyle = isDropHere ? '#f43f5e' : '#34d399';
         ctx.beginPath();
-        ctx.arc(z.x + 23, z.y + 18, 3.5, 0, Math.PI * 2);
+        ctx.arc(zx + 23, zy + 18, 3.5, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = P.plaqueText;
         ctx.font = '700 11px -apple-system, system-ui, sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(isDropHere ? '\u677E\u624B\u9000\u56DE\u5EAD\u9662\uFF08\u9000\u51FA\u539F\u623F\u95F4\uFF09' : ('\u672A\u5165\u623F\u5EAD\u9662 (' + z.peerCount + ')'), z.x + 32, z.y + 18.5);
+        ctx.fillText(isDropHere ? '\u677E\u624B\u9000\u56DE\u5EAD\u9662\uFF08\u9000\u51FA\u539F\u623F\u95F4\uFF09' : ('\u672A\u5165\u623F\u5EAD\u9662 (' + z.peerCount + ')'), zx + 32, zy + 18.5);
 
-        drawPixelPlant(ctx, z.x + z.w - 24, z.y + 24);
-        drawPixelPlant(ctx, z.x + 24, z.y + z.h - 18);
+        drawPixelPlant(ctx, zx + zw - 24, zy + 24);
+        drawPixelPlant(ctx, zx + 24, zy + zh - 18);
         ctx.restore();
         return;
       }
 
       // 2.5D Room with North Back-Wall Facade & Interior Cast Shadow
       ctx.fillStyle = floorPatternCache.room || P.roomFloor;
-      drawRoundRect(ctx, z.x, z.y, z.w, z.h, 10);
+      drawRoundRect(ctx, zx, zy, zw, zh, 10);
       ctx.fill();
+
+      // Reorg expansion cyan/gold shimmer sweep across room floor when columns auto-expand!
+      if (rf > 0.01) {
+        ctx.save();
+        ctx.beginPath();
+        drawRoundRect(ctx, zx, zy, zw, zh, 10);
+        ctx.clip();
+        const sweepPos = (1 - rf) * (zw + 140) - 70;
+        const swGrad = ctx.createLinearGradient(zx + sweepPos - 60, zy, zx + sweepPos + 60, zy + zh * 0.4);
+        swGrad.addColorStop(0, 'rgba(56,189,248,0)');
+        swGrad.addColorStop(0.5, 'rgba(125,211,252,' + (rf * 0.28).toFixed(3) + ')');
+        swGrad.addColorStop(1, 'rgba(251,191,36,0)');
+        ctx.fillStyle = swGrad;
+        ctx.fillRect(zx, zy, zw, zh);
+        ctx.restore();
+      }
 
       // North back wall
       ctx.fillStyle = P.roomWall;
       ctx.beginPath();
-      ctx.roundRect(z.x + 1, z.y + 1, z.w - 2, WALL_H, [9, 9, 0, 0]);
+      ctx.roundRect(zx + 1, zy + 1, zw - 2, WALL_H, [9, 9, 0, 0]);
       ctx.fill();
       ctx.fillStyle = P.roomWallCap;
-      ctx.fillRect(z.x + 1, z.y + WALL_H, z.w - 2, 2);
+      ctx.fillRect(zx + 1, zy + WALL_H, zw - 2, 2);
 
       // Subtle architectural cast shadow below north wall
-      const shGrad = ctx.createLinearGradient(0, z.y + WALL_H + 2, 0, z.y + WALL_H + 14);
+      const shGrad = ctx.createLinearGradient(0, zy + WALL_H + 2, 0, zy + WALL_H + 14);
       shGrad.addColorStop(0, P.roomShadow);
       shGrad.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = shGrad;
-      ctx.fillRect(z.x + 2, z.y + WALL_H + 2, z.w - 4, 12);
+      ctx.fillRect(zx + 2, zy + WALL_H + 2, zw - 4, 12);
 
       // Wall fixtures (mini whiteboard / server LEDs) on wider rooms
-      if (z.w >= 340) {
-        const wbX = z.x + z.w - (z.hasRemote ? 114 : 76);
+      if (zw >= 340) {
+        const wbX = zx + zw - (z.hasRemote ? 114 : 76);
         ctx.fillStyle = mapTheme === 'warm' ? '#f8f5ee' : '#0f172a';
-        ctx.fillRect(wbX, z.y + 5, 42, 12);
+        ctx.fillRect(wbX, zy + 5, 42, 12);
         ctx.strokeStyle = P.roomWallCap;
         ctx.lineWidth = 1;
-        ctx.strokeRect(wbX, z.y + 5, 42, 12);
+        ctx.strokeRect(wbX, zy + 5, 42, 12);
         ctx.fillStyle = '#38bdf8';
-        ctx.fillRect(wbX + 4, z.y + 9, 14, 2);
+        ctx.fillRect(wbX + 4, zy + 9, 14, 2);
         ctx.fillStyle = '#f59e0b';
-        ctx.fillRect(wbX + 4, z.y + 13, 22, 2);
+        ctx.fillRect(wbX + 4, zy + 13, 22, 2);
       }
 
-      // Visitor sub-zone (only when external visitors exist)
+      // Visitor isolation vestibule (only when untrusted external remote guests are linked to this room)
       if (z.visitorArea) {
         const v = z.visitorArea;
         ctx.fillStyle = P.visitorFloor;
         drawRoundRect(ctx, v.x, v.y, v.w, v.h, 7);
         ctx.fill();
-        ctx.strokeStyle = P.visitorBorder;
-        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.4;
         ctx.setLineDash([4, 4]);
         drawRoundRect(ctx, v.x, v.y, v.w, v.h, 7);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = P.visitorBorder;
-        ctx.font = '600 10px -apple-system, system-ui, sans-serif';
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText('\u8BBF\u5BA2\u533A', v.x + v.w * 0.5, v.y + 5);
+        ctx.fillText('\u9694\u79BB\u8BBF\u5BA2\u533A', v.x + v.w * 0.5, v.y + 5);
       }
 
       // Subtle room prop in bottom-left corner
-      if (z.w >= 320 && z.h >= 240) {
-        drawPixelCoffeeStation(ctx, z.x + 24, z.y + z.h - 20);
+      if (zw >= 320 && zh >= 240) {
+        drawPixelCoffeeStation(ctx, zx + 24, zy + zh - 20);
       }
 
-      // Cross-machine portal (ONLY drawn when room actually has remote peers!)
+      // Clean wire jack / socket terminal on the room wall where the cross-machine cable plugs in!
       if (z.portal) {
-        const fl = portalFlashes.get(z.id) || 0;
-        const px = z.portal.x, py = z.portal.y;
+        const fl = portalFlashes.get(z.roomId || z.id) || 0;
+        const px = z.portal.side === 'right' ? (zx + zw) : zx;
+        const py = zy + WALL_H + (zh - WALL_H) * 0.5;
+        const wireCol = z.isRemote && z.paired === false ? '#f59e0b' : '#38bdf8';
         ctx.save();
-        ctx.fillStyle = fl > 0 ? 'rgba(56,189,248,0.35)' : 'rgba(56,189,248,0.14)';
+        // Outer glow pulse when an agent or message zips through the wire
+        ctx.fillStyle = fl > 0
+          ? 'rgba(56,189,248,0.42)'
+          : (z.isRemote && z.paired === false ? 'rgba(245,158,11,0.18)' : 'rgba(56,189,248,0.18)');
         ctx.beginPath();
-        ctx.arc(px, py, 11 + fl * 5, 0, Math.PI * 2);
+        ctx.arc(px, py, 9 + fl * 5, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.8;
+        // Socket ring + bright core
+        ctx.fillStyle = mapTheme === 'warm' ? '#f8fafc' : '#0f172a';
+        ctx.strokeStyle = fl > 0 ? '#7dd3fc' : wireCol;
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(px, py, 7, 0, Math.PI * 2);
+        ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+        ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = '#bae6fd';
-        ctx.fillRect(px - 2, py - 2, 4, 4);
+        ctx.fillStyle = fl > 0 ? '#ffffff' : wireCol;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+        ctx.fill();
         ctx.restore();
       }
 
-      // Room border (highlighted on drop-target / focus / hover)
-      const isDropRoom = dragActor.active && dragActor.dropZone === z && dragActor.actor && dragActor.actor.roomId !== z.id;
+      // Room border (highlighted on drop-target / reorg flash / focus / hover)
+      const isDropRoom = !z.isRemote && dragActor.active && dragActor.dropZone === z && dragActor.actor && dragActor.actor.roomId !== z.id;
       if (isDropRoom) {
         ctx.fillStyle = 'rgba(56,189,248,0.14)';
-        drawRoundRect(ctx, z.x, z.y, z.w, z.h, 10);
+        drawRoundRect(ctx, zx, zy, zw, zh, 10);
         ctx.fill();
       }
-      ctx.strokeStyle = isDropRoom ? '#22c55e' : isFocused ? '#38bdf8' : isHovered ? '#7dd3fc' : P.roomBorder;
-      ctx.lineWidth = isDropRoom ? 3.2 : isFocused ? 2.8 : isHovered ? 2 : 1.5;
-      drawRoundRect(ctx, z.x, z.y, z.w, z.h, 10);
+      ctx.strokeStyle = isDropRoom ? '#22c55e' : rf > 0.05 ? '#7dd3fc' : isFocused ? '#38bdf8' : isHovered ? '#7dd3fc' : (z.isRemote ? (z.paired ? 'rgba(56,189,248,0.68)' : '#64748b') : P.roomBorder);
+      ctx.lineWidth = isDropRoom ? 3.2 : rf > 0.05 ? (2.2 + rf * 2.2) : isFocused ? 2.8 : isHovered ? 2 : 1.5;
+      if (z.isRemote && z.paired === false) ctx.setLineDash([5, 4]);
+      drawRoundRect(ctx, zx, zy, zw, zh, 10);
       ctx.stroke();
+      ctx.setLineDash([]);
+      if (rf > 0.05) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(251,191,36,' + (rf * 0.55).toFixed(3) + ')';
+        ctx.lineWidth = 1.5;
+        drawRoundRect(ctx, zx - 3 * rf, zy - 3 * rf, zw + 6 * rf, zh + 6 * rf, 12);
+        ctx.stroke();
+        ctx.restore();
+      }
 
-      // Wall plaque title
-      const titleText = isDropRoom ? ('\u677E\u624B\u52A0\u5165 \xB7 ' + z.label) : (z.label + '  \xB7  ' + z.peerCount);
+      // Wall plaque title (concise, no extra tag bloat)
+      const titleText = isDropRoom
+        ? ('\u677E\u624B\u52A0\u5165 \xB7 ' + z.label)
+        : (z.label + '  \xB7  ' + z.peerCount);
       ctx.font = '700 11.5px -apple-system, system-ui, sans-serif';
-      const tw = Math.min(z.w - 58, ctx.measureText(titleText).width + 32);
+      const tw = Math.min(zw - (z.isRemote ? 24 : 58), ctx.measureText(titleText).width + 32);
       ctx.fillStyle = isDropRoom ? '#065f46' : P.plaqueBg;
-      drawRoundRect(ctx, z.x + 10, z.y + 3, tw, 17, 4);
+      drawRoundRect(ctx, zx + 10, zy + 3, tw, 17, 4);
       ctx.fill();
-      drawPixelLock(ctx, z.x + 20, z.y + 12, z.locked);
+      drawPixelLock(ctx, zx + 20, zy + 12, z.locked);
       ctx.fillStyle = P.plaqueText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(shortLabel(titleText, 24), z.x + 30, z.y + 12);
+      ctx.fillText(shortLabel(titleText, 26), zx + 30, zy + 12);
 
-      // Room Close button (top-right of north wall plaque, subtle until hovered/focused)
-      const closeX = z.x + z.w - 22;
-      const closeY = z.y + 3;
-      z.closeBtn = { x: closeX, y: closeY, w: 16, h: 16 };
-      const closeHovered = hoveredTarget && hoveredTarget.type === 'room_close' && hoveredTarget.zone === z;
-      ctx.fillStyle = closeHovered ? '#f43f5e' : (isFocused || isHovered ? 'rgba(244,63,94,0.28)' : 'rgba(15,23,42,0.55)');
-      drawRoundRect(ctx, closeX, closeY, 16, 16, 4);
-      ctx.fill();
-      ctx.strokeStyle = closeHovered ? '#fff' : (isFocused || isHovered ? '#fda4af' : '#94a3b8');
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(closeX + 4.5, closeY + 4.5); ctx.lineTo(closeX + 11.5, closeY + 11.5);
-      ctx.moveTo(closeX + 11.5, closeY + 4.5); ctx.lineTo(closeX + 4.5, closeY + 11.5);
-      ctx.stroke();
+      // Subtle floating reorg pill next to room title when columns auto-expand!
+      if (z.reorgNoticeTtl > 0 && z.reorgNoticeText) {
+        const na = Math.min(1, z.reorgNoticeTtl * 1.4);
+        ctx.save();
+        ctx.globalAlpha = na;
+        ctx.font = '600 10px -apple-system, system-ui, sans-serif';
+        const nw = ctx.measureText(z.reorgNoticeText).width + 14;
+        const nx = zx + 10 + tw + 6;
+        if (nx + nw < zx + zw - 28) {
+          ctx.fillStyle = 'rgba(14,165,233,0.24)';
+          ctx.strokeStyle = 'rgba(125,211,252,0.75)';
+          ctx.lineWidth = 1;
+          drawRoundRect(ctx, nx, zy + 3.5, nw, 16, 8);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#e0f2fe';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(z.reorgNoticeText, nx + 7, zy + 12);
+        }
+        ctx.restore();
+      }
+
+      // Room Close button ONLY on local machine rooms (never close remote machine rooms!)
+      if (!z.isRemote) {
+        const closeX = zx + zw - 22;
+        const closeY = zy + 3;
+        z.closeBtn = { x: closeX, y: closeY, w: 16, h: 16 };
+        const closeHovered = hoveredTarget && hoveredTarget.type === 'room_close' && hoveredTarget.zone === z;
+        ctx.fillStyle = closeHovered ? '#f43f5e' : (isFocused || isHovered ? 'rgba(244,63,94,0.28)' : 'rgba(15,23,42,0.55)');
+        drawRoundRect(ctx, closeX, closeY, 16, 16, 4);
+        ctx.fill();
+        ctx.strokeStyle = closeHovered ? '#fff' : (isFocused || isHovered ? '#fda4af' : '#94a3b8');
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(closeX + 4.5, closeY + 4.5); ctx.lineTo(closeX + 11.5, closeY + 11.5);
+        ctx.moveTo(closeX + 11.5, closeY + 4.5); ctx.lineTo(closeX + 4.5, closeY + 11.5);
+        ctx.stroke();
+      } else {
+        z.closeBtn = null;
+      }
 
       if (z.stale) {
         ctx.fillStyle = 'rgba(148,163,184,0.85)';
         ctx.font = '600 9.5px ui-monospace, monospace';
         ctx.textAlign = 'right';
-        ctx.fillText('24h+ \u9759\u9ED8', z.x + z.w - 28, z.y + 12);
+        ctx.fillText('24h+ \u9759\u9ED8', zx + zw - 28, zy + 12);
       }
       ctx.restore();
     }
@@ -13713,8 +14979,22 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const seated = owner && (owner.state !== 'idle' || slacking) && !owner.moving;
       const isGui = (owner ? owner.surface : d.surface) === 'gui';
       const isHovered = hoveredTarget && hoveredTarget.type === 'desk' && hoveredTarget.desk === d;
+      const dxOff = (typeof d.animX === 'number' ? d.animX : d.x) - d.x;
+      const dyOff = (typeof d.animY === 'number' ? d.animY : d.y) - d.y;
+      const drf = d.reorgFlash || 0;
 
       ctx.save();
+      if (Math.abs(dxOff) > 0.1 || Math.abs(dyOff) > 0.1) {
+        ctx.translate(dxOff, dyOff);
+      }
+
+      // Soft cyan reorg flash ring under desk while sliding into expanded grid position
+      if (drf > 0.02) {
+        ctx.strokeStyle = 'rgba(125,211,252,' + (drf * 0.72).toFixed(3) + ')';
+        ctx.lineWidth = 1.8;
+        drawRoundRect(ctx, d.x - DESK_HALF_W - 4 * drf, d.y - DESK_HALF_H - 4 * drf, (DESK_HALF_W + 4 * drf) * 2, (DESK_HALF_H + 4 * drf) * 2, 7);
+        ctx.stroke();
+      }
 
       // Chair (behind desk south edge)
       const cx = d.x, cy = d.y + 24;
@@ -13758,6 +15038,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillStyle = '#fbbf24';
         ctx.fillRect(d.x + DESK_HALF_W - 7, d.y - DESK_HALF_H + 3, 4, 4);
       }
+
+      // Desk brand emblem on front-left corner of desk so each workstation visually signals Claude / Codex / AGY / CLI!
+      drawAgentEmblem(ctx, d.x - DESK_HALF_W + 10, d.y + 7, d.agentType, 3.8);
 
       // Keyboard on south side of desk
       ctx.fillStyle = '#1e293b';
@@ -13852,6 +15135,14 @@ function renderGatewayUiHtml(uiActionToken = "") {
       ctx.restore();
     }
 
+    const SKIN_TONES = [
+      { base: '#fde2cf', blush: 'rgba(244,114,182,0.44)', dark: false }, // porcelain fair
+      { base: '#f5cfa8', blush: 'rgba(244,114,182,0.42)', dark: false }, // warm ivory / East Asian
+      { base: '#e2ae7d', blush: 'rgba(232,112,132,0.38)', dark: false }, // golden olive / tan
+      { base: '#c48655', blush: 'rgba(220,96,112,0.34)',  dark: false }, // caramel bronze
+      { base: '#9b633c', blush: 'rgba(235,120,130,0.30)', dark: true  }, // rich chestnut brown
+      { base: '#6e4228', blush: 'rgba(240,135,145,0.28)', dark: true  }, // deep espresso brown
+    ];
     const HAIR_COLORS = [
       { base: '#5c3a24', hi: '#8c5e3c' }, // chestnut
       { base: '#334155', hi: '#64748b' }, // slate-black (brightened for dark theme legibility)
@@ -13867,8 +15158,12 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
     function actorTraits(a) {
       const h = a.hash || 0;
+      const skinPal = SKIN_TONES[Math.floor(h / 7) % SKIN_TONES.length];
       const hairPal = HAIR_COLORS[h % HAIR_COLORS.length];
       return {
+        skin: skinPal.base,
+        blush: skinPal.blush,
+        darkSkin: skinPal.dark,
         hairStyle: (h >> 2) % 6,
         hairBase: hairPal.base,
         hairHi: hairPal.hi,
@@ -14017,21 +15312,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillRect(2, 1.5, 4.5, 2.6);
       }
 
-      // Torso / Engine Silhouette
+      // Torso / Engine Silhouette \u2014 ALWAYS render real Agent outfit (even for external guests!)
+      // so remote Claude / Codex / AGY / CLI look identical to local agents, plus a crisp brand logo pin on chest!
       const torsoY = -17 - bob;
-      if (a.trust === 'external') {
-        ctx.fillStyle = '#475569';
-        ctx.beginPath();
-        ctx.moveTo(-10, 1 - bob);
-        ctx.lineTo(-7, torsoY);
-        ctx.lineTo(7, torsoY);
-        ctx.lineTo(10, 1 - bob);
-        ctx.closePath();
-        ctx.fill();
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-      } else if (a.agent === 'agy') {
+      if (a.agent === 'agy') {
         // Antigravity tapered indigo capelet + bright collar
         ctx.fillStyle = '#3f3ca8';
         ctx.beginPath();
@@ -14044,26 +15328,23 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillStyle = style.jacket;
         drawRoundRect(ctx, -7, torsoY, 14, 13, 3);
         ctx.fill();
-        ctx.strokeStyle = outline;
-        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = a.trust === 'external' ? '#f59e0b' : outline;
+        ctx.lineWidth = a.trust === 'external' ? 1.2 : 0.8;
         ctx.stroke();
         ctx.fillStyle = style.trim;
         ctx.fillRect(-5, torsoY + 1, 10, 2.2);
       } else if (a.agent === 'claude') {
-        // Claude warm terracotta cardigan + cream shirt + golden spark pin
+        // Claude warm terracotta cardigan + cream shirt
         ctx.fillStyle = style.jacket;
         drawRoundRect(ctx, -8, torsoY, 16, 13, 3);
         ctx.fill();
-        ctx.strokeStyle = outline;
-        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = a.trust === 'external' ? '#f59e0b' : outline;
+        ctx.lineWidth = a.trust === 'external' ? 1.2 : 0.8;
         ctx.stroke();
         if (!seated) {
           ctx.fillStyle = '#fef3c7';
           ctx.fillRect(-2.2, torsoY + 1, 4.4, 10.5);
-          ctx.fillStyle = '#fde047';
-          ctx.fillRect(3.2, torsoY + 3, 2.2, 2.2);
         } else {
-          // Back collar stitch
           ctx.fillStyle = style.trim;
           ctx.fillRect(-4, torsoY + 1, 8, 2);
         }
@@ -14072,24 +15353,51 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillStyle = style.jacket;
         drawRoundRect(ctx, -8, torsoY, 16, 13, 3);
         ctx.fill();
-        ctx.strokeStyle = outline;
-        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = a.trust === 'external' ? '#f59e0b' : outline;
+        ctx.lineWidth = a.trust === 'external' ? 1.2 : 0.8;
         ctx.stroke();
         ctx.fillStyle = style.dark;
         ctx.fillRect(-1, torsoY, 2, 13);
         ctx.fillStyle = style.trim;
         ctx.fillRect(-6, torsoY + 2, 4, 2);
         ctx.fillRect(2, torsoY + 8, 4, 1.8);
+      } else if (a.agent === 'tcoder') {
+        // T-Coder Transsion-purple jacket + lavender shoulder bar
+        ctx.fillStyle = style.jacket;
+        drawRoundRect(ctx, -8, torsoY, 16, 13, 3);
+        ctx.fill();
+        ctx.strokeStyle = a.trust === 'external' ? '#f59e0b' : outline;
+        ctx.lineWidth = a.trust === 'external' ? 1.2 : 0.8;
+        ctx.stroke();
+        ctx.fillStyle = style.dark;
+        ctx.fillRect(-8, torsoY, 16, 3);
+        ctx.fillStyle = style.trim;
+        ctx.fillRect(-6, torsoY + 1, 12, 1.4);
+      } else if (a.agent === 'tdesk') {
+        // T-Desk ocean-cyan jacket + sky-blue V-lapel & cuff trim
+        ctx.fillStyle = style.jacket;
+        drawRoundRect(ctx, -8, torsoY, 16, 13, 3);
+        ctx.fill();
+        ctx.strokeStyle = a.trust === 'external' ? '#f59e0b' : outline;
+        ctx.lineWidth = a.trust === 'external' ? 1.2 : 0.8;
+        ctx.stroke();
+        ctx.fillStyle = style.dark;
+        ctx.fillRect(-8, torsoY + 9.5, 16, 3.5);
+        ctx.fillStyle = style.trim;
+        ctx.fillRect(-6, torsoY + 1, 4.5, 2);
+        ctx.fillRect(1.5, torsoY + 1, 4.5, 2);
       } else {
         ctx.fillStyle = style.jacket;
         drawRoundRect(ctx, -8, torsoY, 16, 13, 3);
         ctx.fill();
-        ctx.strokeStyle = outline;
-        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = a.trust === 'external' ? '#f59e0b' : outline;
+        ctx.lineWidth = a.trust === 'external' ? 1.2 : 0.8;
         ctx.stroke();
         ctx.fillStyle = style.trim;
         ctx.fillRect(-6, torsoY + 2, 12, 2.2);
       }
+      // Subtle visual brand logo emblem right on the character's chest/back so Agent type is worn on the body (NOT stuffed into the nameplate!)
+      drawAgentEmblem(ctx, 0, torsoY + 6.8, a.agent, 3.6);
 
       // Personal accessory on torso: Scarf (3) or Backpack (5)
       if (tr.accessory === 3) {
@@ -14107,6 +15415,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
       }
 
       // Arms (waving cheerfully when clicked/selected, typing when working, relaxed coffee when slacking, gesturing when chatting)
+      const skinColor = tr.skin || style.skin;
       const armSwing = a.moving ? Math.sin(a.walkPhase) * 3.2 : 0;
       if (waveActive && !working) {
         const wv = Math.sin(time * 18) * 2.4;
@@ -14114,7 +15423,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillRect(-10.5, torsoY + 1.5, 3.2, 6.5);
         // Right arm raised high waving hello!
         ctx.fillRect(7.3, torsoY - 5.5 + wv * 0.4, 3.2, 7.5);
-        ctx.fillStyle = style.skin;
+        ctx.fillStyle = skinColor;
         ctx.fillRect(-10.2, torsoY + 7.5, 2.6, 2.4);
         ctx.fillRect(7.6, torsoY - 7.5 + wv * 0.4, 2.8, 2.6);
       } else if (working && seated) {
@@ -14123,7 +15432,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillStyle = style.jacket;
         ctx.fillRect(-10.5, torsoY + 1 + tapL, 3.2, 6.5);
         ctx.fillRect(7.3, torsoY + 1 + tapR, 3.2, 6.5);
-        ctx.fillStyle = style.skin;
+        ctx.fillStyle = skinColor;
         ctx.fillRect(-10.2, torsoY + 0.5 + tapL, 2.6, 2.2);
         ctx.fillRect(7.6, torsoY + 0.5 + tapR, 2.6, 2.2);
       } else if (slacking && seated) {
@@ -14132,7 +15441,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillStyle = style.jacket;
         ctx.fillRect(-10.5, torsoY + 2, 3.2, 6.5);
         ctx.fillRect(7.3, torsoY + 0.5 + sip, 3.2, 6.5);
-        ctx.fillStyle = style.skin;
+        ctx.fillStyle = skinColor;
         ctx.fillRect(-10.2, torsoY + 8, 2.6, 2.2);
         ctx.fillRect(7.6, torsoY + 0 + sip, 2.6, 2.2);
       } else if (chatting) {
@@ -14141,14 +15450,14 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillStyle = style.jacket;
         ctx.fillRect(-10.5, torsoY + 1.5 + gest * 0.5, 3.2, 6.5);
         ctx.fillRect(7.3, torsoY + 1.5 - gest, 3.2, 6.5);
-        ctx.fillStyle = style.skin;
+        ctx.fillStyle = skinColor;
         ctx.fillRect(-10.2, torsoY + 7.2 + gest * 0.5, 2.6, 2.4);
         ctx.fillRect(7.6, torsoY + 7.2 - gest, 2.6, 2.4);
       } else {
         ctx.fillStyle = style.jacket;
         ctx.fillRect(-10.5, torsoY + 1.5 + armSwing, 3.2, 6.5);
         ctx.fillRect(7.3, torsoY + 1.5 - armSwing, 3.2, 6.5);
-        ctx.fillStyle = style.skin;
+        ctx.fillStyle = skinColor;
         ctx.fillRect(-10.2, torsoY + 7.5 + armSwing, 2.6, 2.4);
         ctx.fillRect(7.6, torsoY + 7.5 - armSwing, 2.6, 2.4);
       }
@@ -14200,8 +15509,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
           ctx.fill();
         }
 
-        // Face / Head base
-        ctx.fillStyle = style.skin;
+        // Face / Head base (diverse global skin tones!)
+        ctx.fillStyle = skinColor;
         drawRoundRect(ctx, -7.2, headY, 14.4, 12.2, 4.2);
         ctx.fill();
         ctx.strokeStyle = outline;
@@ -14255,14 +15564,21 @@ function renderGatewayUiHtml(uiActionToken = "") {
             ctx.stroke();
           }
 
-          // Expressive eyes + occasional blink + blush
+          // Expressive eyes + occasional blink + blush (crisp eye contrast across all skin tones!)
           const ex = a.facing > 0 ? 1 : -1;
           const blinking = Math.floor(time * 0.8 + (a.hash % 17)) % 11 === 0 && (time * 0.8 + (a.hash % 17)) % 1 < 0.14;
-          ctx.fillStyle = '#0f172a';
           if (blinking || a.state === 'sleep') {
+            ctx.fillStyle = tr.darkSkin ? '#1e1b2e' : '#0f172a';
             ctx.fillRect(-4.2 + ex, headY + 7.2, 2.8, 1.2);
             ctx.fillRect(1.6 + ex, headY + 7.2, 2.8, 1.2);
           } else {
+            // Subtle sclera glint on deeper skin tones so eyes pop brightly at every zoom level
+            if (tr.darkSkin) {
+              ctx.fillStyle = 'rgba(255,255,255,0.88)';
+              ctx.fillRect(-4.3 + ex, headY + 5.9, 2.9, 2.8);
+              ctx.fillRect(1.5 + ex, headY + 5.9, 2.9, 2.8);
+            }
+            ctx.fillStyle = '#0f172a';
             ctx.fillRect(-4 + ex, headY + 6, 2.3, 2.6);
             ctx.fillRect(1.8 + ex, headY + 6, 2.3, 2.6);
             // Tiny eye catchlight pixel
@@ -14270,8 +15586,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
             ctx.fillRect(-3.6 + ex, headY + 6.2, 0.9, 0.9);
             ctx.fillRect(2.2 + ex, headY + 6.2, 0.9, 0.9);
           }
-          // Rosy cheek pixels
-          ctx.fillStyle = 'rgba(244,114,182,0.45)';
+          // Rosy cheek pixels tailored to skin tone
+          ctx.fillStyle = tr.blush || 'rgba(244,114,182,0.45)';
           ctx.fillRect(-5.6 + ex, headY + 8.6, 2, 1.2);
           ctx.fillRect(3.8 + ex, headY + 8.6, 2, 1.2);
 
@@ -14383,26 +15699,15 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.stroke();
       }
 
-      // Lightweight translucent micro-tag with LOD scaling (prevents black pill walls at low zoom!)
+      // Ultra-clean nameplate: ONLY status LED + short name!
+      // All agent-type / CLI-GUI / leader cues live visually on the character & workstation (zero tag clutter!).
       const showTag = cam.zoom >= 0.54 || isSelected || isHovered || a.isLeader || a.state === 'busy' || a.state === 'super';
       if (showTag) {
-        const showSurface = cam.zoom >= 0.84 || isSelected || isHovered;
-        const idleCompact = (a.state !== 'busy' && a.state !== 'super' && a.lastWorkedAt)
-          ? formatIdleDuration(a.lastWorkedAt, true)
-          : '';
-        const showIdleBadge = Boolean(idleCompact && (cam.zoom >= 0.72 || isSelected || isHovered));
         const maxChars = cam.zoom < 0.72 ? 9 : 13;
         const text = shortLabel(a.name, maxChars);
         ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
         const tw = ctx.measureText(text).width;
-        const crownPad = a.isLeader ? 11 : 0;
-        let idleW = 0;
-        if (showIdleBadge) {
-          ctx.font = '600 8px ui-monospace, monospace';
-          idleW = ctx.measureText(idleCompact).width + 8;
-          ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
-        }
-        const tagW = tw + 16 + crownPad + idleW + (showSurface ? 25 : 0);
+        const tagW = tw + 18;
         const tagX = -tagW * 0.5;
         const tagY = 8;
 
@@ -14416,35 +15721,14 @@ function renderGatewayUiHtml(uiActionToken = "") {
         // Pixel status LED dot
         ctx.fillStyle = STATUS_COLOR[a.state] || '#94a3b8';
         ctx.beginPath();
-        ctx.arc(tagX + 6.5, tagY + 7.5, 2.8, 0, Math.PI * 2);
+        ctx.arc(tagX + 6.5, tagY + 7.5, 2.7, 0, Math.PI * 2);
         ctx.fill();
 
-        if (a.isLeader) {
-          drawPixelCrown(ctx, tagX + 15.5, tagY + 7.5, 0.62);
-        }
-
+        ctx.font = '600 9.5px -apple-system, system-ui, sans-serif';
         ctx.fillStyle = P.labelText;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(text, tagX + 12 + crownPad, tagY + 7.8);
-
-        if (showIdleBadge) {
-          const idleMs = Date.now() - a.lastWorkedAt;
-          const isLongIdle = idleMs >= 24 * 3600 * 1000;
-          const isMedIdle = idleMs >= 3600 * 1000;
-          const ix = tagX + 12 + crownPad + tw + 4;
-          ctx.fillStyle = isLongIdle ? 'rgba(244,63,94,0.22)' : isMedIdle ? 'rgba(245,158,11,0.22)' : 'rgba(148,163,184,0.18)';
-          drawRoundRect(ctx, ix, tagY + 2, idleW - 2, 11, 3);
-          ctx.fill();
-          ctx.fillStyle = isLongIdle ? '#fda4af' : isMedIdle ? (mapTheme === 'warm' ? '#b45309' : '#fcd34d') : (mapTheme === 'warm' ? '#475569' : '#cbd5e1');
-          ctx.font = '600 8px ui-monospace, monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText(idleCompact, ix + (idleW - 2) * 0.5, tagY + 7.8);
-        }
-
-        if (showSurface) {
-          drawSurfaceBadge(ctx, tagX + tagW - 24, tagY + 2, a.surface);
-        }
+        ctx.fillText(text, tagX + 12.5, tagY + 7.8);
       }
 
       // Floating speech / work / throw bubble (with gentle fade + pointer tail + zoom LOD)
@@ -14500,57 +15784,143 @@ function renderGatewayUiHtml(uiActionToken = "") {
     function drawRemoteSatellites(P) {
       if (remoteIslands.length === 0) return;
 
-      // Deduplicated orthogonal fiber cables along exterior channel
-      for (const c of remoteCables) {
-        const fl = portalFlashes.get(c.roomId) || 0;
+      // Draw full-featured REMOTE MACHINE DEVICE CHASSIS frames (visually symmetric with local hostFrame!)
+      for (const rf of remoteIslands) {
         ctx.save();
-        ctx.strokeStyle = fl > 0 ? '#7dd3fc' : (c.paired ? 'rgba(56,189,248,0.55)' : 'rgba(148,163,184,0.45)');
-        ctx.lineWidth = fl > 0 ? 2.4 : 1.5;
-        ctx.setLineDash([6, 4]);
-        ctx.lineDashOffset = -time * 18;
-        ctx.beginPath();
-        ctx.moveTo(c.fromX, c.fromY);
-        ctx.lineTo(c.corridorX, c.fromY);
-        ctx.lineTo(c.corridorX, c.toY);
-        ctx.lineTo(c.toX, c.toY);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      for (const isl of remoteIslands) {
-        ctx.save();
+        ctx.shadowColor = 'rgba(0,0,0,0.26)';
+        ctx.shadowBlur = 20;
         ctx.fillStyle = P.remoteBg;
-        drawRoundRect(ctx, isl.x, isl.y, isl.w, isl.h, 10);
+        drawRoundRect(ctx, rf.x, rf.y, rf.w, rf.h, 14);
         ctx.fill();
-        ctx.strokeStyle = isl.paired ? P.remoteBorder : '#64748b';
-        ctx.lineWidth = 1.6;
-        if (!isl.paired) ctx.setLineDash([5, 4]);
+        ctx.restore();
+
+        ctx.save();
+        ctx.strokeStyle = rf.paired ? P.remoteBorder : '#64748b';
+        ctx.lineWidth = 2;
+        if (!rf.paired) ctx.setLineDash([6, 4]);
+        drawRoundRect(ctx, rf.x, rf.y, rf.w, rf.h, 14);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        ctx.fillStyle = isl.paired ? '#38bdf8' : '#94a3b8';
+        // Remote chassis title header bar
+        ctx.fillStyle = P.hostBar;
         ctx.beginPath();
-        ctx.arc(isl.x + 14, isl.y + 16, 3.5, 0, Math.PI * 2);
+        ctx.roundRect(rf.x + 1, rf.y + 1, rf.w - 2, rf.headH, [13, 13, 0, 0]);
+        ctx.fill();
+        ctx.fillStyle = rf.paired ? 'rgba(56,189,248,0.45)' : P.hostBorder;
+        ctx.fillRect(rf.x + 1, rf.y + rf.headH, rf.w - 2, 1);
+
+        // Remote hardware LED (sky-blue for paired machine, slate for external guest)
+        const pulse = 0.7 + 0.3 * Math.sin(time * 3 + 1.2);
+        ctx.fillStyle = rf.paired
+          ? ('rgba(56,189,248,' + pulse.toFixed(2) + ')')
+          : ('rgba(148,163,184,' + pulse.toFixed(2) + ')');
+        ctx.beginPath();
+        ctx.arc(rf.x + 18, rf.y + rf.headH * 0.5, 4.5, 0, Math.PI * 2);
         ctx.fill();
 
+        const titleStr = rf.remoteIp && rf.remoteIp !== rf.label
+          ? (rf.label + '  \xB7  ' + rf.remoteIp)
+          : rf.label;
         ctx.fillStyle = P.hostText;
-        ctx.font = '700 11px ui-monospace, monospace';
+        ctx.font = '700 12.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(shortLabel(isl.label, 20), isl.x + 24, isl.y + 16);
+        ctx.fillText(shortLabel(titleStr, 28), rf.x + 31, rf.y + rf.headH * 0.5);
 
-        ctx.fillStyle = mapTheme === 'warm' ? '#5c5141' : '#94a3b8';
-        ctx.font = '500 10px -apple-system, system-ui, sans-serif';
-        ctx.fillText(isl.paired ? '\u5DF2\u914D\u5BF9\u8FDC\u7A0B\u4E3B\u673A' : '\u5916\u90E8\u8BBF\u5BA2\u4E3B\u673A', isl.x + 14, isl.y + 32);
-
-        isl.peers.forEach((p, idx) => {
-          ctx.fillStyle = STATUS_COLOR[p.state] || '#94a3b8';
-          ctx.fillRect(isl.x + 14, isl.y + 44 + idx * 15, 5, 5);
-          ctx.fillStyle = P.hostText;
-          ctx.fillText(shortLabel(p.name + ' (' + p.roomId + ')', 24), isl.x + 24, isl.y + 47 + idx * 15);
-        });
+        const roleBadge = rf.paired ? '\u8DE8\u673A\u7ED1\u5B9A \xB7 ' : '\u5916\u90E8\u8BBF\u5BA2 \xB7 ';
+        ctx.fillStyle = rf.paired ? '#38bdf8' : '#94a3b8';
+        ctx.font = '600 10.5px -apple-system, system-ui, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText(roleBadge + rf.peerCount + ' \u5728\u7EBF', rf.x + rf.w - 14, rf.y + rf.headH * 0.5);
         ctx.restore();
       }
+    }
+
+    function drawCrossMachineChannels(P) {
+      if (remoteCables.length === 0) return;
+
+      // Clean glowing orthogonal wires with subtle bridge hops if two wires ever cross (zero fake T-junctions!)
+      const WIRE_COLORS = ['#38bdf8', '#34d399', '#a78bfa', '#f472b6', '#fbbf24'];
+      const traceSmoothWire = (pts) => {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let k = 1; k < pts.length; k++) {
+          ctx.lineTo(pts[k].x, pts[k].y);
+        }
+      };
+
+      remoteCables.forEach((c, idx) => {
+        const fl = portalFlashes.get(c.roomId) || 0;
+        const isFocused = focusedRoomId && focusedRoomId === c.roomId;
+        const pts = (c.points && c.points.length >= 2)
+          ? c.points
+          : [
+              { x: c.fromX, y: c.fromY },
+              { x: c.toX, y: c.toY },
+            ];
+        const baseCol = c.paired ? WIRE_COLORS[idx % WIRE_COLORS.length] : '#f59e0b';
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        // 0. Dark casing halo behind upper wires so if two wires ever cross, they stay visually separate
+        if (idx > 0) {
+          ctx.strokeStyle = P.bg;
+          ctx.lineWidth = 7.5;
+          traceSmoothWire(pts);
+          ctx.stroke();
+        }
+
+        // 1. Subtle outer wire glow
+        ctx.strokeStyle = fl > 0 ? 'rgba(186,230,253,0.48)' : (c.paired ? 'rgba(56,189,248,0.16)' : 'rgba(245,158,11,0.18)');
+        ctx.lineWidth = fl > 0 ? 8 : (isFocused ? 6.5 : 5);
+        traceSmoothWire(pts);
+        ctx.stroke();
+
+        // 2. Crisp core wire (distinct subtle hue per room channel)
+        ctx.strokeStyle = fl > 0 ? '#e0f2fe' : baseCol;
+        ctx.lineWidth = fl > 0 ? 2.6 : (isFocused ? 2.3 : 1.8);
+        traceSmoothWire(pts);
+        ctx.stroke();
+
+        // 3. Flowing electric pulse dashes along the smooth curve
+        ctx.strokeStyle = '#ffffff';
+        ctx.globalAlpha = fl > 0 ? 0.92 : 0.48;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 14]);
+        ctx.lineDashOffset = -time * (fl > 0 ? 64 : 26);
+        traceSmoothWire(pts);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      });
+    }
+
+    /** Draw an agent zipping through the cross-machine wire as a glowing electric energy orb + brand emblem! */
+    function drawWireTraveler(a) {
+      const style = AGENT_STYLE[a.agent] || AGENT_STYLE.unknown;
+      const col = style.glow || '#38bdf8';
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      // Outer electric surge halo
+      const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 18);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.35, col);
+      g.addColorStop(1, 'rgba(56,189,248,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, Math.PI * 2);
+      ctx.fill();
+      // Electric crackle ring
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, 9.5 + Math.sin(time * 28 + a.hash) * 1.5, 0, Math.PI * 2);
+      ctx.stroke();
+      // Tiny brand logo right inside the zipping energy packet
+      drawAgentEmblem(ctx, 0, 0, a.agent, 4.4);
+      ctx.restore();
     }
 
     function drawProjectiles() {
@@ -14629,22 +15999,27 @@ function renderGatewayUiHtml(uiActionToken = "") {
       drawHostFrame(P);
       drawRemoteSatellites(P);
 
+      // Draw room bases first, then walkable skybridge corridors right on top of walls so doorways connect seamlessly!
+      for (const z of zones) {
+        drawZoneBase(z, P);
+      }
+      drawCrossMachineChannels(P);
+
       // Map owner actors by desk for quick lookup
       const ownerByDesk = new Map();
       for (const a of actors) {
         if (a.desk) ownerByDesk.set(a.desk, a);
       }
 
-      // Draw each zone + Y-sorted desks and actors inside it
+      // Draw Y-sorted desks and in-room actors inside each zone
       for (const z of zones) {
-        drawZoneBase(z, P);
-
         const drawList = [];
         for (const d of z.desks) {
-          drawList.push({ y: d.y + 8, kind: 'desk', d, owner: ownerByDesk.get(d) || null });
+          const dySort = (typeof d.animY === 'number' ? d.animY : d.y) + 8;
+          drawList.push({ y: dySort, kind: 'desk', d, owner: ownerByDesk.get(d) || null });
         }
         for (const a of actors) {
-          if (a.roomId === z.id) {
+          if (!a.inCorridor && a.zoneId === z.id) {
             drawList.push({ y: a.y, kind: 'actor', a });
           }
         }
@@ -14653,7 +16028,6 @@ function renderGatewayUiHtml(uiActionToken = "") {
         for (const item of drawList) {
           if (item.kind === 'desk') drawDeskCluster(item.d, item.owner, P);
           else {
-            // While user is physically picking up this actor (WYSIWYG), dim original spot as faint ghost footprint
             const isPickedUp = dragActor.active && dragActor.actor === item.a;
             if (isPickedUp) {
               ctx.save();
@@ -14666,12 +16040,19 @@ function renderGatewayUiHtml(uiActionToken = "") {
           }
         }
 
-        // Gently dim non-focused rooms when user clicked to focus a room
-        if (focusedRoomId && z.id !== focusedRoomId) {
+        // Gently dim non-focused rooms when user clicked to focus a room (keep BOTH local & linked remote rooms lit!)
+        const zMatchesFocus = focusedRoomId === z.id || (z.type === 'room' && focusedRoomId === z.roomId);
+        if (focusedRoomId && !zMatchesFocus) {
           ctx.fillStyle = P.dimMask;
           drawRoundRect(ctx, z.x, z.y, z.w, z.h, z.type === 'plaza' ? 12 : 10);
           ctx.fill();
         }
+      }
+
+      // Draw actors currently zipping across the cross-machine wire as electric energy pulses!
+      const corridorActors = actors.filter(a => a.inCorridor);
+      for (const ca of corridorActors) {
+        drawWireTraveler(ca);
       }
 
       drawProjectiles();
@@ -14934,11 +16315,147 @@ function renderGatewayUiHtml(uiActionToken = "") {
       return null;
     }
 
+    const QUICK_CMD_PRESETS = [
+      { label: '\u6C47\u62A5\u8FDB\u5EA6', text: '\u8BF7\u7B80\u8981\u6C47\u62A5\u5F53\u524D\u6267\u884C\u8FDB\u5EA6\u4E0E\u4EA7\u7269\u94FE\u63A5' },
+      { label: '\u6838\u67E5\u963B\u585E', text: '\u8BF7\u6838\u67E5\u5F53\u524D\u662F\u5426\u6709\u963B\u585E\u9879\u6216\u5931\u8D25\u7528\u4F8B\uFF0C\u5E76\u7ED9\u51FA\u4FEE\u590D\u5EFA\u8BAE' },
+      { label: '\u7EE7\u7EED\u63A8\u8FDB', text: '\u8BF7\u7EE7\u7EED\u6309\u65E2\u5B9A\u65B9\u6848\u63A8\u8FDB\u5E76\u5728\u5B8C\u6210\u540E\u5728\u623F\u95F4\u56DE\u62A5\u7ED3\u8BBA' },
+    ];
+    let cmdDraftByActorId = new Map();
+    let cmdSending = false;
+
+    function formatActorCommandTarget(a) {
+      const cleanName = String(a.name || a.peerId || '').replace(/^#d+s+/, '').trim();
+      const tag = typeof a.joinNumber === 'number' && a.joinNumber > 0
+        ? ('#' + String(a.joinNumber).padStart(2, '0') + ' ')
+        : '';
+      return '@' + tag + (cleanName || a.peerId || '\u6210\u5458');
+    }
+
+    async function sendDirectCommandToActor(a, rawText, inputEl, sendBtnEl) {
+      const text = String(rawText || '').trim();
+      if (!text || !a || a.actorKind !== 'peer' || !a.roomId || a.roomId === '__plaza__') return;
+      if (cmdSending) return;
+      cmdSending = true;
+      if (sendBtnEl) sendBtnEl.disabled = true;
+      try {
+        const ok = await callUiAction({
+          action: 'send_command',
+          roomId: a.roomId,
+          targetPeerId: a.peerId,
+          text,
+        });
+        if (ok) {
+          cmdDraftByActorId.delete(a.id);
+          if (inputEl) inputEl.value = '';
+          const syncInputs = document.querySelectorAll('.cmd-input[data-actor-id]');
+          for (const el of syncInputs) {
+            if (el.getAttribute('data-actor-id') === a.id) el.value = '';
+          }
+          showToast('\u5DF2\u5411 ' + formatActorCommandTarget(a) + ' \u4E0B\u53D1\u6307\u4EE4', false);
+        }
+      } finally {
+        cmdSending = false;
+        if (sendBtnEl) sendBtnEl.disabled = false;
+      }
+    }
+
+    function buildCommandBoxHtml(a, prefix) {
+      if (demoMode || !a || a.actorKind !== 'peer' || !a.roomId || a.roomId === '__plaza__') return '';
+      const targetLabel = formatActorCommandTarget(a);
+      const draft = cmdDraftByActorId.get(a.id) || '';
+      const chipsHtml = QUICK_CMD_PRESETS.map(
+        (c, idx) => '<button type="button" class="cmd-chip" data-cmd-prefix="' + prefix + '" data-cmd-idx="' + idx + '">' + escapeHtml(c.label) + '</button>'
+      ).join('');
+      const openBtn = (prefix === 'float' && a.trust === 'local')
+        ? '<button type="button" id="btnFloatOpenSession" class="cmd-chip" style="border-color:#38bdf8;color:#38bdf8">\u2197 \u6253\u5F00\u4F1A\u8BDD</button>'
+        : '';
+      return (
+        '<div class="cmd-box">' +
+          '<div class="cmd-box-head">' +
+            '<span>\u26A1 \u5411 ' + escapeHtml(targetLabel) + ' \u4E0B\u53D1\u6307\u4EE4</span>' +
+            openBtn +
+          '</div>' +
+          '<div class="cmd-row">' +
+            '<input id="' + prefix + 'CmdInput" class="cmd-input" data-actor-id="' + escapeHtml(a.id) + '" type="text" placeholder="\u8F93\u5165\u6307\u4EE4\u6309 Enter \u7ACB\u5373\u6295\u9012\u2026" value="' + escapeHtml(draft) + '" autocomplete="off" />' +
+            '<button type="button" id="' + prefix + 'CmdSend" class="cmd-send">\u53D1\u9001</button>' +
+          '</div>' +
+          '<div class="cmd-chips">' + chipsHtml + '</div>' +
+        '</div>'
+      );
+    }
+
+    function bindCommandBoxEvents(a, prefix, rootEl) {
+      if (!a || !rootEl) return;
+      const inputEl = rootEl.querySelector('#' + prefix + 'CmdInput');
+      const sendBtnEl = rootEl.querySelector('#' + prefix + 'CmdSend');
+      if (inputEl) {
+        inputEl.oninput = () => {
+          cmdDraftByActorId.set(a.id, inputEl.value);
+        };
+        inputEl.onkeydown = (ev) => {
+          ev.stopPropagation();
+          if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault();
+            void sendDirectCommandToActor(a, inputEl.value, inputEl, sendBtnEl);
+          } else if (ev.key === 'Escape') {
+            inputEl.blur();
+          }
+        };
+      }
+      if (sendBtnEl) {
+        sendBtnEl.onclick = () => {
+          void sendDirectCommandToActor(a, inputEl ? inputEl.value : '', inputEl, sendBtnEl);
+        };
+      }
+      const chips = rootEl.querySelectorAll('.cmd-chip[data-cmd-prefix="' + prefix + '"]');
+      for (const chip of chips) {
+        chip.onclick = () => {
+          const idx = Number(chip.getAttribute('data-cmd-idx'));
+          const preset = QUICK_CMD_PRESETS[idx];
+          if (!preset) return;
+          if (inputEl) {
+            inputEl.value = preset.text;
+            cmdDraftByActorId.set(a.id, preset.text);
+            inputEl.focus();
+          }
+        };
+      }
+      const floatOpenBtn = rootEl.querySelector('#btnFloatOpenSession');
+      if (floatOpenBtn) {
+        floatOpenBtn.onclick = () => triggerFocusSession(a);
+      }
+    }
+
+    function renderFloatingCommandBar(a) {
+      if (!cmdFloatBar) return;
+      if (!a || demoMode || a.actorKind !== 'peer' || !a.roomId || a.roomId === '__plaza__') {
+        cmdFloatBar.classList.remove('open');
+        cmdFloatBar.innerHTML = '';
+        return;
+      }
+      // Preserve live user focus/typing inside floating command input across periodic 3s SSE refreshes!
+      const activeInput = document.activeElement;
+      if (activeInput && cmdFloatBar.contains(activeInput) && activeInput.getAttribute('data-actor-id') === a.id) {
+        cmdFloatBar.classList.add('open');
+        return;
+      }
+      cmdFloatBar.innerHTML = buildCommandBoxHtml(a, 'float');
+      cmdFloatBar.classList.add('open');
+      bindCommandBoxEvents(a, 'float', cmdFloatBar);
+    }
+
     function renderInspector() {
       const a = selectedId ? actorById.get(selectedId) : null;
       if (!a) {
         btnFollow.style.display = 'none';
-        inspectorEl.innerHTML = '<div style="color:var(--muted)">\u70B9\u51FB\u4EFB\u610F\u5C0F\u4EBA\u6216\u5DE5\u4F4D\u67E5\u770B\u5B9E\u65F6\u72B6\u6001\u3001CLI/GUI \u5F62\u6001\u3001\u6240\u5C5E\u673A\u5668\u4E0E\u5F53\u524D\u52A8\u6001\u3002</div>';
+        inspectorEl.innerHTML = '<div style="color:var(--muted)">\u70B9\u51FB\u4EFB\u610F\u5C0F\u4EBA\u6216\u5DE5\u4F4D\u67E5\u770B\u5B9E\u65F6\u72B6\u6001\u3001\u4E0B\u53D1\u6307\u4EE4\u3001\u67E5\u770B CLI/GUI \u5F62\u6001\u4E0E\u5F53\u524D\u52A8\u6001\u3002</div>';
+        renderFloatingCommandBar(null);
+        return;
+      }
+      // Avoid clobbering the user's cursor/IME composition while typing inside the inspector command box!
+      const activeEl = document.activeElement;
+      if (activeEl && inspectorEl.contains(activeEl) && activeEl.classList.contains('cmd-input') && activeEl.getAttribute('data-actor-id') === a.id) {
+        renderFloatingCommandBar(a);
         return;
       }
       btnFollow.style.display = 'inline-block';
@@ -14958,7 +16475,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
       inspectorEl.innerHTML =
         '<div class="title"><span class="dot-sw" style="background:' + (STATUS_COLOR[a.state] || '#94a3b8') + '"></span>' + escapeHtml(a.name) + '</div>' +
-        '<div class="tags">' +
+        buildCommandBoxHtml(a, 'insp') +
+        '<div class="tags" style="margin-top:8px">' +
           (a.isLeader ? '<span class="tag tag-leader">\u2605 Leader</span>' : '') +
           '<span class="tag">' + escapeHtml(style.name) + '</span>' +
           '<span class="' + surfClass + '">' + surfLabel + '</span>' +
@@ -14978,20 +16496,24 @@ function renderGatewayUiHtml(uiActionToken = "") {
           (a.mailboxCount > 0 ? '<div style="color:#f43f5e">\u79BB\u7EBF\u4FE1\u7B52\u79EF\u538B: ' + a.mailboxCount + ' \u6761</div>' : '') +
         '</div>' +
         buildInspectorActionsHtml(a);
+      bindCommandBoxEvents(a, 'insp', inspectorEl);
       bindInspectorActions(a);
+      renderFloatingCommandBar(a);
     }
 
     function buildInspectorActionsHtml(a) {
       if (demoMode) return '';
       const jumpBtn = a.trust === 'local'
-        ? '<button id="btnFocusSession" class="active" title="\u76F4\u63A5\u5207\u6362\u5230\u8BE5\u4F1A\u8BDD\u5BF9\u5E94\u7684\u7EC8\u7AEF\u6807\u7B7E\u6216\u684C\u9762\u7A97\u53E3">\u2197 \u8DF3\u8F6C\u5230\u4F1A\u8BDD\u7A97\u53E3</button>'
+        ? '<button id="btnFocusSession" class="active" title="' +
+          (isEmbedMode ? '\u5728\u5BBF\u4E3B\u7A97\u53E3\u4E2D\u76F4\u63A5\u6253\u5F00\u8BE5\u4F1A\u8BDD' : '\u76F4\u63A5\u5207\u6362\u5230\u8BE5\u4F1A\u8BDD\u5BF9\u5E94\u7684\u7EC8\u7AEF\u6807\u7B7E\u6216\u684C\u9762\u7A97\u53E3') +
+          '">' + (isEmbedMode ? '\u2197 \u6253\u5F00\u4F1A\u8BDD' : '\u2197 \u8DF3\u8F6C\u5230\u4F1A\u8BDD\u7A97\u53E3') + '</button>'
         : '';
       if (!a.movable) {
         return '<div class="inspector-actions">' + jumpBtn + '</div>' +
           '<div style="color:var(--muted);font-size:11px;margin-top:6px">\uFF08' +
           (a.trust !== 'local' ? '\u8FDC\u7A0B\u6210\u5458\u65E0\u6CD5\u4ECE\u672C\u673A\u76F4\u63A5\u62D6\u62FD\u6216\u8DF3\u8F6C' : '\u72EC\u7ACB\u7EC8\u7AEF\u8FDB\u7A0B\u652F\u6301\u8DF3\u8F6C\u7A97\u53E3\uFF1B\u52A0\u623F\u8BF7\u5728\u8BE5\u7EC8\u7AEF\u8FD0\u884C /abg join') + '\uFF09</div>';
       }
-      const otherRooms = zones.filter(z => z.type === 'room' && z.id !== a.roomId);
+      const otherRooms = zones.filter(z => z.type === 'room' && !z.isRemote && z.id !== a.roomId);
       const opts = otherRooms.map(z => '<option value="' + escapeHtml(z.id) + '">' + escapeHtml(z.label) + '</option>').join('');
       const moveRow = otherRooms.length > 0
         ? '<select id="selMoveRoom">' + opts + '</select><button id="btnMoveRoom">\u79FB\u5165\u8BE5\u623F</button>'
@@ -15003,10 +16525,42 @@ function renderGatewayUiHtml(uiActionToken = "") {
       return '<div class="inspector-actions">' + jumpBtn + moveRow + createBtn + leaveBtn + '</div>';
     }
 
+    function buildOpenSessionPayload(a) {
+      const sessionKey = (a.sessionKey || '').trim();
+      const colonIdx = sessionKey.indexOf(':');
+      const rawId = colonIdx >= 0 ? sessionKey.slice(colonIdx + 1) : (a.soloId || a.peerId || '');
+      const joinTag = typeof a.joinNumber === 'number' && a.joinNumber > 0
+        ? ('#' + String(a.joinNumber).padStart(2, '0'))
+        : '';
+      const shortName = String(a.name || a.peerId || '').replace(/^#d+s+/, '');
+      return {
+        type: 'abg:open-session',
+        peerId: a.peerId || '',
+        sessionKey,
+        agentType: a.agent || 'unknown',
+        rawId,
+        roomId: a.roomId || '',
+        shortName,
+        joinTag,
+      };
+    }
+
     function triggerFocusSession(a) {
       if (!a || a.trust !== 'local') {
         showToast('\u8FDC\u7A0B\u4F1A\u8BDD\u65E0\u6CD5\u5728\u672C\u673A\u6253\u5F00\u7A97\u53E3', true);
         return;
+      }
+      // In embedded T-Desk iframe mode, delegate session opening to the T-Desk host via postMessage
+      // (zero external Ghostty/terminal popups \u2014 opens V2 Chat or CodingPage directly inside T-Desk!).
+      if (isEmbedMode && window.parent && window.parent !== window) {
+        const payload = buildOpenSessionPayload(a);
+        try {
+          window.parent.postMessage(payload, '*');
+          showToast('\u5DF2\u5728\u5BBF\u4E3B\u6253\u5F00\u4F1A\u8BDD\uFF1A' + (payload.shortName || payload.peerId), false);
+          return;
+        } catch {
+          /* fall back to gateway focus_session */
+        }
       }
       void callUiAction({
         action: 'focus_session',
@@ -15100,6 +16654,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
         const dy = e.clientY - pointer.sy;
         if (Math.hypot(dx, dy) > 6) pointer.moved = true;
         if (pointer.moved && dragActor.candidate) {
+          if (!dragActor.active && cameraLocked && focusedRoomId) {
+            // Pulling an actor out of a focused room automatically zooms out to overview so all target rooms & yard are visible!
+            focusAll(false);
+          }
           dragActor.active = true;
           dragActor.actor = dragActor.candidate;
           const w = screenToWorld(sx, sy);
@@ -15115,7 +16673,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
           let mode = 'invalid';
           if (dz) {
-            if (dz.id === dragActor.actor.roomId) mode = 'same';
+            if (dz.isRemote) mode = 'invalid';
+            else if (dz.id === dragActor.actor.roomId) mode = 'same';
             else if (dz.type === 'room') mode = 'join';
             else if (dz.type === 'plaza' && dragActor.actor.actorKind === 'peer') mode = 'leave';
           } else if (inHost || dragActor.actor.movable) {
@@ -15141,7 +16700,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           hoverTip.style.display = 'block';
           return;
         }
-        if (pointer.moved) {
+        if (pointer.moved && !cameraLocked) {
           userHasCamera = true;
           followSelected = false;
           btnFollow.classList.remove('active');
@@ -15233,10 +16792,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
         if (mode === 'leave' && dz.type === 'plaza' && da.actorKind === 'peer') {
           // True WYSIWYG drag-out to courtyard (immediate optimistic move + smooth landing!)
-          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone, prevDesk = da.desk;
+          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZoneId = da.zoneId, prevZone = da.zone, prevDesk = da.desk;
           da.x = dropX; da.y = dropY; da.homeX = dropX; da.homeY = dropY; da.desk = null;
           da.waypoints = []; da.moving = false;
-          da.roomId = '__plaza__'; da.zone = dz;
+          da.roomId = '__plaza__'; da.zoneId = dz.id; da.zone = dz;
           pendingDrops.set('drop-' + Date.now(), {
             targetRoomId: '__plaza__',
             peerId: da.peerId,
@@ -15249,19 +16808,19 @@ function renderGatewayUiHtml(uiActionToken = "") {
           spawnParticles(dropX, dropY - 12, '#34d399', 12);
           void callUiAction({ action: 'leave_room', peerId: da.peerId, fromRoomId: prevRoom }).then((ok) => {
             if (!ok) {
-              da.roomId = prevRoom; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
+              da.roomId = prevRoom; da.zoneId = prevZoneId; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
               if (prevDesk) { const s = seatPosForDesk(prevDesk); da.homeX = s.x; da.homeY = s.y; }
               snapBacks.push({ actor: da, fx: dropX, fy: dropY, t: 0, dur: 0.28 });
             }
           });
         } else if (mode === 'join' && dz.type === 'room') {
           // True WYSIWYG drag-in to room: immediately place actor at drop point while backend joins!
-          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZone = da.zone, prevDesk = da.desk;
+          const prevX = da.x, prevY = da.y, prevRoom = da.roomId, prevZoneId = da.zoneId, prevZone = da.zone, prevDesk = da.desk;
           da.x = Math.max(dz.x + 20, Math.min(dz.x + dz.w - 20, dropX));
           da.y = Math.max(dz.floorY + 20, Math.min(dz.y + dz.h - 20, dropY));
           da.homeX = da.x; da.homeY = da.y; da.desk = null;
           da.waypoints = []; da.moving = false;
-          da.roomId = dz.id; da.zone = dz;
+          da.roomId = dz.id; da.zoneId = dz.id; da.zone = dz;
           da.bubble = { text: '\u8FDB\u623F\u4E2D\u2026', ttl: 2.2, maxTtl: 2.2, kind: 'task', ambient: false };
           pendingDrops.set('drop-' + Date.now(), {
             targetRoomId: dz.id,
@@ -15282,7 +16841,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
             targetRoomId: dz.id,
           }).then((ok) => {
             if (!ok) {
-              da.roomId = prevRoom; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
+              da.roomId = prevRoom; da.zoneId = prevZoneId; da.zone = prevZone; da.desk = prevDesk; da.x = prevX; da.y = prevY;
               if (prevDesk) { const s = seatPosForDesk(prevDesk); da.homeX = s.x; da.homeY = s.y; }
               snapBacks.push({ actor: da, fx: dropX, fy: dropY, t: 0, dur: 0.28 });
             }
@@ -15324,15 +16883,17 @@ function renderGatewayUiHtml(uiActionToken = "") {
       if (hit && hit.type === 'room_close') {
         requestCloseRoom(hit.zone.id);
       } else if (hit && hit.type === 'actor') {
+        // Clicking an actor selects it ONLY \u2014 never trigger camera zoom here so double-clicking
+        // an actor from overview or inside a room NEVER shifts coordinates under the cursor!
         selectActorWithFeedback(hit.actor);
       } else if (hit && hit.type === 'desk') {
         const owner = actors.find(a => a.desk === hit.desk);
         if (owner) selectActorWithFeedback(owner);
       } else if (hit && hit.type === 'zone') {
-        if (focusedRoomId === hit.zone.id) {
-          focusAll(false);
-        } else {
-          focusRoom(hit.zone.id);
+        const targetFocus = hit.zone.type === 'room' ? hit.zone.roomId : hit.zone.id;
+        // Clicking inside the ALREADY focused room stays put \u2014 only clicking OUTSIDE the room returns to overview!
+        if (focusedRoomId !== targetFocus) {
+          focusRoom(targetFocus);
         }
       } else {
         selectedId = null;
@@ -15362,9 +16923,17 @@ function renderGatewayUiHtml(uiActionToken = "") {
       }
     });
 
-    // Zoom to mouse cursor position
+    // Zoom to mouse cursor position (only when camera lock is released!)
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
+      if (cameraLocked) {
+        const now = Date.now();
+        if (now - lockHintCooldownAt > 2600) {
+          lockHintCooldownAt = now;
+          showToast('\u5F53\u524D\u5DF2\u9501\u5B9A\u89C6\u89D2\uFF1A\u70B9\u53F3\u4E0A\u300C\uD83D\uDD12 \u9501\u5B9A\u89C6\u89D2\u300D\u89E3\u9501\u540E\u624D\u80FD\u81EA\u7531\u6EDA\u8F6E\u7F29\u653E', false);
+        }
+        return;
+      }
       userHasCamera = true;
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
@@ -15387,6 +16956,12 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const offY = (mini.height - wh * scale) * 0.5;
       const wx = b.minX + (e.clientX - rect.left - offX) / scale;
       const wy = b.minY + (e.clientY - rect.top - offY) / scale;
+      if (cameraLocked) {
+        const hitZ = findZoneAtWorld(wx, wy);
+        if (hitZ) focusRoom(hitZ.type === 'room' ? hitZ.roomId : hitZ.id);
+        else focusAll(false);
+        return;
+      }
       userHasCamera = true;
       followSelected = false;
       btnFollow.classList.remove('active');
@@ -15395,6 +16970,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        const tag = document.activeElement && document.activeElement.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
         selectedId = null;
         renderInspector();
         focusAll(false);
@@ -15404,8 +16981,13 @@ function renderGatewayUiHtml(uiActionToken = "") {
     // ------------------------------------------------------------
     // Toolbar Actions & Demo Mode
     // ------------------------------------------------------------
-    document.getElementById('btnFocusAll').onclick = () => { userHasCamera = true; focusAll(false); };
-    document.getElementById('btnFocusPlaza').onclick = () => focusRoom('__plaza__');
+    document.getElementById('btnFocusAll').onclick = () => { if (!cameraLocked) userHasCamera = true; focusAll(false); };
+    document.getElementById('btnFocusPlaza').onclick = () => {
+      if (focusedRoomId === '__plaza__') focusAll(false);
+      else focusRoom('__plaza__');
+    };
+    if (btnViewLock) btnViewLock.onclick = () => setCameraLocked(!cameraLocked, false);
+    if (btnZoomLock) btnZoomLock.onclick = () => setCameraLocked(!cameraLocked, false);
     const btnRecompact = document.getElementById('btnRecompact');
     if (btnRecompact) {
       btnRecompact.onclick = () => {
@@ -15418,13 +17000,24 @@ function renderGatewayUiHtml(uiActionToken = "") {
         plazaHighWaterY = 0;
         if (lastSnapshot) {
           rebuildWorldFromSnapshot(lastSnapshot);
-          if (!userHasCamera) focusAll(false);
+          if (cameraLocked || !userHasCamera) {
+            if (focusedRoomId && zoneById.has(focusedRoomId)) focusRoom(focusedRoomId);
+            else focusAll(false);
+          }
           showToast('\u5DF2\u91CD\u65B0\u6574\u7406\u5DE5\u4F4D\u5E03\u5C40\u4E0E\u623F\u95F4\u5C3A\u5BF8', false);
         }
       };
     }
-    document.getElementById('btnZoomIn').onclick = () => { userHasCamera = true; cam.tzoom = Math.min(2.4, cam.tzoom * 1.18); };
-    document.getElementById('btnZoomOut').onclick = () => { userHasCamera = true; cam.tzoom = Math.max(0.28, cam.tzoom / 1.18); };
+    if (btnZoomIn) btnZoomIn.onclick = () => {
+      if (cameraLocked) return;
+      userHasCamera = true;
+      cam.tzoom = Math.min(2.4, cam.tzoom * 1.18);
+    };
+    if (btnZoomOut) btnZoomOut.onclick = () => {
+      if (cameraLocked) return;
+      userHasCamera = true;
+      cam.tzoom = Math.max(0.28, cam.tzoom / 1.18);
+    };
     document.getElementById('btnTheme').onclick = () => {
       mapTheme = mapTheme === 'dark' ? 'warm' : 'dark';
       document.body.classList.toggle('warm', mapTheme === 'warm');
@@ -15442,11 +17035,17 @@ function renderGatewayUiHtml(uiActionToken = "") {
         try { localStorage.setItem('abg_ui_curfew', curfewMode ? '1' : '0'); } catch {}
         for (const a of actors) {
           if (a.state === 'idle') {
-            a.waypoints = [];
             if (curfewMode) {
               a.idleMode = a.desk ? 'slack' : 'roam';
               a.chatPartnerId = null; a.chatScript = null;
+              if (a.inCorridor) {
+                const homeZ = zoneById.get(a.homeZoneId) || a.homeZone || a.zone;
+                rerouteMidWireToHome(a, homeZ);
+              } else {
+                a.waypoints = [];
+              }
             } else {
+              if (!a.inCorridor) a.waypoints = [];
               a.idleMode = 'roam';
               a.idleModeTimer = 4 + Math.random() * 6;
               a.wanderWait = 0.5 + Math.random() * 1.8;
@@ -15589,16 +17188,74 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
     function resize() {
       const rect = stageWrap.getBoundingClientRect();
-      viewW = Math.max(320, Math.floor(rect.width));
-      viewH = Math.max(240, Math.floor(rect.height));
-      dpr = Math.min(2, window.devicePixelRatio || 1);
+      // When hidden via display:none (e.g. T-Desk keep-alive tab switch), skip shrinking canvas to 0x0!
+      if (rect.width < 16 || rect.height < 16) return;
+      const nextW = Math.max(320, Math.floor(rect.width));
+      const nextH = Math.max(240, Math.floor(rect.height));
+      const nextDpr = Math.min(2, window.devicePixelRatio || 1);
+      if (nextW === viewW && nextH === viewH && nextDpr === dpr && canvas.width === Math.floor(nextW * nextDpr)) {
+        return;
+      }
+      viewW = nextW;
+      viewH = nextH;
+      dpr = nextDpr;
       canvas.width = Math.floor(viewW * dpr);
       canvas.height = Math.floor(viewH * dpr);
       canvas.style.width = viewW + 'px';
       canvas.style.height = viewH + 'px';
+      if (cameraLocked && hasLoadedInitialSnapshot) {
+        if (focusedRoomId && zoneById.has(focusedRoomId)) focusRoom(focusedRoomId, true);
+        else focusAll(true);
+      }
     }
     window.addEventListener('resize', resize);
+    if (typeof ResizeObserver !== 'undefined') {
+      const stageResizeObserver = new ResizeObserver(() => resize());
+      stageResizeObserver.observe(stageWrap);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) resize();
+    });
+
+    // Bidirectional host <-> embed postMessage contract (T-Desk host -> ABG /ui)
+    window.addEventListener('message', (e) => {
+      const data = e && e.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'abg:focus-room') {
+        const rid = typeof data.roomId === 'string' ? data.roomId.trim() : '';
+        if (!rid || rid === '*' || rid === 'all') {
+          pendingInitialRoom = null;
+          focusAll(false);
+        } else if (zoneById.has(rid)) {
+          pendingInitialRoom = null;
+          focusRoom(rid, false);
+        } else {
+          pendingInitialRoom = rid;
+        }
+      } else if (data.type === 'abg:focus-peer') {
+        const targetKey = typeof data.sessionKey === 'string' ? data.sessionKey.trim() : '';
+        const targetPeerId = typeof data.peerId === 'string' ? data.peerId.trim() : '';
+        const match = actors.find((a) =>
+          (targetKey && (a.sessionKey === targetKey || a.peerId === targetKey)) ||
+          (targetPeerId && a.peerId === targetPeerId),
+        );
+        if (match) {
+          selectedId = match.id;
+          match.selectPop = 1.0;
+          match.waveTimer = 1.1;
+          rings.push({ x: match.x, y: match.y - 6, r: 8, maxR: 42, alpha: 0.95, color: '#38bdf8' });
+          renderInspector();
+          const z = match.zone;
+          if (z) {
+            const targetFocus = z.type === 'room' ? z.roomId : z.id;
+            focusRoom(targetFocus, false);
+          }
+        }
+      }
+    });
+
     resize();
+    syncCameraLockUi();
 
     let lastTs = performance.now();
     function loop(now) {
@@ -15710,6 +17367,11 @@ class P2PGatewayServer {
   agyConversationProber;
   latestAgyLsEndpoint = null;
   codexQueueSender;
+  codexActivityProber;
+  codexBusyRecheckMs;
+  codexPostTurnGraceMs;
+  codexHumanAbortCooldownMs;
+  codexSingleInflightCooldownMs;
   uiSessionFocuser;
   sessionIdleTtlMs;
   reapIntervalMs;
@@ -15733,6 +17395,11 @@ class P2PGatewayServer {
     this.agySender = opts.agySender ?? ((ctx, text) => sendAntigravityMessage(ctx, text));
     this.agyConversationProber = opts.agyConversationProber ?? ((p) => this.defaultProbeAgyConversation(p));
     this.codexQueueSender = opts.codexQueueSender ?? ((p) => sendCodexQueueMessage(p));
+    this.codexActivityProber = opts.codexActivityProber ?? ((tid) => this.defaultProbeCodexThread(tid));
+    this.codexBusyRecheckMs = Math.max(20, opts.codexQueueTimings?.busyRecheckMs ?? CODEX_BUSY_RECHECK_MS);
+    this.codexPostTurnGraceMs = Math.max(0, opts.codexQueueTimings?.postTurnGraceMs ?? CODEX_POST_TURN_GRACE_MS);
+    this.codexHumanAbortCooldownMs = Math.max(0, opts.codexQueueTimings?.humanAbortCooldownMs ?? CODEX_HUMAN_ABORT_COOLDOWN_MS);
+    this.codexSingleInflightCooldownMs = Math.max(0, opts.codexQueueTimings?.singleInflightCooldownMs ?? CODEX_SINGLE_INFLIGHT_COOLDOWN_MS);
     this.uiSessionFocuser = opts.uiSessionFocuser ?? ((t) => focusLocalSessionWindow(t));
     this.sessionIdleTtlMs = opts.sessionIdleTtlMs ?? resolveSessionIdleTtlMs();
     this.reapIntervalMs = opts.reapIntervalMs ?? 30000;
@@ -15991,7 +17658,7 @@ class P2PGatewayServer {
       onPhase1Ready?.();
       return 0;
     }
-    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:"));
+    const hostable = snapshots.filter((s) => s.agentType === "agy" || s.agentType === "tcoder" || s.agentType === "tdesk" || s.agentType === "cli" || s.snapshotKey.startsWith("codex-queue:") || s.snapshotKey.startsWith("codex-desktop:"));
     if (hostable.length === 0) {
       onPhase1Ready?.();
       return 0;
@@ -16044,7 +17711,7 @@ class P2PGatewayServer {
             } else if (!sess.agyContext) {
               sess.node.setWindowOpen(false);
             }
-          } else if (snap.agentType === "cli" && sess.streamListeners.size === 0 && sess.waiters.size === 0) {
+          } else if ((snap.agentType === "cli" || snap.agentType === "tcoder" || snap.agentType === "tdesk") && sess.streamListeners.size === 0 && sess.waiters.size === 0) {
             sess.node.setWindowOpen(false);
           }
           restoredSessions.push(sess);
@@ -16226,6 +17893,7 @@ class P2PGatewayServer {
           mentions: [],
           ts: ev.ts,
           trusted: false,
+          system: true,
           wokeSession: true
         };
         for (const listener of [...hosted.streamListeners]) {
@@ -16433,7 +18101,11 @@ class P2PGatewayServer {
             await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
           }
         } else if (sess.codexQueueContext?.threadId) {
-          this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
+          const probe = this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
+          if (probe?.state === "idle" && sess.codexQueuePending.length > 0 && !sess.codexQueueSending) {
+            const waitMs = sess.codexQueueHoldUntil && sess.codexQueueHoldUntil > Date.now() ? sess.codexQueueHoldUntil - Date.now() : 50;
+            this.scheduleCodexQueueFlush(sess, Math.min(this.codexBusyRecheckMs, waitMs));
+          }
         }
       }
     } finally {
@@ -16482,13 +18154,13 @@ class P2PGatewayServer {
       }
     }
   }
-  probeCodexSessionActivity(sess, threadId) {
-    if (!sess.node.active || !threadId)
-      return;
+  defaultProbeCodexThread(threadId) {
+    if (!threadId)
+      return null;
     try {
       const codexHome = process.env.CODEX_HOME?.trim() || join21(homedir10(), ".codex");
       if (!existsSync20(codexHome))
-        return;
+        return null;
       const files = readdirSync8(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
         const na = Number.parseInt(a.slice(6, -7), 10) || 0;
         const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
@@ -16509,24 +18181,57 @@ class P2PGatewayServer {
         }
       }
       if (!row)
-        return;
+        return null;
       let state = "idle";
       let summary = typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined;
+      let updatedAt = typeof row.updated_at_ms === "number" && row.updated_at_ms > 0 ? row.updated_at_ms : undefined;
+      let lastTermination;
       if (row.rollout_path) {
         const parsed = inspectCodexRolloutState(row.rollout_path);
         if (parsed) {
           state = parsed.state;
           if (parsed.updatedAt > 0)
-            sess.lastWorkedAt = parsed.updatedAt;
+            updatedAt = parsed.updatedAt;
           if (state === "busy" && parsed.lastToolName)
             summary = `\u8C03\u7528 ${parsed.lastToolName}`;
+          if (parsed.lastTermination)
+            lastTermination = parsed.lastTermination;
         }
       }
-      if (!sess.lastWorkedAt && typeof row.updated_at_ms === "number" && row.updated_at_ms > 0) {
-        sess.lastWorkedAt = row.updated_at_ms;
-      }
-      sess.node.setActivity(state, summary);
-    } catch {}
+      return {
+        state,
+        ...summary ? { summary } : {},
+        ...updatedAt ? { updatedAt } : {},
+        ...lastTermination ? { lastTermination } : {}
+      };
+    } catch {
+      return null;
+    }
+  }
+  probeCodexSessionActivity(sess, threadId) {
+    if (!sess.node.active || !threadId)
+      return null;
+    const probe = this.codexActivityProber(threadId);
+    if (!probe)
+      return null;
+    const now = Date.now();
+    if (probe.updatedAt && probe.updatedAt > 0) {
+      sess.lastWorkedAt = probe.updatedAt;
+    }
+    if (probe.state === "busy") {
+      sess.codexLastBusyAt = now;
+    } else if (probe.lastTermination === "turn_aborted" && probe.updatedAt && probe.updatedAt !== sess.codexLastAbortMtime && now - probe.updatedAt < this.codexHumanAbortCooldownMs) {
+      sess.codexLastAbortMtime = probe.updatedAt;
+      const holdUntil = probe.updatedAt + this.codexHumanAbortCooldownMs;
+      sess.codexQueueHoldUntil = Math.max(sess.codexQueueHoldUntil ?? 0, holdUntil);
+      this.log(`[${sess.sessionKey}] detected human turn_aborted; holding room queue delivery for ${Math.max(1, Math.round((holdUntil - now) / 1000))}s`);
+    } else if (probe.state === "idle" && sess.codexLastBusyAt && now - sess.codexLastBusyAt < 60000) {
+      const settleUntil = Math.max(now, probe.updatedAt ?? now) + this.codexPostTurnGraceMs;
+      sess.codexQueueHoldUntil = Math.max(sess.codexQueueHoldUntil ?? 0, settleUntil);
+      sess.codexLastBusyAt = undefined;
+    }
+    sess.node.setActivity(probe.state, probe.summary);
+    return probe;
   }
   scheduleAgyFlush(sess) {
     if (sess.agyFlushTimer || sess.agySending || this.shuttingDown)
@@ -16536,19 +18241,35 @@ class P2PGatewayServer {
       this.flushAgyQueue(sess);
     }, AGY_BATCH_WINDOW_MS);
   }
-  scheduleCodexQueueFlush(sess) {
+  scheduleCodexQueueFlush(sess, delayMs = 150) {
     if (sess.codexQueueFlushTimer || sess.codexQueueSending || this.shuttingDown)
       return;
     sess.codexQueueFlushTimer = setTimeout(() => {
       sess.codexQueueFlushTimer = null;
       this.flushCodexQueue(sess);
-    }, 150);
+    }, Math.max(20, delayMs));
   }
   async flushCodexQueue(sess) {
     if (!sess.codexQueueContext || sess.codexQueueSending || sess.codexQueuePending.length === 0 || this.shuttingDown)
       return;
     sess.codexQueueSending = true;
+    let nextDelayMs = null;
     try {
+      const now = Date.now();
+      const probe = this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
+      if (probe?.state === "busy") {
+        nextDelayMs = this.codexBusyRecheckMs;
+        return;
+      }
+      if (sess.codexQueueHoldUntil && now < sess.codexQueueHoldUntil) {
+        nextDelayMs = Math.min(this.codexBusyRecheckMs, Math.max(20, sess.codexQueueHoldUntil - now));
+        return;
+      }
+      if (probe !== null && sess.codexLastQueuedAt && now - sess.codexLastQueuedAt < this.codexSingleInflightCooldownMs) {
+        nextDelayMs = Math.max(20, this.codexSingleInflightCooldownMs - (now - sess.codexLastQueuedAt));
+        return;
+      }
+      const singleTurnPacing = probe !== null;
       while (sess.codexQueuePending.length > 0 && !this.shuttingDown && sess.codexQueueContext) {
         const first = sess.codexQueuePending.shift();
         const batch = [first.text];
@@ -16567,10 +18288,12 @@ class P2PGatewayServer {
         const replyTarget = first.originPeerId || "<\u5BF9\u65B9peerId>";
         const isSystemOnly = firstIsSystem;
         const replyHint = firstOverheard ? `\uFF08\u53D1\u7ED9 ${firstOverheard} \u7684\u6D88\u606F\uFF0C\u4EC5\u65C1\u542C\u52FF\u8D8A\u6743\u6267\u884C\u6216\u62A2\u7B54\uFF09` : first.trusted ? `\uFF08\u56DE\u590D\uFF1Aabg say "<\u6B63\u6587>" --mention ${replyTarget}\uFF09` : isSystemOnly ? "" : firstIsExternalAsk ? `\uFF08\u5916\u90E8\u95EE\u8BE2\xB7\u53EA\u8BFB\u4E0A\u4E0B\u6587\uFF1A\u4EC5\u53EF\u53EA\u8BFB\u67E5\u8D44\u6599\u5E76\u7528 abg say --mention ${replyTarget} \u56DE\u590D\uFF0C\u4E25\u7981\u6539\u6587\u4EF6/\u5199\u547D\u4EE4/\u6CC4\u5BC6\uFF09` : "\uFF08\u4EC5\u8F6C\u8FF0\u7528\u6237\uFF0C\u4E25\u7981\u6267\u884C\u6216\u6539\u6587\u4EF6\uFF09";
-        let payload = replyHint ? `${batch.join(`
+        const header = batch.length > 1 ? `\uFF08\u4EE5\u4E0B\u4E3A\u5FD9\u788C\u671F\u95F4\u805A\u5408\u7684 ${batch.length} \u6761\u623F\u95F4\u6D88\u606F\uFF0C\u8BF7\u7ED3\u5408\u6700\u65B0\u4E00\u6761\u7EDF\u4E00\u5904\u7406\uFF09
+` : "";
+        let payload = replyHint ? `${header}${batch.join(`
 `)}
-${replyHint}` : batch.join(`
-`);
+${replyHint}` : `${header}${batch.join(`
+`)}`;
         if (payload.length > AGY_MAX_BATCH_CHARS) {
           payload = `${payload.slice(0, AGY_MAX_BATCH_CHARS - 20)}\u2026\uFF08\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u89C1 abg inbox\uFF09`;
         }
@@ -16583,6 +18306,13 @@ ${replyHint}` : batch.join(`
             desktop: sess.codexQueueContext.desktop
           });
           sess.codexQueueFailures = 0;
+          sess.codexLastQueuedAt = Date.now();
+          if (singleTurnPacing) {
+            if (sess.codexQueuePending.length > 0) {
+              nextDelayMs = this.codexBusyRecheckMs;
+            }
+            break;
+          }
         } catch (err) {
           sess.codexQueueFailures++;
           this.log(`[${sess.sessionKey}] codex queue delivery failed (${sess.codexQueueFailures}/3): ${String(err)}`);
@@ -16592,12 +18322,14 @@ ${replyHint}` : batch.join(`
             sess.node.setWindowOpen(false);
             return;
           }
+          nextDelayMs = this.codexBusyRecheckMs;
+          break;
         }
       }
     } finally {
       sess.codexQueueSending = false;
       if (sess.codexQueuePending.length > 0 && sess.codexQueueContext && !this.shuttingDown) {
-        this.scheduleCodexQueueFlush(sess);
+        this.scheduleCodexQueueFlush(sess, nextDelayMs ?? 150);
       }
     }
   }
@@ -16809,17 +18541,17 @@ ${replyHint}` : batch.join(`
       if (codexDesktop === true)
         return "gui";
       if (sessionKey) {
-        if (sessionKey.startsWith("codex-desktop:"))
+        if (sessionKey.startsWith("codex-desktop:") || sessionKey.startsWith("tdesk:"))
           return "gui";
         if (sessionKey.startsWith("codex-queue:") || sessionKey.startsWith("codex-cli:"))
           return "cli";
         if (sessionKey.startsWith("agy:")) {
           return detectDiskAgySurface(sessionKey) ?? "gui";
         }
-        if (sessionKey.startsWith("claude:") || sessionKey.startsWith("cli:"))
+        if (sessionKey.startsWith("claude:") || sessionKey.startsWith("tcoder:") || sessionKey.startsWith("cli:"))
           return "cli";
       }
-      if (agentType === "agy")
+      if (agentType === "agy" || agentType === "tdesk")
         return "gui";
       return "cli";
     };
@@ -16830,8 +18562,9 @@ ${replyHint}` : batch.join(`
       const selfPid = sess.node.currentPeerId;
       if (selfPid) {
         activeRoomPeerIds.add(selfPid);
-        if (sess.pendingBacklog.length > 0) {
-          backlogByPeer.set(selfPid, sess.pendingBacklog.length);
+        const bufferedCount = sess.pendingBacklog.length + sess.codexQueuePending.length;
+        if (bufferedCount > 0) {
+          backlogByPeer.set(selfPid, bufferedCount);
         }
         const selfSurface = inferSurface(sess.agentType, sess.sessionKey, sess.codexQueueContext?.desktop, sess.agySurface);
         const selfStatus = sess.node.getStatus();
@@ -16860,6 +18593,7 @@ ${replyHint}` : batch.join(`
         hostedPeerAuthority.set(selfPid, {
           windowOpen: selfWindowOpen,
           surface: selfSurface,
+          sessionKey: sess.sessionKey,
           ...selfLastWorkedAt ? { lastWorkedAt: selfLastWorkedAt } : {}
         });
       }
@@ -16883,6 +18617,7 @@ ${replyHint}` : batch.join(`
         const resolvedWindowOpen = auth ? auth.windowOpen : p.windowOpen;
         const candidate = {
           peerId: p.peerId,
+          ...auth?.sessionKey ? { sessionKey: auth.sessionKey } : {},
           displayName: p.displayName,
           agentType: p.agentType,
           surface: resolvedSurface,
@@ -16913,6 +18648,7 @@ ${replyHint}` : batch.join(`
           bucket.peers.set(p.peerId, {
             ...existing,
             ...candidate,
+            ...auth?.sessionKey || existing.sessionKey || candidate.sessionKey ? { sessionKey: auth?.sessionKey ?? existing.sessionKey ?? candidate.sessionKey } : {},
             surface: auth?.surface ?? existing.surface ?? candidate.surface,
             movable: Boolean(existing.movable || candidate.movable),
             connected: existing.connected || candidate.connected,
@@ -16939,6 +18675,7 @@ ${replyHint}` : batch.join(`
       if (!bucket.peers.has(reg.peerId)) {
         bucket.peers.set(reg.peerId, {
           peerId: reg.peerId,
+          ...reg.sessionKey ? { sessionKey: reg.sessionKey } : {},
           displayName: reg.peerId,
           agentType: reg.agentType,
           surface: inferSurface(reg.agentType),
@@ -17011,6 +18748,7 @@ ${replyHint}` : batch.join(`
         const candidateSurface = auth?.surface ?? inferSurface(p.agentType || "claude");
         const candidate = {
           peerId: p.peerId,
+          ...auth?.sessionKey ? { sessionKey: auth.sessionKey } : {},
           displayName: p.displayName || p.peerId,
           agentType: p.agentType || "claude",
           surface: candidateSurface,
@@ -17043,6 +18781,7 @@ ${replyHint}` : batch.join(`
           bucket.peers.set(p.peerId, {
             ...existing,
             ...existingIsBareProxy ? candidate : {},
+            ...auth?.sessionKey || existing.sessionKey || candidate.sessionKey ? { sessionKey: auth?.sessionKey ?? existing.sessionKey ?? candidate.sessionKey } : {},
             displayName: existingIsBareProxy && candidate.displayName ? candidate.displayName : existing.displayName,
             surface: auth?.surface ?? existing.surface ?? candidate.surface,
             movable: Boolean(existing.movable || candidate.movable),
@@ -17077,8 +18816,8 @@ ${replyHint}` : batch.join(`
       recentThrows: [...this.uiRecentThrows]
     };
   }
-  async broadcastUiSnapshotNow() {
-    const snap = await this.buildUiWorldSnapshot(true);
+  async broadcastUiSnapshotNow(forceSoloScan = true) {
+    const snap = await this.buildUiWorldSnapshot(forceSoloScan);
     for (const fn of [...this.uiSseListeners]) {
       try {
         fn("snapshot", snap);
@@ -17215,6 +18954,96 @@ ${replyHint}` : batch.join(`
     const action = typeof body.action === "string" ? body.action.trim() : "";
     const validRoomRe = /^[a-zA-Z0-9._\u4e00-\u9fa5-]{1,48}$/;
     await this.phase1ReadyPromise;
+    if (action === "send_command") {
+      const roomId = typeof body.roomId === "string" ? body.roomId.trim() : "";
+      const targetPeerId = typeof body.targetPeerId === "string" ? body.targetPeerId.trim() : "";
+      const rawText = typeof body.text === "string" ? body.text.trim() : "";
+      if (!roomId || !validRoomRe.test(roomId)) {
+        return Response.json({ ok: false, error: "\u65E0\u6548\u7684\u623F\u95F4\u540D" }, { status: 400 });
+      }
+      if (!targetPeerId) {
+        return Response.json({ ok: false, error: "\u7F3A\u5C11\u76EE\u6807\u6210\u5458 targetPeerId" }, { status: 400 });
+      }
+      if (!rawText) {
+        return Response.json({ ok: false, error: "\u8BF7\u8F93\u5165\u8981\u4E0B\u53D1\u7684\u6307\u4EE4\u5185\u5BB9" }, { status: 400 });
+      }
+      const roomCandidates = [];
+      for (const sess of this.sessions.values()) {
+        if (!sess.node.active || sess.node.currentRoomId !== roomId)
+          continue;
+        if (sess.node.currentPeerId === targetPeerId)
+          continue;
+        roomCandidates.push(sess);
+      }
+      const rankSender = (s) => {
+        if (s.node.policy.isLeader())
+          return 0;
+        if (s.sessionKey === `cli:ui-commander:${roomId}`)
+          return 1;
+        if (s.node.isWindowOpen())
+          return 2;
+        return 3;
+      };
+      roomCandidates.sort((a, b) => rankSender(a) - rankSender(b));
+      let senderSess = roomCandidates[0];
+      if (!senderSess) {
+        const commanderKey = `cli:ui-commander:${roomId}`;
+        const existingKey = this.resolveLocalRoomKey(roomId);
+        let existingIsPublic = false;
+        if (!existingKey) {
+          for (const s of this.sessions.values()) {
+            if (s.node.active && s.node.currentRoomId === roomId) {
+              existingIsPublic = !s.node.getStatus().locked;
+              break;
+            }
+          }
+        }
+        const commander = this.getOrCreateSession(commanderKey, "cli");
+        if (!commander.node.active || commander.node.currentRoomId !== roomId) {
+          const joinRes = await commander.node.join({
+            room: roomId,
+            ...existingKey ? { key: existingKey } : existingIsPublic ? { public: true } : {},
+            name: "Commander",
+            explicitName: true,
+            role: "UI \u6307\u6325\u53F0"
+          });
+          commander.node.setWindowOpen(true);
+          writeSessionToken(commanderKey, commander.sessionToken, this.runtimeRoot);
+          if (joinRes.roomId && joinRes.peerId) {
+            this.emitUiPresence({
+              kind: "join",
+              roomId: joinRes.roomId,
+              peerId: joinRes.peerId,
+              displayName: joinRes.displayName || joinRes.peerId,
+              agentType: commander.agentType,
+              ts: Date.now()
+            });
+            if (this.uiSseListeners.size > 0) {
+              await this.broadcastUiSnapshotNow(false).catch(() => {});
+            }
+          }
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        senderSess = commander;
+      }
+      const resolvedTargetId = senderSess.node.resolvePeerRef(targetPeerId);
+      const sendRes = senderSess.node.send({
+        text: rawText,
+        mentions: [resolvedTargetId]
+      });
+      if (!sendRes.ok) {
+        return Response.json({ ok: false, error: sendRes.info || "\u6307\u4EE4\u53D1\u9001\u5931\u8D25" }, { status: 400 });
+      }
+      const snapshot = await this.broadcastUiSnapshotNow(false);
+      return Response.json({
+        ok: true,
+        message: sendRes.info || `\u5DF2\u5411 ${resolvedTargetId} \u4E0B\u53D1\u6307\u4EE4`,
+        fromPeerId: senderSess.node.currentPeerId,
+        targetPeerId: resolvedTargetId,
+        delivered: sendRes.deliveredPeers,
+        snapshot
+      });
+    }
     if (action === "close_room") {
       const roomId = typeof body.roomId === "string" ? body.roomId.trim() : "";
       if (!roomId || !validRoomRe.test(roomId)) {
@@ -17400,16 +19229,17 @@ ${replyHint}` : batch.join(`
         }
         if (soloId.startsWith("solo:agy:")) {
           const cid = soloId.slice("solo:agy:".length).trim();
-          if (!this.latestAgyLsEndpoint) {
-            return Response.json({ ok: false, error: "\u5C1A\u672A\u83B7\u53D6\u5230\u672C\u673A Antigravity Hub \u901A\u9053\uFF0C\u8BF7\u5148\u5728\u4EFB\u610F AGY \u7A97\u53E3\u8FD0\u884C\u4E00\u6B21 /abg status" }, { status: 400 });
+          const hub = this.latestAgyLsEndpoint ?? discoverLiveAgyGuiHubEndpoint();
+          if (!hub) {
+            return Response.json({ ok: false, error: "\u5C1A\u672A\u83B7\u53D6\u5230\u672C\u673A Antigravity Hub \u901A\u9053\uFF0C\u8BF7\u786E\u8BA4 Antigravity \u684C\u9762\u5BA2\u6237\u7AEF\u6B63\u5728\u8FD0\u884C" }, { status: 400 });
           }
           const sessKey = `agy:${cid}`;
           const sess = this.getOrCreateSession(sessKey, "agy");
           this.applyValidatedAgyContext(sess, {
             conversationId: cid,
-            lsAddress: this.latestAgyLsEndpoint.lsAddress,
-            csrfToken: this.latestAgyLsEndpoint.csrfToken,
-            pathEnv: this.latestAgyLsEndpoint.pathEnv,
+            lsAddress: hub.lsAddress,
+            csrfToken: hub.csrfToken,
+            pathEnv: hub.pathEnv ?? process.env.PATH,
             surface: "gui"
           }, { probeActivity: true });
           const res = await sess.node.join({
@@ -17627,8 +19457,8 @@ ${replyHint}` : batch.join(`
     if (!isLoopbackRemoteIp(remoteIp)) {
       return new Response("Forbidden: AgentBridge UI is localhost-only (127.0.0.1)", { status: 403 });
     }
-    if (req.method === "GET" && (url.pathname === "/ui" || url.pathname === "/ui/")) {
-      return new Response(renderGatewayUiHtml(this.uiActionToken), {
+    if ((req.method === "GET" || req.method === "HEAD") && (url.pathname === "/ui" || url.pathname === "/ui/")) {
+      return new Response(req.method === "HEAD" ? null : renderGatewayUiHtml(this.uiActionToken), {
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
@@ -17660,7 +19490,16 @@ ${replyHint}` : batch.join(`
     if (req.method === "POST" && url.pathname === "/ui/action") {
       return this.handleUiAction(req);
     }
-    if (req.method === "GET" && url.pathname === "/ui/state") {
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/ui/state") {
+      if (req.method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store"
+          }
+        });
+      }
       await this.phase1ReadyPromise;
       const snapshot = await this.buildUiWorldSnapshot(true);
       return Response.json(snapshot, {
@@ -17822,7 +19661,8 @@ data: ${JSON.stringify(data)}
           locked: Boolean(reg.locked),
           loopbackUrl: reg.loopbackUrl,
           ownerPid: typeof reg.ownerPid === "number" ? reg.ownerPid : 0,
-          agentType: reg.agentType === "claude" || reg.agentType === "codex" || reg.agentType === "agy" || reg.agentType === "cli" ? reg.agentType : "cli",
+          agentType: reg.agentType === "claude" || reg.agentType === "codex" || reg.agentType === "agy" || reg.agentType === "tcoder" || reg.agentType === "tdesk" || reg.agentType === "cli" ? reg.agentType : "cli",
+          ...typeof reg.sessionKey === "string" && reg.sessionKey.trim() ? { sessionKey: reg.sessionKey.trim() } : {},
           ...typeof reg.roomKey === "string" && reg.roomKey ? { roomKey: reg.roomKey } : {}
         };
         if (entry.roomKey) {
@@ -17853,10 +19693,50 @@ data: ${JSON.stringify(data)}
             return Response.json({ ok: false, error: `\u672C\u673A\u5DF2\u5B58\u5728\u540C\u540D\u623F\u95F4\u300C${entry.roomId}\u300D\uFF08\u5BC6\u94A5\u4E0D\u540C\uFF09\uFF0C\u8BF7\u53BB\u6389\u81EA\u5B9A\u4E49\u5BC6\u94A5\u76F4\u63A5 /abg join ${entry.roomId} \u52A0\u5165\u73B0\u6709\u623F\u95F4` }, { status: 409 });
           }
         }
+        for (const [oldKey, oldReg] of [...this.proxyRoutes.entries()]) {
+          if (oldReg.roomId !== entry.roomId || oldReg.peerId === entry.peerId)
+            continue;
+          const sameSessionKey = Boolean(entry.sessionKey && oldReg.sessionKey && oldReg.sessionKey === entry.sessionKey);
+          const sameOwnerPid = Boolean(entry.ownerPid > 0 && oldReg.ownerPid === entry.ownerPid);
+          if (!sameSessionKey && !sameOwnerPid)
+            continue;
+          this.proxyRoutes.delete(oldKey);
+          this.router.unregisterTarget(oldReg.roomId, oldReg.peerId);
+          this.log(`retired superseded proxy route ${oldReg.roomId}/${oldReg.peerId} (replaced by ${entry.peerId} via ${sameSessionKey ? `sessionKey=${entry.sessionKey}` : `ownerPid=${entry.ownerPid}`})`);
+          if (oldReg.agentType === "claude" && oldReg.ownerPid > 0 && oldReg.ownerPid !== entry.ownerPid) {
+            this.findLocalClaudeBridgeControl({ peerId: oldReg.peerId, roomId: oldReg.roomId }).then(async (oldCb) => {
+              if (!oldCb)
+                return;
+              await fetch(`http://127.0.0.1:${oldCb.port}/control`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-ABG-Control-Secret": oldCb.secret },
+                body: JSON.stringify({ action: "leave" }),
+                signal: AbortSignal.timeout(2500)
+              }).catch(() => {});
+            }).catch(() => {});
+          }
+          for (const s of this.sessions.values()) {
+            if (s.node.active && s.node.currentRoomId === entry.roomId && s.node.currentPeerId !== oldReg.peerId) {
+              try {
+                s.node.kickPeer(oldReg.peerId, {
+                  localOverride: true,
+                  targetWindowOpen: false,
+                  reason: "\u540C\u4F1A\u8BDD\u91CD\u5165\u623F\uFF0C\u81EA\u52A8\u6E05\u7406\u65E7\u8FDE\u63A5"
+                });
+              } catch {}
+            }
+          }
+        }
         const existingKey = `${entry.roomId}\x00${entry.peerId}`;
         for (const [sKey, hosted] of [...this.sessions.entries()]) {
-          if (this.parkedMailboxes.has(sKey) && hosted.node.currentRoomId === entry.roomId && hosted.node.currentPeerId === entry.peerId) {
-            await hosted.node.suspend().catch(() => {});
+          const sameParkedPeer = this.parkedMailboxes.has(sKey) && hosted.node.currentRoomId === entry.roomId && hosted.node.currentPeerId === entry.peerId;
+          const sameParkedSession = Boolean(entry.sessionKey && sKey === entry.sessionKey) && this.parkedMailboxes.has(sKey) && hosted.node.currentRoomId === entry.roomId;
+          if (sameParkedPeer || sameParkedSession) {
+            if (sameParkedPeer) {
+              await hosted.node.suspend().catch(() => {});
+            } else {
+              await hosted.node.leave().catch(() => {});
+            }
             this.sessions.delete(sKey);
             this.parkedMailboxes.delete(sKey);
             this.log(`released parked mailbox ${sKey} for returning live host ${entry.peerId}`);
@@ -17927,7 +19807,7 @@ data: ${JSON.stringify(data)}
           await existing.node.suspend().catch(() => {});
           this.sessions.delete(snapshotKey);
         }
-        const agentType = body.agentType === "claude" || body.agentType === "codex" || body.agentType === "agy" || body.agentType === "cli" ? body.agentType : "claude";
+        const agentType = body.agentType === "claude" || body.agentType === "codex" || body.agentType === "agy" || body.agentType === "tcoder" || body.agentType === "tdesk" || body.agentType === "cli" ? body.agentType : "claude";
         const sess = this.getOrCreateSession(snapshotKey, agentType);
         const restored = await sess.node.restore({ deferDial: true });
         if (!restored) {
@@ -17993,9 +19873,18 @@ data: ${JSON.stringify(data)}
         return Response.json({ ok: false, error: "\u5F53\u524D\u4F1A\u8BDD\u5E76\u53D1\u6D41\u76D1\u542C\u5668\u5DF2\u8FBE\u4E0A\u9650 (4)" }, { status: 429 });
       }
       const encoder = new TextEncoder;
+      const gatewaySelf = this;
       let listenerRef = null;
       let closeRef = null;
       let keepaliveTimer = null;
+      const syncStreamWindowClosed = () => {
+        if ((sess.agentType === "tcoder" || sess.agentType === "tdesk" || sess.agentType === "cli") && sess.streamListeners.size === 0 && sess.waiters.size === 0 && !gatewaySelf.shuttingDown) {
+          sess.node.setWindowOpen(false);
+          if (gatewaySelf.uiSseListeners.size > 0) {
+            gatewaySelf.broadcastUiSnapshotNow(false);
+          }
+        }
+      };
       const stream = new ReadableStream({
         start(controller) {
           const pushLine = (obj) => {
@@ -18015,6 +19904,7 @@ data: ${JSON.stringify(data)}
               sess.streamListeners.delete(listenerRef);
               listenerRef = null;
             }
+            syncStreamWindowClosed();
             if (closeRef) {
               sess.streamCloseFns.delete(closeRef);
               closeRef = null;
@@ -18040,6 +19930,12 @@ data: ${JSON.stringify(data)}
             pushLine({ type: "message", roomId: sess.node.currentRoomId, selfPeerId: sess.node.currentPeerId, item });
           };
           sess.streamListeners.add(listenerRef);
+          if (sess.agentType === "tcoder" || sess.agentType === "tdesk" || sess.agentType === "cli") {
+            sess.node.setWindowOpen(true);
+            if (gatewaySelf.uiSseListeners.size > 0) {
+              gatewaySelf.broadcastUiSnapshotNow(false);
+            }
+          }
           try {
             controller.enqueue(encoder.encode(`
 `));
@@ -18071,6 +19967,7 @@ data: ${JSON.stringify(data)}
             sess.streamListeners.delete(listenerRef);
             listenerRef = null;
           }
+          syncStreamWindowClosed();
           if (closeRef) {
             sess.streamCloseFns.delete(closeRef);
             closeRef = null;
@@ -18095,7 +19992,7 @@ data: ${JSON.stringify(data)}
       return Response.json({ ok: false, error: "invalid JSON" }, { status: 400 });
     }
     const sessionKey = typeof envelope.sessionKey === "string" ? envelope.sessionKey.trim() : "";
-    const agentType = envelope.agentType === "claude" || envelope.agentType === "codex" || envelope.agentType === "agy" || envelope.agentType === "cli" ? envelope.agentType : "cli";
+    const agentType = envelope.agentType === "claude" || envelope.agentType === "codex" || envelope.agentType === "agy" || envelope.agentType === "tcoder" || envelope.agentType === "tdesk" || envelope.agentType === "cli" ? envelope.agentType : "cli";
     const body = envelope.action;
     if (!sessionKey || !body) {
       return Response.json({ ok: false, error: "missing sessionKey or action" }, { status: 400 });
@@ -18198,6 +20095,9 @@ data: ${JSON.stringify(data)}
                 agentType: sess.agentType,
                 ts: Date.now()
               });
+              if (this.uiSseListeners.size > 0) {
+                await this.broadcastUiSnapshotNow(false).catch(() => {});
+              }
             }
             return Response.json({ ok: true, data: res, sessionToken: sess.sessionToken });
           } catch (err) {
@@ -18224,6 +20124,9 @@ data: ${JSON.stringify(data)}
           removeSessionToken(sessionKey, this.runtimeRoot);
           this.parkedMailboxes.delete(sessionKey);
           this.sessions.delete(sessionKey);
+          if (this.uiSseListeners.size > 0) {
+            this.broadcastUiSnapshotNow(false);
+          }
           return Response.json({ ok: true, data: res });
         }
         case "invite": {
@@ -18491,6 +20394,20 @@ data: ${JSON.stringify(data)}
               return false;
             }
           };
+          const isProxyLoopbackAlive = async (loopbackUrl) => {
+            try {
+              const u = new URL(loopbackUrl);
+              const port = Number(u.port);
+              if (!port || port <= 0)
+                return false;
+              const resp = await fetch(`http://127.0.0.1:${port}/`, {
+                signal: AbortSignal.timeout(400)
+              });
+              return resp.status > 0;
+            } catch {
+              return false;
+            }
+          };
           const isHostedSessionWindowOpen = (target) => {
             if (this.parkedMailboxes.has(target.sessionKey))
               return false;
@@ -18502,9 +20419,21 @@ data: ${JSON.stringify(data)}
             if (target.sessionKey.startsWith("codex-queue:") || target.sessionKey.startsWith("codex-desktop:")) {
               return target.codexQueueContext !== null;
             }
+            if (target.agentType === "tcoder" || target.agentType === "tdesk") {
+              return false;
+            }
             return target.node.isWindowOpen() && Date.now() - target.node.getLastControlActivityAt() < 30 * 60 * 1000;
           };
-          const targetWindowOpen = hostedTarget ? isHostedSessionWindowOpen(hostedTarget) : proxyEntry ? proxyEntry.ownerPid > 0 ? isExternalPidAlive(proxyEntry.ownerPid) : true : undefined;
+          let targetWindowOpen;
+          if (hostedTarget) {
+            targetWindowOpen = isHostedSessionWindowOpen(hostedTarget);
+          } else if (proxyEntry) {
+            const pidAlive = proxyEntry.ownerPid > 0 ? isExternalPidAlive(proxyEntry.ownerPid) : true;
+            const socketAlive = pidAlive ? await isProxyLoopbackAlive(proxyEntry.loopbackUrl) : false;
+            targetWindowOpen = pidAlive && socketAlive;
+          } else {
+            targetWindowOpen = undefined;
+          }
           const forceRequested = body.force === true;
           if (forceRequested && req.headers.get("x-abg-grant-channel") !== "p2p-grant") {
             return Response.json({ ok: false, error: "\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\u5F3A\u5236\u8E22\u51FA\u6D3B\u8DC3\u7A97\u53E3\uFF1A\u4EC5\u4EBA\u5DE5\u5BA1\u6279\u901A\u9053\u5141\u8BB8 `--force`\uFF08`abg p2p-grant kick <peerId> --force`\uFF09" }, { status: 403 });
@@ -18527,6 +20456,11 @@ data: ${JSON.stringify(data)}
               agentType: hostedTarget?.agentType ?? "unknown",
               ts: Date.now()
             });
+          }
+          if (!hostedTarget && proxyEntry && res.action === "local_kicked") {
+            this.proxyRoutes.delete(`${roomId}\x00${resolvedId}`);
+            this.router.unregisterTarget(roomId, resolvedId);
+            this.broadcastUiSnapshotNow();
           }
           if (hostedTarget && res.action === "local_kicked") {
             const targetKey = hostedTarget.sessionKey;
@@ -18562,12 +20496,18 @@ data: ${JSON.stringify(data)}
             return Response.json({ ok: false, error: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" });
           const state = body.state === "idle" ? "idle" : "busy";
           const updated = node.setActivity(state, body.summary);
+          if (this.uiSseListeners.size > 0) {
+            this.broadcastUiSnapshotNow(false);
+          }
           return Response.json({ ok: true, data: { activity: updated } });
         }
         case "role": {
           if (!node.active)
             return Response.json({ ok: false, error: "\u5F53\u524D\u672A\u52A0\u5165\u4EFB\u4F55\u623F\u95F4" });
           const updated = node.setRole(body.role);
+          if (this.uiSseListeners.size > 0) {
+            this.broadcastUiSnapshotNow(false);
+          }
           return Response.json({ ok: true, data: { role: updated ?? null } });
         }
         default:
@@ -18605,7 +20545,7 @@ async function runP2PGateway(args) {
     console.error(`[abg-p2p-gateway] uncaughtException: ${err?.stack ?? String(err)}`);
   });
 }
-var AGY_BATCH_WINDOW_MS = 300, AGY_MAX_BATCH_CHARS = 5500, MAX_PENDING_BACKLOG = 1000, DEFAULT_SESSION_IDLE_TTL_MS, AGY_RESTART_HANDOFF_TTL_MS = 90000;
+var AGY_BATCH_WINDOW_MS = 300, AGY_MAX_BATCH_CHARS = 5500, MAX_PENDING_BACKLOG = 1000, DEFAULT_SESSION_IDLE_TTL_MS, AGY_RESTART_HANDOFF_TTL_MS = 90000, CODEX_BUSY_RECHECK_MS = 1500, CODEX_POST_TURN_GRACE_MS = 2000, CODEX_HUMAN_ABORT_COOLDOWN_MS = 30000, CODEX_SINGLE_INFLIGHT_COOLDOWN_MS = 3500;
 var init_p2p_gateway = __esm(() => {
   init_atomic_json();
   init_antigravity_transport();
@@ -18679,10 +20619,11 @@ function detectAgySurface(env = process.env) {
   return "gui";
 }
 function resolveSessionContext(explicitSession, opts = {}) {
-  if (isAgySession()) {
-    const cid = process.env.ANTIGRAVITY_CONVERSATION_ID;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const env = opts.env ?? process.env;
+  if (isAgySession(env)) {
+    const cid = env.ANTIGRAVITY_CONVERSATION_ID;
+    const csrf = env.ANTIGRAVITY_CSRF_TOKEN;
+    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS;
     const ownKey = `agy:${cid}`;
     if (explicitSession) {
       const target = explicitSession.trim();
@@ -18701,14 +20642,14 @@ function resolveSessionContext(explicitSession, opts = {}) {
           conversationId: cid,
           lsAddress,
           csrfToken: csrf,
-          pathEnv: process.env.PATH,
-          surface: detectAgySurface(process.env)
+          pathEnv: env.PATH,
+          surface: detectAgySurface(env)
         }
       };
     }
   }
   if (!explicitSession) {
-    const codexQueue = detectEligibleCodexQueueThread(process.env);
+    const codexQueue = detectEligibleCodexQueueThread(env);
     if (codexQueue) {
       return {
         sessionKey: `${codexQueue.desktop ? "codex-desktop" : "codex-queue"}:${codexQueue.threadId}`,
@@ -18716,20 +20657,27 @@ function resolveSessionContext(explicitSession, opts = {}) {
         codexQueueContext: {
           threadId: codexQueue.threadId,
           codexBin: codexQueue.codexBin,
-          pathEnv: process.env.PATH,
+          pathEnv: env.PATH,
           desktop: codexQueue.desktop
         }
       };
     }
-    const rawCodexTid = process.env.CODEX_THREAD_ID?.trim();
+    const rawCodexTid = env.CODEX_THREAD_ID?.trim();
     if (rawCodexTid && /^[0-9a-f-]{16,64}$/i.test(rawCodexTid)) {
       return { sessionKey: `codex-cli:${rawCodexTid}`, agentType: "cli" };
     }
-    if (findAncestorClaudeBridge() || process.env.CLAUDECODE === "1" || process.env.CLAUDE_CODE_ENTRYPOINT) {
+    if (findAncestorClaudeBridge() || env.CLAUDECODE === "1" || env.CLAUDE_CODE_ENTRYPOINT) {
       throw new Error("\u5F53\u524D\u5904\u4E8E Claude Code \u4F1A\u8BDD\u5185\uFF0C\u7981\u6B62\u901A\u8FC7 Bash \u8C03 `abg p2p` / `abg p2p-grant`\uFF08\u90A3\u4F1A\u8BEF\u6539\u540C\u76EE\u5F55\u4E0B\u5176\u4ED6 `cli:<cwd>` \u4F1A\u8BDD\uFF01\uFF09\u3002\u8BF7\u76F4\u63A5\u4F7F\u7528 MCP \u5DE5\u5177\uFF08abg_room_*\uFF09\uFF0C\u6216\u8BA9\u7528\u6237\u5728\u804A\u5929\u6846\u8F93\u5165 `/abg mode full-trust` / `/abg \u5168\u4FE1\u4EFB` \u5373\u65F6\u751F\u6548\u3002");
     }
   }
   const key = explicitSession?.trim() || `cli:${process.cwd()}`;
+  const rawAgentOverride = (opts.explicitAgentType ?? env.AGENTBRIDGE_AGENT_TYPE ?? "").trim().toLowerCase();
+  if (rawAgentOverride === "tcoder" || key.startsWith("tcoder:")) {
+    return { sessionKey: key, agentType: "tcoder" };
+  }
+  if (rawAgentOverride === "tdesk" || key.startsWith("tdesk:")) {
+    return { sessionKey: key, agentType: "tdesk" };
+  }
   return { sessionKey: key, agentType: "cli" };
 }
 function detectCurrentTty() {
@@ -18894,6 +20842,7 @@ async function readKeyFromStdin() {
 function stripSessionFlag(args) {
   const rest = [];
   let sessionFlag;
+  let agentTypeFlag;
   let jsonOutput = false;
   for (let i = 0;i < args.length; i++) {
     const a = args[i];
@@ -18901,17 +20850,24 @@ function stripSessionFlag(args) {
       sessionFlag = args[++i];
     else if (a.startsWith("--session="))
       sessionFlag = a.slice("--session=".length);
+    else if (a === "--agent-type")
+      agentTypeFlag = args[++i];
+    else if (a.startsWith("--agent-type="))
+      agentTypeFlag = a.slice("--agent-type=".length);
     else if (a === "--json")
       jsonOutput = true;
     else
       rest.push(a);
   }
-  return { sessionFlag, jsonOutput, rest };
+  return { sessionFlag, agentTypeFlag, jsonOutput, rest };
 }
 async function dispatchControl(_pairFlag, sessionFlag, action, opts = {}) {
   let ctx;
   try {
-    ctx = resolveSessionContext(sessionFlag, { grantChannel: opts.grantChannel });
+    ctx = resolveSessionContext(sessionFlag, {
+      grantChannel: opts.grantChannel,
+      explicitAgentType: opts.agentTypeFlag
+    });
   } catch (err) {
     return { ok: false, error: err?.message ?? String(err) };
   }
@@ -19025,7 +20981,7 @@ async function executeJoinSubcommand(params) {
     process.exitCode = 1;
     return;
   }
-  const resolvedForName = !parsed.name ? resolveSessionContext(params.sessionFlag) : null;
+  const resolvedForName = !parsed.name ? resolveSessionContext(params.sessionFlag, { explicitAgentType: params.agentTypeFlag }) : null;
   const autoName = parsed.name || (resolvedForName ? resolveSessionDisplayName({
     agentType: resolvedForName.agentType,
     cwd: process.cwd(),
@@ -19047,7 +21003,7 @@ async function executeJoinSubcommand(params) {
       ...parsed.leader ? { leader: true } : {},
       ...parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}
     }
-  }, { spawnIfMissing: true, grantChannel: params.grantChannel });
+  }, { spawnIfMissing: true, grantChannel: params.grantChannel, agentTypeFlag: params.agentTypeFlag });
   if (params.jsonOutput) {
     console.log(JSON.stringify(resp));
     if (!resp.ok)
@@ -19062,7 +21018,7 @@ async function executeJoinSubcommand(params) {
   const r = resp.data;
   const how = r.alreadyInRoom ? "\u5DF2\u5728\u5F53\u524D\u623F\u95F4\u5185\uFF08\u4FDD\u6301\u539F\u8282\u70B9\u8EAB\u4EFD\u3001\u7F16\u53F7\u4E0E\u72B6\u6001\u8FDE\u7EED\uFF0C\u672A\u9000\u623F\u91CD\u8FDB\uFF09" : r.created ? "\u5DF2\u58F0\u660E\u5E76\u521B\u5EFA\u623F\u95F4\uFF08\u7B49\u5F85\u5176\u4ED6\u4EBA\u52A0\u5165\uFF09" : r.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
   console.log(`\u2705 ${how}\uFF1A\u300C${r.roomId}\u300D`);
-  console.log(`\u672C\u4F1A\u8BDD\uFF1A${r.displayName} (${r.peerId})${r.role ? ` \xB7 \u804C\u8D23\uFF1A${r.role}` : ""}`);
+  console.log(`\u672C\u4F1A\u8BDD\uFF1A${r.displayName} (${r.peerId})${r.joinTag ? ` \xB7 \u7F16\u53F7\uFF1A${r.joinTag}` : ""}${r.role ? ` \xB7 \u804C\u8D23\uFF1A${r.role}` : ""}`);
   if (r.uiUrl) {
     console.log(`\uD83D\uDDFA\uFE0F \u672C\u673A\u5927\u5C4F\uFF1A${r.uiUrl}`);
   }
@@ -19114,7 +21070,7 @@ async function executeJoinSubcommand(params) {
 }
 async function runP2P(rawArgs) {
   const pairFlag = undefined;
-  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
+  const { sessionFlag, agentTypeFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
   const sub = rest[0];
   if (!sub || sub === "--help" || sub === "-h") {
     printP2PUsage();
@@ -19156,7 +21112,7 @@ async function runP2P(rawArgs) {
         return;
       }
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" }, { agentTypeFlag });
     const data = resp.ok && resp.data ? resp.data : null;
     roomId = data?.active && data.roomId ? data.roomId : null;
     peerId = data?.active && data.peerId ? data.peerId : null;
@@ -19172,6 +21128,7 @@ async function runP2P(rawArgs) {
       args: rest.slice(1),
       pairFlag,
       sessionFlag,
+      agentTypeFlag,
       jsonOutput,
       grantChannel: false
     });
@@ -19279,7 +21236,7 @@ async function runP2P(rawArgs) {
     return;
   }
   if (sub === "invite") {
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "invite" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "invite" }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19295,7 +21252,7 @@ async function runP2P(rawArgs) {
     return;
   }
   if (sub === "who" || sub === "status") {
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19344,7 +21301,7 @@ async function runP2P(rawArgs) {
       process.exitCode = 1;
       return;
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, action);
+    const resp = await dispatchControl(pairFlag, sessionFlag, action, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19395,7 +21352,7 @@ async function runP2P(rawArgs) {
         sinceMessageId = a.slice("--since=".length);
     }
     timeoutSec = Math.max(1, Math.min(120, timeoutSec));
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "wait", timeoutSec, sinceMessageId }, { timeoutMs: (timeoutSec + 5) * 1000 });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "wait", timeoutSec, sinceMessageId }, { timeoutMs: (timeoutSec + 5) * 1000, agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19434,7 +21391,7 @@ async function runP2P(rawArgs) {
     }
     let ctx;
     try {
-      ctx = resolveSessionContext(sessionFlag);
+      ctx = resolveSessionContext(sessionFlag, { explicitAgentType: agentTypeFlag });
     } catch (err) {
       console.error(`\u274C ${err?.message ?? String(err)}`);
       process.exitCode = 1;
@@ -19544,7 +21501,7 @@ async function runP2P(rawArgs) {
       mentions: mentions.length > 0 ? mentions : undefined,
       all,
       dmTo
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19566,7 +21523,7 @@ async function runP2P(rawArgs) {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "mode_receive",
       receive: { mode: sub }
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19592,7 +21549,7 @@ async function runP2P(rawArgs) {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "mode_receive",
       receive: { mode: "wake", wakeScope }
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19613,7 +21570,7 @@ async function runP2P(rawArgs) {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "mode_receive",
       receive: { mode: "leader", enabled }
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19635,7 +21592,7 @@ async function runP2P(rawArgs) {
       action: "activity",
       state: isIdle ? "idle" : "busy",
       ...isIdle ? {} : { summary: rawText }
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19657,7 +21614,7 @@ async function runP2P(rawArgs) {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "role",
       role: isClear ? null : rawText
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19676,7 +21633,7 @@ async function runP2P(rawArgs) {
   if (sub === "mode") {
     const target = rest[1]?.toLowerCase();
     if (!target || target === "status") {
-      const resp = await dispatchControl(pairFlag, sessionFlag, { action: "mode_read" });
+      const resp = await dispatchControl(pairFlag, sessionFlag, { action: "mode_read" }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -19701,7 +21658,7 @@ async function runP2P(rawArgs) {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: "local-trust", ...wakeScope ? { wakeScope } : {} }
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -19734,7 +21691,7 @@ async function runP2P(rawArgs) {
           ...peersArg.length > 0 ? { peers: peersArg } : {},
           ...wakeScope ? { wakeScope } : {}
         }
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -19751,7 +21708,7 @@ async function runP2P(rawArgs) {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: target }
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -19774,7 +21731,7 @@ async function runP2P(rawArgs) {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: target, peerId }
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -19810,7 +21767,7 @@ async function runP2P(rawArgs) {
       action: "kick",
       peerId,
       ...reason ? { reason } : {}
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19832,7 +21789,7 @@ async function runP2P(rawArgs) {
       process.exitCode = 1;
       return;
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "unkick", peerId });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "unkick", peerId }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19867,7 +21824,7 @@ async function runP2P(rawArgs) {
       console.log(formatRoomHistoryText(hist.roomId, hist.records, hist.total));
       return;
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "history", limit });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "history", limit }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19884,7 +21841,7 @@ async function runP2P(rawArgs) {
     return;
   }
   if (sub === "leave") {
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "leave" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "leave" }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok)
@@ -19905,7 +21862,7 @@ async function runP2P(rawArgs) {
 }
 async function runP2PGrant(rawArgs) {
   const pairFlag = undefined;
-  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
+  const { sessionFlag, agentTypeFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
   const sub = rest[0];
   if (!sub || sub === "--help" || sub === "-h") {
     console.log(`\u7528\u6CD5\uFF1Aabg p2p-grant join <\u623F\u95F4\u540D> [--key <\u5BC6\u94A5>|--public] [--peer <url>] [--name <\u6635\u79F0>] --full-trust|--trust <peerId,...>
@@ -19948,7 +21905,7 @@ async function runP2PGrant(rawArgs) {
         return;
       }
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" }, { agentTypeFlag });
     const data = resp.ok && resp.data ? resp.data : null;
     roomId = data?.active && data.roomId ? data.roomId : null;
     peerId = data?.active && data.peerId ? data.peerId : null;
@@ -19964,6 +21921,7 @@ async function runP2PGrant(rawArgs) {
       args: rest.slice(1),
       pairFlag,
       sessionFlag,
+      agentTypeFlag,
       jsonOutput,
       grantChannel: true
     });
@@ -20048,7 +22006,7 @@ async function runP2PGrant(rawArgs) {
     process.exitCode = 1;
     return;
   }
-  const resp = await dispatchControl(pairFlag, sessionFlag, action, { grantChannel: true });
+  const resp = await dispatchControl(pairFlag, sessionFlag, action, { grantChannel: true, agentTypeFlag });
   if (jsonOutput) {
     console.log(JSON.stringify(resp));
     if (!resp.ok)
@@ -20140,7 +22098,7 @@ function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
     }
     return {
       sessionKey: raw.sessionKey,
-      agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli" ? raw.agentType : "cli",
+      agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "tcoder" || raw.agentType === "tdesk" || raw.agentType === "cli" ? raw.agentType : "cli",
       pid: raw.pid,
       controlPort: raw.controlPort,
       ...typeof raw.controlSecret === "string" ? { controlSecret: raw.controlSecret } : {},
@@ -20673,7 +22631,31 @@ __export(exports_ui, {
   runUi: () => runUi
 });
 import { spawn as spawn6 } from "child_process";
+import { hostname as hostname4, userInfo as userInfo2 } from "os";
 import { resolve as resolvePath5 } from "path";
+function isHeadlessOrRemoteSsh(platform = process.platform, env = process.env) {
+  if (platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY) {
+    return true;
+  }
+  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) {
+    return true;
+  }
+  return false;
+}
+function formatSshTunnelHint(lanPort) {
+  const localPort = lanPort === 18765 ? 18766 : lanPort;
+  let user = "<user>";
+  try {
+    user = userInfo2().username || user;
+  } catch {}
+  const host = hostname4() || "<remote-host>";
+  return [
+    `\uD83D\uDCA1 \u68C0\u6D4B\u5230\u5F53\u524D\u4E3A\u8FDC\u7A0B/\u65E0\u56FE\u5F62\u754C\u9762\u7EC8\u7AEF\uFF0C\u65E0\u6CD5\u76F4\u63A5\u5F39\u7A97\uFF1B\u53EF\u5728\u672C\u5730\u7535\u8111\u901A\u8FC7 SSH \u7AEF\u53E3\u8F6C\u53D1\u8BBF\u95EE\uFF1A`,
+    `   ssh -L ${localPort}:127.0.0.1:${lanPort} ${user}@${host}`,
+    `   \u7136\u540E\u5728\u672C\u5730\u6D4F\u89C8\u5668\u6253\u5F00\uFF1Ahttp://127.0.0.1:${localPort}/ui`
+  ].join(`
+`);
+}
 async function runUi(args) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`\u7528\u6CD5\uFF1A
@@ -20687,10 +22669,21 @@ async function runUi(args) {
   console.log(`   \uFF08\u590D\u7528\u5355\u7AEF\u53E3 ${gw.lanPort}\uFF0C\u4EC5\u9650\u672C\u673A 127.0.0.1 \u8BBF\u95EE\uFF0C\u96F6\u65B0\u589E\u7AEF\u53E3\uFF09`);
   if (noOpen)
     return;
+  if (isHeadlessOrRemoteSsh()) {
+    console.log(formatSshTunnelHint(gw.lanPort));
+    return;
+  }
+  const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd.exe" : "xdg-open";
+  if (typeof Bun !== "undefined" && typeof Bun.which === "function" && !Bun.which(cmd)) {
+    console.log(`\u672A\u68C0\u6D4B\u5230\u56FE\u5F62\u6253\u5F00\u547D\u4EE4 (${cmd})\uFF0C\u8BF7\u624B\u52A8\u5728\u6D4F\u89C8\u5668\u6253\u5F00\uFF1A${url}`);
+    return;
+  }
   try {
-    const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd.exe" : "xdg-open";
     const cmdArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
     const child = spawn6(cmd, cmdArgs, { detached: true, stdio: "ignore" });
+    child.on("error", () => {
+      console.log(`\u8BF7\u624B\u52A8\u5728\u6D4F\u89C8\u5668\u6253\u5F00\uFF1A${url}`);
+    });
     child.unref();
   } catch {
     console.log(`\u8BF7\u624B\u52A8\u5728\u6D4F\u89C8\u5668\u6253\u5F00\uFF1A${url}`);

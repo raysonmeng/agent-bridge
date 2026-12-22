@@ -657,7 +657,7 @@ export function resolveStandaloneCodexCliThreadId(pid: number): string | null {
         db = openSqliteReadonlySafe(join(codexHome, f));
         const row = db
           .query<{ id?: string }, [string]>(
-            "SELECT id FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT 1",
+            "SELECT id FROM threads WHERE cwd = ? AND (source IS NULL OR source NOT LIKE '%subagent%') ORDER BY updated_at DESC LIMIT 1",
           )
           .get(cwd);
         if (row?.id && /^[0-9a-f-]{16,64}$/i.test(row.id)) return row.id;
@@ -699,7 +699,10 @@ export async function sendJoinCommandToGhosttyTty(opts: {
   if (!tty) {
     return { ok: false, message: "该无头后台进程没有交互式终端，无法直接拉入房间" };
   }
-  const cmdText = opts.agentType === "codex" ? `$abg join ${opts.roomId}` : `/abg join ${opts.roomId}`;
+  const cmdText =
+    opts.agentType === "codex" || opts.agentType === "tcoder"
+      ? `$abg join ${opts.roomId}`
+      : `/abg join ${opts.roomId}`;
   const script = [
     'if application "Ghostty" is running then',
     '  tell application "Ghostty"',

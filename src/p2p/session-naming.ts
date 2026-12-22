@@ -258,3 +258,27 @@ export function resolveSessionDisplayName(params: {
 
   return pickEnglishAgentName(seed, params.avoidNames);
 }
+
+/**
+ * Pure helper to detect whether a Claude Code host command line represents an internal
+ * background daemon / PTY host / subagent worker rather than a real interactive Claude session.
+ * Background helpers inherit `AGENTBRIDGE_AUTO_JOIN_*` env vars from their parent interactive
+ * Claude process and MUST NOT auto-join rooms as phantom peers.
+ *
+ * NOTE: A claimed `bg-spare` process (where Claude's daemon already handed off a real user
+ * interactive session to it and removed its `.claim.sock`) IS a genuine live interactive session
+ * (unclaimed spares never launch MCP servers at all), so `--bg-spare` is intentionally NOT
+ * blanket-blocked here; instead, same-`sessionKey` takeover deduplication in `p2p-gateway.ts`
+ * cleanly retires the superseded old shell process!
+ */
+export function isClaudeBackgroundSubprocessCommand(cmd: string): boolean {
+  const s = String(cmd ?? "").trim();
+  if (!s) return false;
+  return (
+    /(?:^|\s)--bg-pty-host(?:\s|$)/i.test(s) ||
+    /\bbg-pty-host\b/i.test(s) ||
+    /\bdaemon\s+run\b/i.test(s) ||
+    /(?:^|\s)--inherit-permission-mode(?:\s|=|$)/i.test(s) ||
+    /(?:^|\s)--agent(?:\s+|=)\S+/i.test(s)
+  );
+}

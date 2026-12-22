@@ -273,7 +273,7 @@ export async function unregisterGatewayProxyRoute(
  * to disk even if the sender later goes offline!
  */
 export async function parkGatewayMailbox(
-  params: { snapshotKey: string; roomId?: string; peerId?: string; agentType?: "claude" | "codex" | "agy" | "cli" },
+  params: { snapshotKey: string; roomId?: string; peerId?: string; agentType?: "claude" | "codex" | "agy" | "tcoder" | "tdesk" | "cli" },
   opts: { runtimeRoot?: string } = {},
 ): Promise<boolean> {
   try {

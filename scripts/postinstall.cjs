@@ -9,7 +9,8 @@
  */
 
 const { execFileSync } = require("child_process");
-const { existsSync } = require("fs");
+const { existsSync, readFileSync, writeFileSync } = require("fs");
+const os = require("os");
 const path = require("path");
 const { stopRunningAgentBridge } = require("./install-safety.cjs");
 
@@ -76,6 +77,109 @@ function shouldStopRunningDaemons({
   return false;
 }
 
+const PATH_BLOCK_START = "# >>> agentbridge PATH >>>";
+const PATH_BLOCK_END = "# <<< agentbridge PATH <<<";
+
+function resolveGlobalBinDir({ packageRoot = PACKAGE_ROOT, env = process.env, platform = process.platform } = {}) {
+  if (env.npm_config_prefix && env.npm_config_prefix.trim()) {
+    const p = env.npm_config_prefix.trim();
+    return platform === "win32" ? p : path.join(p, "bin");
+  }
+  // Standard global layout: <prefix>/lib/node_modules/@raysonmeng/agentbridge -> <prefix>/bin
+  const normalized = path.resolve(packageRoot);
+  const parts = normalized.split(path.sep);
+  const nmIdx = parts.lastIndexOf("node_modules");
+  if (nmIdx > 0) {
+    const parent = parts.slice(0, nmIdx).join(path.sep) || path.sep;
+    if (platform === "win32") return parent;
+    const prefix = path.basename(parent) === "lib" ? path.dirname(parent) : parent;
+    const candidate = path.join(prefix, "bin");
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function isDirOnPath(dir, pathEnv = process.env.PATH || "", platform = process.platform) {
+  if (!dir) return true;
+  const sep = platform === "win32" ? ";" : ":";
+  const norm = (p) => {
+    const cleaned = path.resolve(p).replace(/[\\/]+$/, "");
+    return platform === "win32" ? cleaned.toLowerCase() : cleaned;
+  };
+  const target = norm(dir);
+  for (const entry of String(pathEnv || "").split(sep)) {
+    if (!entry.trim()) continue;
+    if (norm(entry.trim()) === target) return true;
+  }
+  return false;
+}
+
+function ensureGlobalBinOnShellPath({
+  home = os.homedir(),
+  binDir,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (platform === "win32" || !binDir) return { added: false, updatedFiles: [], alreadyOnPath: true };
+  if (isDirOnPath(binDir, env.PATH || "", platform)) {
+    return { added: false, updatedFiles: [], alreadyOnPath: true };
+  }
+  const safeDir = binDir.replace(/"/g, '\\"');
+  const block = [
+    PATH_BLOCK_START,
+    `export PATH="${safeDir}:$PATH"`,
+    PATH_BLOCK_END,
+  ].join("\n");
+  const candidates = [path.join(home, ".zshrc"), path.join(home, ".bashrc")];
+  const updatedFiles = [];
+  for (const rcPath of candidates) {
+    if (!existsSync(rcPath)) continue;
+    try {
+      const content = readFileSync(rcPath, "utf-8");
+      let next;
+      const s = content.indexOf(PATH_BLOCK_START);
+      const e = content.indexOf(PATH_BLOCK_END);
+      if (s !== -1 && e !== -1 && e > s) {
+        next = content.slice(0, s) + block + content.slice(e + PATH_BLOCK_END.length);
+      } else {
+        const sep = content.endsWith("\n") ? "\n" : "\n\n";
+        next = `${content}${sep}${block}\n`;
+      }
+      if (next !== content) {
+        writeFileSync(rcPath, next, "utf-8");
+      }
+      updatedFiles.push(rcPath);
+    } catch {
+      /* ignore */
+    }
+  }
+  return { added: updatedFiles.length > 0, updatedFiles, alreadyOnPath: false };
+}
+
+function ensureGlobalBinOnPathBestEffort() {
+  if (process.env.AGENTBRIDGE_POSTINSTALL_PATH === "0") return;
+  const isGlobal =
+    process.env.npm_config_global === "true" ||
+    process.env.npm_config_location === "global" ||
+    PACKAGE_ROOT.includes(`${path.sep}node_modules${path.sep}`);
+  if (!isGlobal) return;
+  const binDir = resolveGlobalBinDir();
+  if (!binDir) return;
+  const res = ensureGlobalBinOnShellPath({ binDir });
+  if (res.alreadyOnPath) return;
+  const shellRc = res.updatedFiles[0] || "~/.zshrc";
+  if (res.added) {
+    console.log(
+      `\x1b[32m✔\x1b[0m AgentBridge: Added ${binDir} to PATH in ${res.updatedFiles.join(", ")}.`,
+    );
+    console.log(`  Run \`source ${shellRc}\` (or open a new terminal) if \`abg\` is not found yet.`);
+  } else {
+    console.log(
+      `\x1b[33m⚠\x1b[0m AgentBridge: ${binDir} is not in your current PATH — add \`export PATH="${binDir}:$PATH"\` to your shell profile.`,
+    );
+  }
+}
+
 function runPostinstall() {
   const dryRun = process.argv.includes("--dry-run");
 
@@ -88,7 +192,10 @@ function runPostinstall() {
     process.exit(0);
   }
 
-  // Step 0: Install self-contained global `/abg` P2P skill (Claude/Codex/Antigravity)
+  // Step 0a: Ensure global npm bin dir containing `abg` is on user's shell PATH
+  ensureGlobalBinOnPathBestEffort();
+
+  // Step 0b: Install self-contained global `/abg` P2P skill (Claude/Codex/Antigravity)
   installGlobalSkillBestEffort();
 
   // Step 1: Check Bun
@@ -163,7 +270,13 @@ Then restart your terminal and run:
   }
 }
 
-module.exports = { shouldStopRunningDaemons, skipPluginRegistration };
+module.exports = {
+  shouldStopRunningDaemons,
+  skipPluginRegistration,
+  resolveGlobalBinDir,
+  isDirOnPath,
+  ensureGlobalBinOnShellPath,
+};
 
 // Only run install side effects when invoked directly (not when require()'d
 // from a unit test).

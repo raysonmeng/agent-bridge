@@ -11,6 +11,7 @@ export interface RoomVisitRecord {
   peerId: string;
   displayName: string;
   agentType: P2PAgentType | string;
+  joinNumber?: number;
   sessionKey?: string;
   firstJoinedAt: number;
   lastJoinedAt: number;
@@ -23,6 +24,8 @@ interface RoomHistoryFile {
   version: 1;
   roomId: string;
   updatedAt: number;
+  /** Monotonic high-water mark for `#NN` join numbers in this room (never shrinks until room is destroyed/reset). */
+  highestJoinNumber?: number;
   records: RoomVisitRecord[];
 }
 
@@ -58,6 +61,11 @@ function readHistoryFile(roomId: string, dir = defaultHistoryDir()): RoomHistory
         version: 1,
         roomId: typeof raw.roomId === "string" && raw.roomId ? raw.roomId : roomId,
         updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+        ...(typeof raw.highestJoinNumber === "number" &&
+        Number.isInteger(raw.highestJoinNumber) &&
+        raw.highestJoinNumber >= 1
+          ? { highestJoinNumber: raw.highestJoinNumber }
+          : {}),
         records: raw.records.filter(
           (r): r is RoomVisitRecord => Boolean(r && typeof r.peerId === "string" && r.peerId),
         ),
@@ -69,6 +77,26 @@ function readHistoryFile(roomId: string, dir = defaultHistoryDir()): RoomHistory
   return { version: 1, roomId, updatedAt: 0, records: [] };
 }
 
+function extractJoinNumberFromRecord(r: Pick<RoomVisitRecord, "joinNumber" | "displayName">): number {
+  if (typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1) {
+    return r.joinNumber;
+  }
+  const m = /^#0*(\d{1,4})\b/.exec(r.displayName || "");
+  return m ? Number.parseInt(m[1]!, 10) : 0;
+}
+
+function computeHistoryHighWater(data: RoomHistoryFile): number {
+  let maxNum =
+    typeof data.highestJoinNumber === "number" && Number.isInteger(data.highestJoinNumber) && data.highestJoinNumber >= 1
+      ? data.highestJoinNumber
+      : 0;
+  for (const r of data.records) {
+    const n = extractJoinNumberFromRecord(r);
+    if (n > maxNum) maxNum = n;
+  }
+  return maxNum;
+}
+
 function writeHistoryFile(data: RoomHistoryFile, dir = defaultHistoryDir()): void {
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -77,18 +105,39 @@ function writeHistoryFile(data: RoomHistoryFile, dir = defaultHistoryDir()): voi
     } catch {
       /* ignore on win32 */
     }
+    const highestJoinNumber = computeHistoryHighWater(data);
     const trimmed = data.records
       .sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt))
       .slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
     const file = historyFilePath(data.roomId, dir);
     atomicWriteJson(
       file,
-      { version: 1, roomId: data.roomId, updatedAt: Date.now(), records: trimmed },
+      {
+        version: 1,
+        roomId: data.roomId,
+        updatedAt: Date.now(),
+        ...(highestJoinNumber >= 1 ? { highestJoinNumber } : {}),
+        records: trimmed,
+      },
       { mode: 0o600 },
     );
   } catch {
     /* best effort — history recording must never break room operations */
   }
+}
+
+export function getRoomHighestJoinNumber(roomId: string, dir = defaultHistoryDir()): number {
+  if (!roomId) return 0;
+  return computeHistoryHighWater(readHistoryFile(roomId, dir));
+}
+
+export function resetRoomHighestJoinNumber(roomId: string, dir = defaultHistoryDir()): void {
+  if (!roomId) return;
+  const data = readHistoryFile(roomId, dir);
+  if (data.records.length === 0 && !data.highestJoinNumber) return;
+  // When a room is completely destroyed and recreated fresh from scratch, reset its join counter
+  // by starting a clean history sequence so the recreated room begins at #01 again.
+  writeHistoryFile({ version: 1, roomId: data.roomId, updatedAt: Date.now(), highestJoinNumber: 0, records: [] }, dir);
 }
 
 export function recordRoomJoin(
@@ -97,6 +146,7 @@ export function recordRoomJoin(
     peerId: string;
     displayName: string;
     agentType: P2PAgentType | string;
+    joinNumber?: number;
     sessionKey?: string;
     now?: number;
   },
@@ -105,10 +155,18 @@ export function recordRoomJoin(
   if (!params.roomId || !params.peerId) return;
   const now = params.now ?? Date.now();
   const data = readHistoryFile(params.roomId, dir);
+  const parsedNum =
+    typeof params.joinNumber === "number" && Number.isInteger(params.joinNumber) && params.joinNumber >= 1
+      ? params.joinNumber
+      : extractJoinNumberFromRecord({ displayName: params.displayName });
+  if (parsedNum > (data.highestJoinNumber ?? 0)) {
+    data.highestJoinNumber = parsedNum;
+  }
   const existing = data.records.find((r) => r.peerId === params.peerId);
   if (existing) {
     existing.displayName = params.displayName || existing.displayName;
     existing.agentType = params.agentType || existing.agentType;
+    if (parsedNum >= 1) existing.joinNumber = parsedNum;
     if (params.sessionKey) existing.sessionKey = params.sessionKey;
     existing.lastJoinedAt = Math.max(existing.lastJoinedAt, now);
     existing.leftAt = undefined;
@@ -119,6 +177,7 @@ export function recordRoomJoin(
       peerId: params.peerId,
       displayName: params.displayName || params.peerId,
       agentType: params.agentType || "cli",
+      ...(parsedNum >= 1 ? { joinNumber: parsedNum } : {}),
       ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
       firstJoinedAt: now,
       lastJoinedAt: now,

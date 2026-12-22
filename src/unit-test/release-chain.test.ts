@@ -59,7 +59,11 @@ describe("release chain rebuilds plugin bundles on version bump", () => {
 
 describe("postinstall hardening", () => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { skipPluginRegistration } = require(join(ROOT, "scripts/postinstall.cjs"));
+  const {
+    skipPluginRegistration,
+    isDirOnPath,
+    ensureGlobalBinOnShellPath,
+  } = require(join(ROOT, "scripts/postinstall.cjs"));
 
   test("AGENTBRIDGE_POSTINSTALL_PLUGIN=0 opts out of plugin registration", () => {
     expect(skipPluginRegistration({ AGENTBRIDGE_POSTINSTALL_PLUGIN: "0" })).toBe(true);
@@ -74,6 +78,63 @@ describe("postinstall hardening", () => {
     for (const call of calls) {
       expect(call).toContain("timeout");
     }
+  });
+
+  test("ensureGlobalBinOnShellPath adds missing global bin dir idempotently and skips when already on PATH", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const fakeHome = mkdtempSync(join(tmpdir(), "abg-path-test-"));
+    try {
+      const zshrc = join(fakeHome, ".zshrc");
+      writeFileSync(zshrc, "# existing\nexport FOO=1\n", "utf-8");
+
+      expect(isDirOnPath("/opt/custom/bin", "/usr/bin:/opt/custom/bin:/bin", "darwin")).toBe(true);
+      expect(isDirOnPath("/opt/custom/bin", "/usr/bin:/bin", "darwin")).toBe(false);
+
+      const skipped = ensureGlobalBinOnShellPath({
+        home: fakeHome,
+        binDir: "/opt/custom/bin",
+        env: { PATH: "/usr/bin:/opt/custom/bin" },
+        platform: "darwin",
+      });
+      expect(skipped.alreadyOnPath).toBe(true);
+      expect(skipped.added).toBe(false);
+
+      const r1 = ensureGlobalBinOnShellPath({
+        home: fakeHome,
+        binDir: "/opt/custom/bin",
+        env: { PATH: "/usr/bin:/bin" },
+        platform: "darwin",
+      });
+      const r2 = ensureGlobalBinOnShellPath({
+        home: fakeHome,
+        binDir: "/opt/custom/bin",
+        env: { PATH: "/usr/bin:/bin" },
+        platform: "darwin",
+      });
+      expect(r1.added).toBe(true);
+      expect(r2.added).toBe(true);
+      const out = readFileSync(zshrc, "utf-8");
+      expect(out.match(/# >>> agentbridge PATH >>>/g)?.length).toBe(1);
+      expect(out).toContain('export PATH="/opt/custom/bin:$PATH"');
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("headless / remote SSH UI detection", () => {
+  test("detects headless Linux and SSH sessions and prints SSH port-forward hint", async () => {
+    const { isHeadlessOrRemoteSsh, formatSshTunnelHint } = await import("../cli/ui");
+    expect(isHeadlessOrRemoteSsh("linux", {})).toBe(true);
+    expect(isHeadlessOrRemoteSsh("linux", { DISPLAY: ":0" })).toBe(false);
+    expect(isHeadlessOrRemoteSsh("linux", { DISPLAY: ":0", SSH_CONNECTION: "1.2.3.4 22 5.6.7.8 54321" })).toBe(true);
+    expect(isHeadlessOrRemoteSsh("darwin", {})).toBe(false);
+    expect(isHeadlessOrRemoteSsh("darwin", { SSH_TTY: "/dev/pts/0" })).toBe(true);
+
+    const hint = formatSshTunnelHint(18765);
+    expect(hint).toContain("ssh -L 18766:127.0.0.1:18765");
+    expect(hint).toContain("http://127.0.0.1:18766/ui");
   });
 });
 

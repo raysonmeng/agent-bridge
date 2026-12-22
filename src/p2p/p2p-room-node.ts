@@ -66,9 +66,11 @@ import {
   type P2PRoomSnapshot,
 } from "./room-snapshot";
 import {
+  getRoomHighestJoinNumber,
   readRoomHistory,
   recordRoomJoin,
   recordRoomLeave,
+  resetRoomHighestJoinNumber,
   type RoomVisitLeaveReason,
   type RoomVisitRecord,
 } from "./room-history";
@@ -166,6 +168,10 @@ export interface JoinRoomResult {
   roomId: string;
   peerId: string;
   displayName: string;
+  /** Sequential 1-based monotonic join number assigned to this session in this room (e.g. `9`). */
+  joinNumber?: number;
+  /** Formatted join number tag (e.g. `#09`) for terminal tab title / launcher integration. */
+  joinTag?: string;
   role?: string;
   locked: boolean;
   /** In-memory room key for generating invite cards; never logged or persisted. */
@@ -366,6 +372,8 @@ export class P2PRoomNode extends EventEmitter {
   private roomId: string | null = null;
   private roomKey: string | null = null; // In-memory only; wiped on leave
   private locked = false;
+  /** Monotonic high-water mark for `#NN` join numbers in the active room (never reused until room is destroyed & recreated). */
+  private highestJoinNumber = 0;
   private selfPeer: PeerInfo | null = null;
   private identity: PeerIdentityKeypair | null = null;
   /** TOFU pinned Ed25519 public keys keyed by peerId (`peerId -> spkiBase64`). */
@@ -530,10 +538,29 @@ export class P2PRoomNode extends EventEmitter {
             peerId: this.selfPeer.peerId,
             displayName: this.selfPeer.displayName,
             agentType: this.opts.agentType,
+            ...(typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {}),
             sessionKey: clean,
           },
           this.opts.historyDir,
         );
+        // Immediately notify the local gateway of our newly-bound `sessionKey` so if a Claude
+        // daemon takeover (e.g. claimed `bg-spare`) took over this exact sessionId, the superseded
+        // old bridge process in the same room is retired right away without waiting for 10s keepalive!
+        if (this.externalProxyRegistered && this.server?.port) {
+          void registerGatewayProxyRoute(
+            {
+              roomId: this.roomId,
+              peerId: this.selfPeer.peerId,
+              locked: this.locked,
+              loopbackUrl: `ws://127.0.0.1:${this.server.port}`,
+              ownerPid: process.pid,
+              agentType: this.opts.agentType,
+              sessionKey: clean,
+              ...(this.roomKey ? { roomKey: this.roomKey } : {}),
+            } as any,
+            { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false },
+          ).catch(() => {});
+        }
       }
     }
   }
@@ -988,6 +1015,36 @@ export class P2PRoomNode extends EventEmitter {
     };
   }
 
+  private observeJoinNumber(n: number | undefined | null): void {
+    if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 && n > this.highestJoinNumber) {
+      this.highestJoinNumber = n;
+    }
+  }
+
+  private observePeerJoinNumber(peer: Pick<PeerInfo, "joinNumber" | "displayName"> | undefined | null): void {
+    if (!peer) return;
+    if (typeof peer.joinNumber === "number") {
+      this.observeJoinNumber(peer.joinNumber);
+      return;
+    }
+    const hm = /^#0*(\d{1,4})\b/.exec(peer.displayName || "");
+    if (hm) this.observeJoinNumber(Number.parseInt(hm[1]!, 10));
+  }
+
+  private computeCurrentHighestJoinNumber(): number {
+    let maxNum = this.highestJoinNumber;
+    for (const p of this.knownPeers.values()) {
+      if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
+        maxNum = p.joinNumber;
+      } else {
+        const hm = /^#0*(\d{1,4})\b/.exec(p.displayName || "");
+        if (hm) maxNum = Math.max(maxNum, Number.parseInt(hm[1]!, 10));
+      }
+    }
+    if (maxNum > this.highestJoinNumber) this.highestJoinNumber = maxNum;
+    return maxNum;
+  }
+
   /** Serialize join/leave transitions to guarantee strict single-room invariant. */
   private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.opChain.then(fn, fn);
@@ -1100,6 +1157,7 @@ export class P2PRoomNode extends EventEmitter {
       ...(Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {}),
       ...(this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {}),
       ...(typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {}),
+      ...(this.computeCurrentHighestJoinNumber() >= 1 ? { highestJoinNumber: this.computeCurrentHighestJoinNumber() } : {}),
       ...(this.selfPeer.role ? { role: this.selfPeer.role } : {}),
       ...(this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {}),
       ...(this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {}),
@@ -1205,6 +1263,7 @@ export class P2PRoomNode extends EventEmitter {
           loopbackUrl: localUrl,
           ownerPid: process.pid,
           agentType: this.opts.agentType,
+          ...(this.opts.snapshotKey ? { sessionKey: this.opts.snapshotKey } : {}),
           ...(params.roomKey || this.roomKey ? { roomKey: params.roomKey ?? this.roomKey } : {}),
         } as any,
         { runtimeRoot: this.opts.gatewayRuntimeRoot },
@@ -1336,6 +1395,10 @@ export class P2PRoomNode extends EventEmitter {
     this.roomId = snap.roomId;
     this.roomKey = snap.key;
     this.locked = snap.locked;
+    this.highestJoinNumber = 0;
+    this.observeJoinNumber(snap.highestJoinNumber);
+    this.observeJoinNumber(snap.joinNumber);
+    this.observeJoinNumber(getRoomHighestJoinNumber(snap.roomId, this.opts.historyDir));
     this.identity = snap.identity ?? generateIdentityKeypair();
     if (snap.sessionToken) this.sessionToken = snap.sessionToken;
     this.lastControlActivityAt = snap.lastControlActivityAt ?? snap.savedAt ?? Date.now();
@@ -1373,6 +1436,7 @@ export class P2PRoomNode extends EventEmitter {
     for (const p of snap.knownPeers) {
       if (p.peerId !== snap.peerId) {
         this.knownPeers.set(p.peerId, p);
+        this.observePeerJoinNumber(p);
       }
     }
     this.seenMessages.clear();
@@ -1454,6 +1518,7 @@ export class P2PRoomNode extends EventEmitter {
         peerId: snap.peerId,
         displayName: snap.displayName,
         agentType: this.opts.agentType,
+        ...(typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {}),
         sessionKey: this.opts.snapshotKey,
       },
       this.opts.historyDir,
@@ -1467,10 +1532,14 @@ export class P2PRoomNode extends EventEmitter {
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
     const policySnap = this.policy.snapshot();
+    const restoredJoinNumber = this.selfPeer?.joinNumber;
     return {
       roomId: snap.roomId,
       peerId: snap.peerId,
       displayName: snap.displayName,
+      ...(typeof restoredJoinNumber === "number"
+        ? { joinNumber: restoredJoinNumber, joinTag: formatJoinNumber(restoredJoinNumber) }
+        : {}),
       ...(this.selfPeer?.role ? { role: this.selfPeer.role } : {}),
       locked: snap.locked,
       key: snap.key,
@@ -1568,6 +1637,23 @@ export class P2PRoomNode extends EventEmitter {
         };
         this.selfPeer = nextSelf;
         this.knownPeers.set(nextSelf.peerId, nextSelf);
+        // Push updated name/role/mode immediately to connected peers (avoid 100ms gossip lag)
+        const highWater = this.computeCurrentHighestJoinNumber();
+        const trustedFrame: P2PFrame = {
+          type: "peer_list",
+          roomId,
+          peers: this.listLivePeersForGossip(true),
+          ...(highWater >= 1 ? { highestJoinNumber: highWater } : {}),
+        };
+        const externalFrame: P2PFrame = {
+          type: "peer_list",
+          roomId,
+          peers: this.listLivePeersForGossip(false),
+          ...(highWater >= 1 ? { highestJoinNumber: highWater } : {}),
+        };
+        for (const [pid, link] of this.links) {
+          link.send(this.isPeerActivityVisibleTo(pid) ? trustedFrame : externalFrame);
+        }
         this.scheduleGossip();
       }
       this.lastControlActivityAt = Date.now();
@@ -1595,10 +1681,14 @@ export class P2PRoomNode extends EventEmitter {
 
       const policySnap = this.policy.snapshot();
       const uiUrl = this.resolveLocalUiUrl();
+      const keepJoinNumber = this.selfPeer.joinNumber;
       return {
         roomId,
         peerId: this.selfPeer.peerId,
         displayName: this.selfPeer.displayName,
+        ...(typeof keepJoinNumber === "number"
+          ? { joinNumber: keepJoinNumber, joinTag: formatJoinNumber(keepJoinNumber) }
+          : {}),
         ...(this.selfPeer.role ? { role: this.selfPeer.role } : {}),
         locked: this.locked,
         key: this.roomKey,
@@ -1725,6 +1815,17 @@ export class P2PRoomNode extends EventEmitter {
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
+    this.highestJoinNumber = 0;
+    if (!joiningExisting) {
+      // Room is being created fresh from scratch (no live peers exist anywhere on this machine or seed):
+      // reset any stale history high-water mark so a destroyed & recreated room starts cleanly at #01.
+      resetRoomHighestJoinNumber(roomId, this.opts.historyDir);
+      this.highestJoinNumber = 1;
+    } else {
+      // Joining an existing room: seed high-water mark from local room history (covers departed peers),
+      // and it will further rise from `welcome.highestJoinNumber` + live peer numbers after handshake!
+      this.observeJoinNumber(getRoomHighestJoinNumber(roomId, this.opts.historyDir));
+    }
     this.identity = generateIdentityKeypair();
     this.lastControlActivityAt = Date.now();
     this.peerPublicKeys.clear();
@@ -1765,20 +1866,13 @@ export class P2PRoomNode extends EventEmitter {
         await this.leaveInternal({ explicit: true });
         throw err;
       }
-      // Assign next sequential room join number (`#02`, `#03`, ...) based on all peers currently in the room,
-      // then gossip the `#NN Name` prefix immediately so everyone can target `@#02` / `#2`!
-      let maxNum = 0;
-      for (const p of this.knownPeers.values()) {
-        if (p.peerId === peerId) continue;
-        if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
-          maxNum = p.joinNumber;
-        } else {
-          const hm = /^#0*(\d{1,4})\b/.exec(p.displayName);
-          if (hm) maxNum = Math.max(maxNum, Number.parseInt(hm[1]!, 10));
-        }
-      }
+      // Assign next monotonic room join number (`#02`, `#03`, ...) strictly GREATER than EVERY
+      // currently-known peer AND the room's historical high-water mark (`highestJoinNumber`),
+      // so numbers vacated by departed / kicked / disconnected peers are NEVER reused!
+      const maxNum = this.computeCurrentHighestJoinNumber();
       const otherCount = Math.max(0, this.knownPeers.size - 1);
       const nextNum = Math.max(maxNum, otherCount) + 1;
+      this.observeJoinNumber(nextNum);
       let baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
       // Room-level collision avoidance for auto-assigned names (`explicitName === false`):
       // if another peer in this room already has the same bare name, step to the next free
@@ -1802,11 +1896,12 @@ export class P2PRoomNode extends EventEmitter {
         seq: Math.max(this.selfPeer.seq + 1, Date.now()),
       };
       this.knownPeers.set(peerId, this.selfPeer);
-      // Immediately announce our assigned `#NN Name` to already-connected peers (no 100ms gossip delay)
+      // Immediately announce our assigned `#NN Name` + monotonic high-water mark to already-connected peers
       const numFrame: P2PFrame = {
         type: "peer_list",
         roomId,
         peers: this.listLivePeersForGossip(false),
+        highestJoinNumber: this.computeCurrentHighestJoinNumber(),
       };
       for (const link of this.links.values()) {
         link.send(numFrame);
@@ -1817,6 +1912,7 @@ export class P2PRoomNode extends EventEmitter {
     }
 
     const displayName = this.selfPeer.displayName;
+    const assignedJoinNumber = this.selfPeer.joinNumber;
 
     this.startHeartbeat();
     // Ensure initial policy (including trust/full-trust) is durably persisted to disk before reporting join success
@@ -1827,6 +1923,7 @@ export class P2PRoomNode extends EventEmitter {
         peerId,
         displayName,
         agentType: this.opts.agentType,
+        ...(typeof assignedJoinNumber === "number" ? { joinNumber: assignedJoinNumber } : {}),
         sessionKey: this.opts.snapshotKey,
       },
       this.opts.historyDir,
@@ -1847,6 +1944,9 @@ export class P2PRoomNode extends EventEmitter {
       roomId,
       peerId,
       displayName,
+      ...(typeof assignedJoinNumber === "number"
+        ? { joinNumber: assignedJoinNumber, joinTag: formatJoinNumber(assignedJoinNumber) }
+        : {}),
       ...(this.selfPeer.role ? { role: this.selfPeer.role } : {}),
       locked,
       key,
@@ -2462,6 +2562,7 @@ export class P2PRoomNode extends EventEmitter {
         type: "welcome",
         roomId: this.roomId,
         peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId)),
+        highestJoinNumber: this.computeCurrentHighestJoinNumber(),
       });
       // Flush per-peer offline outbox & pending check-in AFTER sending `welcome` so the returning
       // client has transitioned from `await_welcome` to `authed` before processing flushed chats!
@@ -2866,6 +2967,7 @@ export class P2PRoomNode extends EventEmitter {
           if (!admitted) {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
           } else {
+            this.observeJoinNumber(frame.highestJoinNumber);
             this.mergePeers(frame.peers, remotePeer.peerId);
             this.flushPeerOfflineOutbox(remotePeer.peerId, link);
             this.flushPendingCheckInForPeer(remotePeer, link);
@@ -2928,6 +3030,8 @@ export class P2PRoomNode extends EventEmitter {
 
     this.links.set(peer.peerId, link);
     this.knownPeers.set(peer.peerId, peer);
+    this.meshDialBackoffUntil.delete(peer.peerId);
+    this.observePeerJoinNumber(peer);
     this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
     if (this.roomId) {
       recordRoomJoin(
@@ -2936,6 +3040,7 @@ export class P2PRoomNode extends EventEmitter {
           peerId: peer.peerId,
           displayName: peer.displayName,
           agentType: peer.agentType,
+          ...(typeof peer.joinNumber === "number" ? { joinNumber: peer.joinNumber } : {}),
         },
         this.opts.historyDir,
       );
@@ -3024,21 +3129,19 @@ export class P2PRoomNode extends EventEmitter {
       const gainedActivity = Boolean(existing && p.seq === existing.seq && p.activity && !existing.activity);
       if (!existing || p.seq > existing.seq || gainedActivity) {
         this.knownPeers.set(p.peerId, p);
+        this.observePeerJoinNumber(p);
         changed = true;
       }
       // Deterministic join-number collision self-heal: if two concurrent joiners picked the same `#NN`,
-      // the lexicographically larger peerId bumps itself to `maxKnown + 1` and re-gossips so `#NN` stays unique.
+      // the lexicographically larger peerId bumps itself to `highestJoinNumber + 1` and re-gossips so `#NN` stays unique & monotonic.
       if (
         typeof p.joinNumber === "number" &&
         typeof selfPeer.joinNumber === "number" &&
         p.joinNumber === selfPeer.joinNumber &&
         p.peerId < selfPeer.peerId
       ) {
-        let maxNum: number = p.joinNumber;
-        for (const kp of this.knownPeers.values()) {
-          if (typeof kp.joinNumber === "number" && kp.joinNumber > maxNum) maxNum = kp.joinNumber;
-        }
-        const bumped: number = maxNum + 1;
+        const bumped: number = Math.max(p.joinNumber, this.computeCurrentHighestJoinNumber()) + 1;
+        this.observeJoinNumber(bumped);
         const baseName: string = selfPeer.displayName.replace(/^#\d+\s+/, "").trim() || selfPeer.peerId;
         const updatedSelf: PeerInfo = {
           ...selfPeer,
@@ -3170,15 +3273,18 @@ export class P2PRoomNode extends EventEmitter {
       if (!this.roomId) return;
       // Privacy boundary: ONLY share live `activity` with verified same-machine & paired-machine peers;
       // unpaired external guests receive stripped peer lists without activity details!
+      const highWater = this.computeCurrentHighestJoinNumber();
       const trustedFrame: P2PFrame = {
         type: "peer_list",
         roomId: this.roomId,
         peers: this.listLivePeersForGossip(true),
+        ...(highWater >= 1 ? { highestJoinNumber: highWater } : {}),
       };
       const externalFrame: P2PFrame = {
         type: "peer_list",
         roomId: this.roomId,
         peers: this.listLivePeersForGossip(false),
+        ...(highWater >= 1 ? { highestJoinNumber: highWater } : {}),
       };
       for (const [peerId, link] of this.links) {
         link.send(this.isPeerActivityVisibleTo(peerId) ? trustedFrame : externalFrame);
@@ -3203,6 +3309,11 @@ export class P2PRoomNode extends EventEmitter {
     }
     if (frame.type === "peer_list") {
       if (frame.roomId === this.roomId && Array.isArray(frame.peers)) {
+        const prevHigh = this.highestJoinNumber;
+        this.observeJoinNumber(frame.highestJoinNumber);
+        if (this.highestJoinNumber > prevHigh) {
+          this.persistSnapshotNow();
+        }
         this.mergePeers(frame.peers, fromPeerId);
       }
       return;
@@ -3945,14 +4056,17 @@ export class P2PRoomNode extends EventEmitter {
     if (isTargetLocal) {
       const isOnlineLinked = this.links.has(targetPeerId);
       const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
-      // Guard: refuse to kick a local session whose interactive window is currently OPEN unless explicit human `--force` is passed!
-      // A peer is considered to have an open window when:
-      //  - caller (gateway) explicitly reports `targetWindowOpen === true`, OR
-      //  - `targetWindowOpen` is undefined AND target is actively connected (`links.has`) AND `targetPeer.windowOpen !== false`.
+      // Guard: refuse to kick a local session whose OWN connection is alive and whose interactive window is OPEN
+      // unless explicit human `--force` is passed.
+      // CRITICAL: A peer whose own connection is NOT live (`!isOnlineLinked` or `isOfflineOrReconnecting`) is
+      // ALWAYS stale/evictable even if the caller (gateway) sees the parent window process still alive for another
+      // connection in the same window!
       const targetWindowOpen =
-        opts.targetWindowOpen !== undefined
-          ? opts.targetWindowOpen
-          : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+        !isOnlineLinked || isOfflineOrReconnecting
+          ? false
+          : opts.targetWindowOpen !== undefined
+            ? opts.targetWindowOpen
+            : targetPeer?.windowOpen !== false;
       if (targetWindowOpen && !opts.force) {
         return {
           ok: false,
@@ -4125,6 +4239,11 @@ export class P2PRoomNode extends EventEmitter {
     this.offlinePeers.delete(peerId);
     this.offlinePeerSince.delete(peerId);
     this.offlineOutboxByPeer.delete(peerId);
+    // Suppress stale peer_list gossip resurrection right after a peer is kicked
+    // (window_closed peers can legitimately resume with the same peerId immediately!).
+    if (leaveReason === "kicked") {
+      this.meshDialBackoffUntil.set(peerId, Date.now() + 5_000);
+    }
     this.policy.revokeTrust(peerId);
     if (peer && this.roomId) {
       recordRoomLeave(
@@ -4314,6 +4433,7 @@ export class P2PRoomNode extends EventEmitter {
           loopbackUrl: localUrl,
           ownerPid: process.pid,
           agentType: this.opts.agentType,
+          ...(this.opts.snapshotKey ? { sessionKey: this.opts.snapshotKey } : {}),
           ...(this.roomKey ? { roomKey: this.roomKey } : {}),
         },
         { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false },
@@ -4576,7 +4696,12 @@ function sanitizePeerInfo(raw: unknown): PeerInfo | null {
   if (!peerId) return null;
   const displayName = sanitizeInline(r.displayName ?? peerId, 60) || peerId;
   const agentType =
-    r.agentType === "claude" || r.agentType === "codex" || r.agentType === "agy" || r.agentType === "cli"
+    r.agentType === "claude" ||
+    r.agentType === "codex" ||
+    r.agentType === "agy" ||
+    r.agentType === "tcoder" ||
+    r.agentType === "tdesk" ||
+    r.agentType === "cli"
       ? r.agentType
       : "cli";
   const endpoints = Array.isArray(r.endpoints)

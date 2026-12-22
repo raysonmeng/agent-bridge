@@ -81,19 +81,20 @@ export function detectAgySurface(env = process.env): "cli" | "gui" {
   return "gui";
 }
 
-function resolveSessionContext(
+export function resolveSessionContext(
   explicitSession?: string,
-  opts: { grantChannel?: boolean } = {},
+  opts: { grantChannel?: boolean; explicitAgentType?: string; env?: NodeJS.ProcessEnv } = {},
 ): {
   sessionKey: string;
-  agentType: "agy" | "codex" | "cli";
+  agentType: "agy" | "codex" | "tcoder" | "tdesk" | "cli";
   agyContext?: AgyDeliveryRegistration;
   codexQueueContext?: CodexQueueRegistration;
 } {
-  if (isAgySession()) {
-    const cid = process.env.ANTIGRAVITY_CONVERSATION_ID!;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN!;
-    const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS!;
+  const env = opts.env ?? process.env;
+  if (isAgySession(env)) {
+    const cid = env.ANTIGRAVITY_CONVERSATION_ID!;
+    const csrf = env.ANTIGRAVITY_CSRF_TOKEN!;
+    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS!;
     const ownKey = `agy:${cid}`;
     // Security: inside an Antigravity session, block any attempt to target another agy session
     // via `--session` (and forbid `--session` altogether on the human grant channel).
@@ -114,8 +115,8 @@ function resolveSessionContext(
           conversationId: cid,
           lsAddress,
           csrfToken: csrf,
-          pathEnv: process.env.PATH,
-          surface: detectAgySurface(process.env),
+          pathEnv: env.PATH,
+          surface: detectAgySurface(env),
         },
       };
     }
@@ -125,7 +126,7 @@ function resolveSessionContext(
   // both share `~/.codex/queue_1.sqlite` and wake automatically via `codex queue`!
   // T-Desk (`TDESK_*`) remains strictly excluded.
   if (!explicitSession) {
-    const codexQueue = detectEligibleCodexQueueThread(process.env);
+    const codexQueue = detectEligibleCodexQueueThread(env);
     if (codexQueue) {
       return {
         sessionKey: `${codexQueue.desktop ? "codex-desktop" : "codex-queue"}:${codexQueue.threadId}`,
@@ -133,20 +134,20 @@ function resolveSessionContext(
         codexQueueContext: {
           threadId: codexQueue.threadId,
           codexBin: codexQueue.codexBin,
-          pathEnv: process.env.PATH,
+          pathEnv: env.PATH,
           desktop: codexQueue.desktop,
         },
       };
     }
     // Even if Desktop/private Codex doesn't qualify for `codex queue`, isolate its sessionKey
     // by `CODEX_THREAD_ID` so two windows in the same cwd never collide on `cli:<cwd>`.
-    const rawCodexTid = process.env.CODEX_THREAD_ID?.trim();
+    const rawCodexTid = env.CODEX_THREAD_ID?.trim();
     if (rawCodexTid && /^[0-9a-f-]{16,64}$/i.test(rawCodexTid)) {
       return { sessionKey: `codex-cli:${rawCodexTid}`, agentType: "cli" };
     }
     // Guard: refuse mutating `cli:<cwd>` from inside Claude Code's Bash tool when this window
     // already owns an MCP bridge (`bridge-server.js`) — prevents cross-session/cross-room corruption!
-    if (findAncestorClaudeBridge() || process.env.CLAUDECODE === "1" || process.env.CLAUDE_CODE_ENTRYPOINT) {
+    if (findAncestorClaudeBridge() || env.CLAUDECODE === "1" || env.CLAUDE_CODE_ENTRYPOINT) {
       throw new Error(
         "当前处于 Claude Code 会话内，禁止通过 Bash 调 `abg p2p` / `abg p2p-grant`（那会误改同目录下其他 `cli:<cwd>` 会话！）。请直接使用 MCP 工具（abg_room_*），或让用户在聊天框输入 `/abg mode full-trust` / `/abg 全信任` 即时生效。",
       );
@@ -154,6 +155,13 @@ function resolveSessionContext(
   }
 
   const key = explicitSession?.trim() || `cli:${process.cwd()}`;
+  const rawAgentOverride = (opts.explicitAgentType ?? env.AGENTBRIDGE_AGENT_TYPE ?? "").trim().toLowerCase();
+  if (rawAgentOverride === "tcoder" || key.startsWith("tcoder:")) {
+    return { sessionKey: key, agentType: "tcoder" };
+  }
+  if (rawAgentOverride === "tdesk" || key.startsWith("tdesk:")) {
+    return { sessionKey: key, agentType: "tdesk" };
+  }
   return { sessionKey: key, agentType: "cli" };
 }
 
@@ -182,7 +190,7 @@ async function sendGatewayControl(
   gateway: GatewayRecord,
   ctx: {
     sessionKey: string;
-    agentType: "agy" | "codex" | "cli";
+    agentType: "agy" | "codex" | "tcoder" | "tdesk" | "cli";
     agyContext?: AgyDeliveryRegistration;
     codexQueueContext?: CodexQueueRegistration;
   },
@@ -329,29 +337,35 @@ async function readKeyFromStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf-8").replace(/\r?\n$/, "");
 }
 
-function stripSessionFlag(args: string[]): { sessionFlag?: string; jsonOutput: boolean; rest: string[] } {
+function stripSessionFlag(args: string[]): { sessionFlag?: string; agentTypeFlag?: string; jsonOutput: boolean; rest: string[] } {
   const rest: string[] = [];
   let sessionFlag: string | undefined;
+  let agentTypeFlag: string | undefined;
   let jsonOutput = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--session") sessionFlag = args[++i];
     else if (a.startsWith("--session=")) sessionFlag = a.slice("--session=".length);
+    else if (a === "--agent-type") agentTypeFlag = args[++i];
+    else if (a.startsWith("--agent-type=")) agentTypeFlag = a.slice("--agent-type=".length);
     else if (a === "--json") jsonOutput = true;
     else rest.push(a);
   }
-  return { sessionFlag, jsonOutput, rest };
+  return { sessionFlag, agentTypeFlag, jsonOutput, rest };
 }
 
 async function dispatchControl(
   _pairFlag: string | undefined,
   sessionFlag: string | undefined,
   action: P2PControlAction,
-  opts: { spawnIfMissing?: boolean; grantChannel?: boolean; timeoutMs?: number } = {},
+  opts: { spawnIfMissing?: boolean; grantChannel?: boolean; timeoutMs?: number; agentTypeFlag?: string } = {},
 ): Promise<P2PControlResponse> {
   let ctx: ReturnType<typeof resolveSessionContext>;
   try {
-    ctx = resolveSessionContext(sessionFlag, { grantChannel: opts.grantChannel });
+    ctx = resolveSessionContext(sessionFlag, {
+      grantChannel: opts.grantChannel,
+      explicitAgentType: opts.agentTypeFlag,
+    });
   } catch (err: any) {
     return { ok: false, error: err?.message ?? String(err) };
   }
@@ -445,6 +459,7 @@ async function executeJoinSubcommand(params: {
   args: string[];
   pairFlag?: string;
   sessionFlag?: string;
+  agentTypeFlag?: string;
   jsonOutput: boolean;
   grantChannel: boolean;
 }): Promise<void> {
@@ -482,7 +497,9 @@ async function executeJoinSubcommand(params: {
     return;
   }
 
-  const resolvedForName = !parsed.name ? resolveSessionContext(params.sessionFlag) : null;
+  const resolvedForName = !parsed.name
+    ? resolveSessionContext(params.sessionFlag, { explicitAgentType: params.agentTypeFlag })
+    : null;
   const autoName =
     parsed.name ||
     (resolvedForName
@@ -513,7 +530,7 @@ async function executeJoinSubcommand(params: {
         ...(parsed.initialPolicy ? { initialPolicy: parsed.initialPolicy } : {}),
       },
     },
-    { spawnIfMissing: true, grantChannel: params.grantChannel },
+    { spawnIfMissing: true, grantChannel: params.grantChannel, agentTypeFlag: params.agentTypeFlag },
   );
   if (params.jsonOutput) {
     console.log(JSON.stringify(resp));
@@ -534,7 +551,7 @@ async function executeJoinSubcommand(params: {
         ? "已通过本机唯一房间名自动发现并加入"
         : "已加入房间";
   console.log(`✅ ${how}：「${r.roomId}」`);
-  console.log(`本会话：${r.displayName} (${r.peerId})${r.role ? ` · 职责：${r.role}` : ""}`);
+  console.log(`本会话：${r.displayName} (${r.peerId})${r.joinTag ? ` · 编号：${r.joinTag}` : ""}${r.role ? ` · 职责：${r.role}` : ""}`);
   if (r.uiUrl) {
     console.log(`🗺️ 本机大屏：${r.uiUrl}`);
   }
@@ -589,7 +606,7 @@ async function executeJoinSubcommand(params: {
 
 export async function runP2P(rawArgs: string[]): Promise<void> {
   const pairFlag = undefined;
-  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
+  const { sessionFlag, agentTypeFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
   const sub = rest[0];
 
   if (!sub || sub === "--help" || sub === "-h") {
@@ -636,7 +653,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
         return;
       }
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" }, { agentTypeFlag });
     const data = resp.ok && resp.data ? (resp.data as RoomStatusSnapshot) : null;
     roomId = data?.active && data.roomId ? data.roomId : null;
     peerId = data?.active && data.peerId ? data.peerId : null;
@@ -653,6 +670,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       args: rest.slice(1),
       pairFlag,
       sessionFlag,
+      agentTypeFlag,
       jsonOutput,
       grantChannel: false,
     });
@@ -769,7 +787,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "invite") {
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "invite" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "invite" }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -785,7 +803,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "who" || sub === "status") {
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -837,7 +855,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       return;
     }
 
-    const resp = await dispatchControl(pairFlag, sessionFlag, action);
+    const resp = await dispatchControl(pairFlag, sessionFlag, action, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -908,7 +926,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       pairFlag,
       sessionFlag,
       { action: "wait", timeoutSec, sinceMessageId },
-      { timeoutMs: (timeoutSec + 5) * 1000 },
+      { timeoutMs: (timeoutSec + 5) * 1000, agentTypeFlag },
     );
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
@@ -953,7 +971,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     }
     let ctx: ReturnType<typeof resolveSessionContext>;
     try {
-      ctx = resolveSessionContext(sessionFlag);
+      ctx = resolveSessionContext(sessionFlag, { explicitAgentType: agentTypeFlag });
     } catch (err: any) {
       console.error(`❌ ${err?.message ?? String(err)}`);
       process.exitCode = 1;
@@ -1052,7 +1070,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       mentions: mentions.length > 0 ? mentions : undefined,
       all,
       dmTo,
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1074,7 +1092,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "mode_receive",
       receive: { mode: sub },
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1105,7 +1123,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "mode_receive",
       receive: { mode: "wake", wakeScope },
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1126,7 +1144,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "mode_receive",
       receive: { mode: "leader", enabled },
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1152,7 +1170,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       action: "activity",
       state: isIdle ? "idle" : "busy",
       ...(isIdle ? {} : { summary: rawText }),
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1174,7 +1192,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
     const resp = await dispatchControl(pairFlag, sessionFlag, {
       action: "role",
       role: isClear ? null : rawText,
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1193,7 +1211,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   if (sub === "mode") {
     const target = rest[1]?.toLowerCase();
     if (!target || target === "status") {
-      const resp = await dispatchControl(pairFlag, sessionFlag, { action: "mode_read" });
+      const resp = await dispatchControl(pairFlag, sessionFlag, { action: "mode_read" }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -1216,7 +1234,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: "local-trust", ...(wakeScope ? { wakeScope } : {}) },
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -1246,7 +1264,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
           ...(peersArg.length > 0 ? { peers: peersArg } : {}),
           ...(wakeScope ? { wakeScope } : {}),
         },
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -1263,7 +1281,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: target },
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -1286,7 +1304,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       const resp = await dispatchControl(pairFlag, sessionFlag, {
         action: "mode_receive",
         receive: { mode: target, peerId },
-      });
+      }, { agentTypeFlag });
       if (jsonOutput) {
         console.log(JSON.stringify(resp));
         return;
@@ -1324,7 +1342,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       action: "kick",
       peerId,
       ...(reason ? { reason } : {}),
-    });
+    }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1346,7 +1364,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "unkick", peerId });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "unkick", peerId }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1381,7 +1399,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
       console.log(formatRoomHistoryText(hist.roomId, hist.records, hist.total));
       return;
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "history", limit });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "history", limit }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1405,7 +1423,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
   }
 
   if (sub === "leave") {
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "leave" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "leave" }, { agentTypeFlag });
     if (jsonOutput) {
       console.log(JSON.stringify(resp));
       if (!resp.ok) process.exitCode = 1;
@@ -1432,7 +1450,7 @@ export async function runP2P(rawArgs: string[]): Promise<void> {
  */
 export async function runP2PGrant(rawArgs: string[]): Promise<void> {
   const pairFlag = undefined;
-  const { sessionFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
+  const { sessionFlag, agentTypeFlag, jsonOutput, rest } = stripSessionFlag(rawArgs);
   const sub = rest[0];
 
   if (!sub || sub === "--help" || sub === "-h") {
@@ -1482,7 +1500,7 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
         return;
       }
     }
-    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" });
+    const resp = await dispatchControl(pairFlag, sessionFlag, { action: "status" }, { agentTypeFlag });
     const data = resp.ok && resp.data ? (resp.data as RoomStatusSnapshot) : null;
     roomId = data?.active && data.roomId ? data.roomId : null;
     peerId = data?.active && data.peerId ? data.peerId : null;
@@ -1499,6 +1517,7 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
       args: rest.slice(1),
       pairFlag,
       sessionFlag,
+      agentTypeFlag,
       jsonOutput,
       grantChannel: true,
     });
@@ -1584,7 +1603,7 @@ export async function runP2PGrant(rawArgs: string[]): Promise<void> {
     return;
   }
 
-  const resp = await dispatchControl(pairFlag, sessionFlag, action, { grantChannel: true });
+  const resp = await dispatchControl(pairFlag, sessionFlag, action, { grantChannel: true, agentTypeFlag });
   if (jsonOutput) {
     console.log(JSON.stringify(resp));
     if (!resp.ok) process.exitCode = 1;

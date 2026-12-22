@@ -13662,7 +13662,7 @@ function defaultDisplayName(agentType, customName) {
   try {
     user = userInfo().username;
   } catch {}
-  const tag = agentType === "claude" ? "Claude" : agentType === "codex" ? "Codex" : agentType === "agy" ? "Antigravity" : "ABG";
+  const tag = agentType === "claude" ? "Claude" : agentType === "codex" ? "Codex" : agentType === "agy" ? "Antigravity" : agentType === "tcoder" ? "T-Coder" : agentType === "tdesk" ? "T-Desk" : "ABG";
   return user ? `${user}/${tag}` : tag;
 }
 function sanitizeInline(value, maxLen = 200) {
@@ -15041,11 +15041,28 @@ function readHistoryFile(roomId, dir = defaultHistoryDir()) {
         version: 1,
         roomId: typeof raw.roomId === "string" && raw.roomId ? raw.roomId : roomId,
         updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+        ...typeof raw.highestJoinNumber === "number" && Number.isInteger(raw.highestJoinNumber) && raw.highestJoinNumber >= 1 ? { highestJoinNumber: raw.highestJoinNumber } : {},
         records: raw.records.filter((r) => Boolean(r && typeof r.peerId === "string" && r.peerId))
       };
     }
   } catch {}
   return { version: 1, roomId, updatedAt: 0, records: [] };
+}
+function extractJoinNumberFromRecord(r) {
+  if (typeof r.joinNumber === "number" && Number.isInteger(r.joinNumber) && r.joinNumber >= 1) {
+    return r.joinNumber;
+  }
+  const m = /^#0*(\d{1,4})\b/.exec(r.displayName || "");
+  return m ? Number.parseInt(m[1], 10) : 0;
+}
+function computeHistoryHighWater(data) {
+  let maxNum = typeof data.highestJoinNumber === "number" && Number.isInteger(data.highestJoinNumber) && data.highestJoinNumber >= 1 ? data.highestJoinNumber : 0;
+  for (const r of data.records) {
+    const n = extractJoinNumberFromRecord(r);
+    if (n > maxNum)
+      maxNum = n;
+  }
+  return maxNum;
 }
 function writeHistoryFile(data, dir = defaultHistoryDir()) {
   try {
@@ -15053,20 +15070,46 @@ function writeHistoryFile(data, dir = defaultHistoryDir()) {
     try {
       chmodSync3(dir, 448);
     } catch {}
+    const highestJoinNumber = computeHistoryHighWater(data);
     const trimmed = data.records.sort((a, b) => Math.max(b.leftAt ?? 0, b.lastJoinedAt) - Math.max(a.leftAt ?? 0, a.lastJoinedAt)).slice(0, MAX_HISTORY_RECORDS_PER_ROOM);
     const file = historyFilePath(data.roomId, dir);
-    atomicWriteJson(file, { version: 1, roomId: data.roomId, updatedAt: Date.now(), records: trimmed }, { mode: 384 });
+    atomicWriteJson(file, {
+      version: 1,
+      roomId: data.roomId,
+      updatedAt: Date.now(),
+      ...highestJoinNumber >= 1 ? { highestJoinNumber } : {},
+      records: trimmed
+    }, { mode: 384 });
   } catch {}
+}
+function getRoomHighestJoinNumber(roomId, dir = defaultHistoryDir()) {
+  if (!roomId)
+    return 0;
+  return computeHistoryHighWater(readHistoryFile(roomId, dir));
+}
+function resetRoomHighestJoinNumber(roomId, dir = defaultHistoryDir()) {
+  if (!roomId)
+    return;
+  const data = readHistoryFile(roomId, dir);
+  if (data.records.length === 0 && !data.highestJoinNumber)
+    return;
+  writeHistoryFile({ version: 1, roomId: data.roomId, updatedAt: Date.now(), highestJoinNumber: 0, records: [] }, dir);
 }
 function recordRoomJoin(params, dir = defaultHistoryDir()) {
   if (!params.roomId || !params.peerId)
     return;
   const now = params.now ?? Date.now();
   const data = readHistoryFile(params.roomId, dir);
+  const parsedNum = typeof params.joinNumber === "number" && Number.isInteger(params.joinNumber) && params.joinNumber >= 1 ? params.joinNumber : extractJoinNumberFromRecord({ displayName: params.displayName });
+  if (parsedNum > (data.highestJoinNumber ?? 0)) {
+    data.highestJoinNumber = parsedNum;
+  }
   const existing = data.records.find((r) => r.peerId === params.peerId);
   if (existing) {
     existing.displayName = params.displayName || existing.displayName;
     existing.agentType = params.agentType || existing.agentType;
+    if (parsedNum >= 1)
+      existing.joinNumber = parsedNum;
     if (params.sessionKey)
       existing.sessionKey = params.sessionKey;
     existing.lastJoinedAt = Math.max(existing.lastJoinedAt, now);
@@ -15078,6 +15121,7 @@ function recordRoomJoin(params, dir = defaultHistoryDir()) {
       peerId: params.peerId,
       displayName: params.displayName || params.peerId,
       agentType: params.agentType || "cli",
+      ...parsedNum >= 1 ? { joinNumber: parsedNum } : {},
       ...params.sessionKey ? { sessionKey: params.sessionKey } : {},
       firstJoinedAt: now,
       lastJoinedAt: now,
@@ -15433,7 +15477,7 @@ class ClaudeAdapter extends EventEmitter {
         ...notify && notify.length > 0 ? { notify } : {},
         ...args?.leader === true ? { leader: true } : {}
       });
-      const how = res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
+      const how = res.alreadyInRoom ? "\u5DF2\u5728\u5F53\u524D\u623F\u95F4\u5185\uFF08\u4FDD\u6301\u539F\u8282\u70B9\u8EAB\u4EFD\u3001\u7F16\u53F7\u4E0E\u72B6\u6001\u8FDE\u7EED\uFF0C\u672A\u9000\u623F\u91CD\u8FDB\uFF09" : res.created ? "\u5DF2\u521B\u5EFA\u5E76\u52A0\u5165\u623F\u95F4\uFF08\u7B49\u5F85\u4ED6\u4EBA\u63A5\u5165\uFF09" : res.discoveredLocal ? "\u5DF2\u901A\u8FC7\u672C\u673A\u552F\u4E00\u623F\u95F4\u540D\u81EA\u52A8\u53D1\u73B0\u5E76\u52A0\u5165" : "\u5DF2\u52A0\u5165\u623F\u95F4";
       const lanUrls = res.endpoints.filter((e) => !e.includes("127.0.0.1") && !e.includes("localhost"));
       const peerLines = res.peers && res.peers.length > 0 ? [
         `\u5728\u7EBF\u6210\u5458\uFF08${res.peers.length}\uFF09\uFF1A`,
@@ -15781,11 +15825,11 @@ function defineNumber(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 var BUILD_INFO = Object.freeze({
-  version: defineString("0.2.0-alpha.8", "0.0.0-source"),
-  commit: defineString("cb0039a", "source"),
+  version: defineString("0.2.0-alpha.9", "0.0.0-source"),
+  commit: defineString("c671bc7", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("ff68f19121f3", "source")
+  codeHash: defineString("cc30246c3caa", "source")
 });
 
 // src/p2p/p2p-room-node.ts
@@ -15844,7 +15888,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     key: typeof raw.key === "string" ? raw.key : null,
     peerId: raw.peerId,
     displayName: typeof raw.displayName === "string" && raw.displayName ? raw.displayName : raw.peerId,
-    agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli" ? raw.agentType : "cli",
+    agentType: raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "tcoder" || raw.agentType === "tdesk" || raw.agentType === "cli" ? raw.agentType : "cli",
     ...identity ? { identity } : {},
     ...peerPublicKeys ? { peerPublicKeys } : {},
     ...typeof raw.sessionToken === "string" && raw.sessionToken ? { sessionToken: raw.sessionToken } : {},
@@ -15859,6 +15903,7 @@ function parseSnapshotRaw(raw, expectedKey) {
     } : {},
     ...Array.isArray(raw.blockedPeers) ? { blockedPeers: raw.blockedPeers.filter((x) => typeof x === "string" && x.length > 0) } : {},
     ...typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1 ? { joinNumber: raw.joinNumber } : {},
+    ...typeof raw.highestJoinNumber === "number" && Number.isInteger(raw.highestJoinNumber) && raw.highestJoinNumber >= 1 ? { highestJoinNumber: raw.highestJoinNumber } : {},
     ...typeof raw.role === "string" && raw.role.trim().length > 0 ? { role: raw.role.trim().slice(0, 80) } : {},
     ...raw.lastActivity && typeof raw.lastActivity === "object" && (raw.lastActivity.state === "busy" || raw.lastActivity.state === "idle") ? {
       lastActivity: {
@@ -17061,6 +17106,12 @@ function resolveSessionDisplayName(params) {
   const seed = safeCid || safeTid || safeSid || `${params.agentType}:${params.desktop ? "gui" : "cli"}:${cwd}:${process.pid}`;
   return pickEnglishAgentName(seed, params.avoidNames);
 }
+function isClaudeBackgroundSubprocessCommand(cmd) {
+  const s = String(cmd ?? "").trim();
+  if (!s)
+    return false;
+  return /(?:^|\s)--bg-pty-host(?:\s|$)/i.test(s) || /\bbg-pty-host\b/i.test(s) || /\bdaemon\s+run\b/i.test(s) || /(?:^|\s)--inherit-permission-mode(?:\s|=|$)/i.test(s) || /(?:^|\s)--agent(?:\s+|=)\S+/i.test(s);
+}
 
 // src/p2p/gateway-client.ts
 import { spawn } from "child_process";
@@ -17657,6 +17708,7 @@ class P2PRoomNode extends EventEmitter2 {
   roomId = null;
   roomKey = null;
   locked = false;
+  highestJoinNumber = 0;
   selfPeer = null;
   identity = null;
   peerPublicKeys = new Map;
@@ -17768,8 +17820,21 @@ class P2PRoomNode extends EventEmitter2 {
           peerId: this.selfPeer.peerId,
           displayName: this.selfPeer.displayName,
           agentType: this.opts.agentType,
+          ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
           sessionKey: clean
         }, this.opts.historyDir);
+        if (this.externalProxyRegistered && this.server?.port) {
+          registerGatewayProxyRoute({
+            roomId: this.roomId,
+            peerId: this.selfPeer.peerId,
+            locked: this.locked,
+            loopbackUrl: `ws://127.0.0.1:${this.server.port}`,
+            ownerPid: process.pid,
+            agentType: this.opts.agentType,
+            sessionKey: clean,
+            ...this.roomKey ? { roomKey: this.roomKey } : {}
+          }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).catch(() => {});
+        }
       }
     }
   }
@@ -18123,6 +18188,37 @@ class P2PRoomNode extends EventEmitter2 {
       expiresAt: Date.now() + 8000
     };
   }
+  observeJoinNumber(n) {
+    if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 && n > this.highestJoinNumber) {
+      this.highestJoinNumber = n;
+    }
+  }
+  observePeerJoinNumber(peer) {
+    if (!peer)
+      return;
+    if (typeof peer.joinNumber === "number") {
+      this.observeJoinNumber(peer.joinNumber);
+      return;
+    }
+    const hm = /^#0*(\d{1,4})\b/.exec(peer.displayName || "");
+    if (hm)
+      this.observeJoinNumber(Number.parseInt(hm[1], 10));
+  }
+  computeCurrentHighestJoinNumber() {
+    let maxNum = this.highestJoinNumber;
+    for (const p of this.knownPeers.values()) {
+      if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
+        maxNum = p.joinNumber;
+      } else {
+        const hm = /^#0*(\d{1,4})\b/.exec(p.displayName || "");
+        if (hm)
+          maxNum = Math.max(maxNum, Number.parseInt(hm[1], 10));
+      }
+    }
+    if (maxNum > this.highestJoinNumber)
+      this.highestJoinNumber = maxNum;
+    return maxNum;
+  }
   enqueueOp(fn) {
     const run = this.opChain.then(fn, fn);
     this.opChain = run.then(() => {
@@ -18202,6 +18298,7 @@ class P2PRoomNode extends EventEmitter2 {
       ...Object.keys(offlineOutboxRecord).length > 0 ? { offlineOutboxByPeer: offlineOutboxRecord } : {},
       ...this.blockedPeers.size > 0 ? { blockedPeers: [...this.blockedPeers] } : {},
       ...typeof this.selfPeer.joinNumber === "number" ? { joinNumber: this.selfPeer.joinNumber } : {},
+      ...this.computeCurrentHighestJoinNumber() >= 1 ? { highestJoinNumber: this.computeCurrentHighestJoinNumber() } : {},
       ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
       ...this.selfPeer.activity ? { lastActivity: this.selfPeer.activity } : {},
       ...this.notifyTargets.length > 0 ? { notifyPeers: [...this.notifyTargets] } : {},
@@ -18285,6 +18382,7 @@ class P2PRoomNode extends EventEmitter2 {
         loopbackUrl: localUrl,
         ownerPid: process.pid,
         agentType: this.opts.agentType,
+        ...this.opts.snapshotKey ? { sessionKey: this.opts.snapshotKey } : {},
         ...params.roomKey || this.roomKey ? { roomKey: params.roomKey ?? this.roomKey } : {}
       }, { runtimeRoot: this.opts.gatewayRuntimeRoot });
       if (!reg.ok) {
@@ -18398,6 +18496,10 @@ class P2PRoomNode extends EventEmitter2 {
     this.roomId = snap.roomId;
     this.roomKey = snap.key;
     this.locked = snap.locked;
+    this.highestJoinNumber = 0;
+    this.observeJoinNumber(snap.highestJoinNumber);
+    this.observeJoinNumber(snap.joinNumber);
+    this.observeJoinNumber(getRoomHighestJoinNumber(snap.roomId, this.opts.historyDir));
     this.identity = snap.identity ?? generateIdentityKeypair();
     if (snap.sessionToken)
       this.sessionToken = snap.sessionToken;
@@ -18430,6 +18532,7 @@ class P2PRoomNode extends EventEmitter2 {
     for (const p of snap.knownPeers) {
       if (p.peerId !== snap.peerId) {
         this.knownPeers.set(p.peerId, p);
+        this.observePeerJoinNumber(p);
       }
     }
     this.seenMessages.clear();
@@ -18503,6 +18606,7 @@ class P2PRoomNode extends EventEmitter2 {
       peerId: snap.peerId,
       displayName: snap.displayName,
       agentType: this.opts.agentType,
+      ...typeof snap.joinNumber === "number" ? { joinNumber: snap.joinNumber } : {},
       sessionKey: this.opts.snapshotKey
     }, this.opts.historyDir);
     if (notifyReOnline && (this.links.size > 0 || this.notifyTargets.length > 0)) {
@@ -18513,10 +18617,12 @@ class P2PRoomNode extends EventEmitter2 {
     const inviteCommand = formatInviteCommand({ roomId: snap.roomId, endpoints, key: snap.key });
     this.emit("roomRestored", { roomId: snap.roomId, peerId: snap.peerId, locked: snap.locked });
     const policySnap = this.policy.snapshot();
+    const restoredJoinNumber = this.selfPeer?.joinNumber;
     return {
       roomId: snap.roomId,
       peerId: snap.peerId,
       displayName: snap.displayName,
+      ...typeof restoredJoinNumber === "number" ? { joinNumber: restoredJoinNumber, joinTag: formatJoinNumber(restoredJoinNumber) } : {},
       ...this.selfPeer?.role ? { role: this.selfPeer.role } : {},
       locked: snap.locked,
       key: snap.key,
@@ -18588,6 +18694,22 @@ class P2PRoomNode extends EventEmitter2 {
         };
         this.selfPeer = nextSelf;
         this.knownPeers.set(nextSelf.peerId, nextSelf);
+        const highWater = this.computeCurrentHighestJoinNumber();
+        const trustedFrame = {
+          type: "peer_list",
+          roomId,
+          peers: this.listLivePeersForGossip(true),
+          ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
+        };
+        const externalFrame = {
+          type: "peer_list",
+          roomId,
+          peers: this.listLivePeersForGossip(false),
+          ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
+        };
+        for (const [pid, link] of this.links) {
+          link.send(this.isPeerActivityVisibleTo(pid) ? trustedFrame : externalFrame);
+        }
         this.scheduleGossip();
       }
       this.lastControlActivityAt = Date.now();
@@ -18614,10 +18736,12 @@ class P2PRoomNode extends EventEmitter2 {
       this.drainPendingMeshDials();
       const policySnap = this.policy.snapshot();
       const uiUrl = this.resolveLocalUiUrl();
+      const keepJoinNumber = this.selfPeer.joinNumber;
       return {
         roomId,
         peerId: this.selfPeer.peerId,
         displayName: this.selfPeer.displayName,
+        ...typeof keepJoinNumber === "number" ? { joinNumber: keepJoinNumber, joinTag: formatJoinNumber(keepJoinNumber) } : {},
         ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
         locked: this.locked,
         key: this.roomKey,
@@ -18717,6 +18841,13 @@ class P2PRoomNode extends EventEmitter2 {
     this.roomId = roomId;
     this.roomKey = key;
     this.locked = locked;
+    this.highestJoinNumber = 0;
+    if (!joiningExisting) {
+      resetRoomHighestJoinNumber(roomId, this.opts.historyDir);
+      this.highestJoinNumber = 1;
+    } else {
+      this.observeJoinNumber(getRoomHighestJoinNumber(roomId, this.opts.historyDir));
+    }
     this.identity = generateIdentityKeypair();
     this.lastControlActivityAt = Date.now();
     this.peerPublicKeys.clear();
@@ -18753,20 +18884,10 @@ class P2PRoomNode extends EventEmitter2 {
         await this.leaveInternal({ explicit: true });
         throw err;
       }
-      let maxNum = 0;
-      for (const p of this.knownPeers.values()) {
-        if (p.peerId === peerId)
-          continue;
-        if (typeof p.joinNumber === "number" && p.joinNumber > maxNum) {
-          maxNum = p.joinNumber;
-        } else {
-          const hm = /^#0*(\d{1,4})\b/.exec(p.displayName);
-          if (hm)
-            maxNum = Math.max(maxNum, Number.parseInt(hm[1], 10));
-        }
-      }
+      const maxNum = this.computeCurrentHighestJoinNumber();
       const otherCount = Math.max(0, this.knownPeers.size - 1);
       const nextNum = Math.max(maxNum, otherCount) + 1;
+      this.observeJoinNumber(nextNum);
       let baseName = rawDisplayName.replace(/^#\d+\s+/, "").trim() || rawDisplayName;
       if (options.explicitName === false) {
         const takenNames = new Set;
@@ -18792,7 +18913,8 @@ class P2PRoomNode extends EventEmitter2 {
       const numFrame = {
         type: "peer_list",
         roomId,
-        peers: this.listLivePeersForGossip(false)
+        peers: this.listLivePeersForGossip(false),
+        highestJoinNumber: this.computeCurrentHighestJoinNumber()
       };
       for (const link of this.links.values()) {
         link.send(numFrame);
@@ -18802,6 +18924,7 @@ class P2PRoomNode extends EventEmitter2 {
       this.registerLocalIndex(loopbackUrl);
     }
     const displayName = this.selfPeer.displayName;
+    const assignedJoinNumber = this.selfPeer.joinNumber;
     this.startHeartbeat();
     this.persistSnapshotNow({ throwOnError: Boolean(options.initialPolicy) });
     recordRoomJoin({
@@ -18809,6 +18932,7 @@ class P2PRoomNode extends EventEmitter2 {
       peerId,
       displayName,
       agentType: this.opts.agentType,
+      ...typeof assignedJoinNumber === "number" ? { joinNumber: assignedJoinNumber } : {},
       sessionKey: this.opts.snapshotKey
     }, this.opts.historyDir);
     if (joiningExisting && (this.links.size > 0 || this.notifyTargets.length > 0)) {
@@ -18824,6 +18948,7 @@ class P2PRoomNode extends EventEmitter2 {
       roomId,
       peerId,
       displayName,
+      ...typeof assignedJoinNumber === "number" ? { joinNumber: assignedJoinNumber, joinTag: formatJoinNumber(assignedJoinNumber) } : {},
       ...this.selfPeer.role ? { role: this.selfPeer.role } : {},
       locked,
       key,
@@ -19344,7 +19469,8 @@ class P2PRoomNode extends EventEmitter2 {
       this.sendInboundSession(sess, {
         type: "welcome",
         roomId: this.roomId,
-        peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId))
+        peers: this.listLivePeersForGossip(this.isPeerActivityVisibleTo(peer.peerId)),
+        highestJoinNumber: this.computeCurrentHighestJoinNumber()
       });
       this.flushPeerOfflineOutbox(peer.peerId, link);
       this.flushPendingCheckInForPeer(peer, link);
@@ -19680,6 +19806,7 @@ class P2PRoomNode extends EventEmitter2 {
           if (!admitted) {
             socket.close(CLOSE_CODE_DUPLICATE_CONN, "duplicate_conn");
           } else {
+            this.observeJoinNumber(frame.highestJoinNumber);
             this.mergePeers(frame.peers, remotePeer.peerId);
             this.flushPeerOfflineOutbox(remotePeer.peerId, link);
             this.flushPendingCheckInForPeer(remotePeer, link);
@@ -19731,13 +19858,16 @@ class P2PRoomNode extends EventEmitter2 {
     }
     this.links.set(peer.peerId, link);
     this.knownPeers.set(peer.peerId, peer);
+    this.meshDialBackoffUntil.delete(peer.peerId);
+    this.observePeerJoinNumber(peer);
     this.handshakedDisplayNames.set(peer.peerId, peer.displayName);
     if (this.roomId) {
       recordRoomJoin({
         roomId: this.roomId,
         peerId: peer.peerId,
         displayName: peer.displayName,
-        agentType: peer.agentType
+        agentType: peer.agentType,
+        ...typeof peer.joinNumber === "number" ? { joinNumber: peer.joinNumber } : {}
       }, this.opts.historyDir);
     }
     if (!wasKnown && !wasReconnecting && !wasOffline) {
@@ -19811,15 +19941,12 @@ class P2PRoomNode extends EventEmitter2 {
       const gainedActivity = Boolean(existing && p.seq === existing.seq && p.activity && !existing.activity);
       if (!existing || p.seq > existing.seq || gainedActivity) {
         this.knownPeers.set(p.peerId, p);
+        this.observePeerJoinNumber(p);
         changed = true;
       }
       if (typeof p.joinNumber === "number" && typeof selfPeer.joinNumber === "number" && p.joinNumber === selfPeer.joinNumber && p.peerId < selfPeer.peerId) {
-        let maxNum = p.joinNumber;
-        for (const kp of this.knownPeers.values()) {
-          if (typeof kp.joinNumber === "number" && kp.joinNumber > maxNum)
-            maxNum = kp.joinNumber;
-        }
-        const bumped = maxNum + 1;
+        const bumped = Math.max(p.joinNumber, this.computeCurrentHighestJoinNumber()) + 1;
+        this.observeJoinNumber(bumped);
         const baseName = selfPeer.displayName.replace(/^#\d+\s+/, "").trim() || selfPeer.peerId;
         const updatedSelf = {
           ...selfPeer,
@@ -19921,15 +20048,18 @@ class P2PRoomNode extends EventEmitter2 {
       this.gossipTimer = null;
       if (!this.roomId)
         return;
+      const highWater = this.computeCurrentHighestJoinNumber();
       const trustedFrame = {
         type: "peer_list",
         roomId: this.roomId,
-        peers: this.listLivePeersForGossip(true)
+        peers: this.listLivePeersForGossip(true),
+        ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
       };
       const externalFrame = {
         type: "peer_list",
         roomId: this.roomId,
-        peers: this.listLivePeersForGossip(false)
+        peers: this.listLivePeersForGossip(false),
+        ...highWater >= 1 ? { highestJoinNumber: highWater } : {}
       };
       for (const [peerId, link] of this.links) {
         link.send(this.isPeerActivityVisibleTo(peerId) ? trustedFrame : externalFrame);
@@ -19951,6 +20081,11 @@ class P2PRoomNode extends EventEmitter2 {
     }
     if (frame.type === "peer_list") {
       if (frame.roomId === this.roomId && Array.isArray(frame.peers)) {
+        const prevHigh = this.highestJoinNumber;
+        this.observeJoinNumber(frame.highestJoinNumber);
+        if (this.highestJoinNumber > prevHigh) {
+          this.persistSnapshotNow();
+        }
         this.mergePeers(frame.peers, fromPeerId);
       }
       return;
@@ -20505,7 +20640,7 @@ class P2PRoomNode extends EventEmitter2 {
     if (isTargetLocal) {
       const isOnlineLinked = this.links.has(targetPeerId);
       const isOfflineOrReconnecting = this.offlinePeers.has(targetPeerId) || this.reconnecting.has(targetPeerId);
-      const targetWindowOpen = opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : isOnlineLinked && !isOfflineOrReconnecting && targetPeer?.windowOpen !== false;
+      const targetWindowOpen = !isOnlineLinked || isOfflineOrReconnecting ? false : opts.targetWindowOpen !== undefined ? opts.targetWindowOpen : targetPeer?.windowOpen !== false;
       if (targetWindowOpen && !opts.force) {
         return {
           ok: false,
@@ -20654,6 +20789,9 @@ class P2PRoomNode extends EventEmitter2 {
     this.offlinePeers.delete(peerId);
     this.offlinePeerSince.delete(peerId);
     this.offlineOutboxByPeer.delete(peerId);
+    if (leaveReason === "kicked") {
+      this.meshDialBackoffUntil.set(peerId, Date.now() + 5000);
+    }
     this.policy.revokeTrust(peerId);
     if (peer && this.roomId) {
       recordRoomLeave({
@@ -20812,6 +20950,7 @@ class P2PRoomNode extends EventEmitter2 {
         loopbackUrl: localUrl,
         ownerPid: process.pid,
         agentType: this.opts.agentType,
+        ...this.opts.snapshotKey ? { sessionKey: this.opts.snapshotKey } : {},
         ...this.roomKey ? { roomKey: this.roomKey } : {}
       }, { runtimeRoot: this.opts.gatewayRuntimeRoot, autoStart: false }).then((res) => {
         if (res.ok && this.selfPeer && this.roomEpoch === epoch) {
@@ -21042,7 +21181,7 @@ function sanitizePeerInfo(raw) {
   if (!peerId)
     return null;
   const displayName = sanitizeInline(r.displayName ?? peerId, 60) || peerId;
-  const agentType = r.agentType === "claude" || r.agentType === "codex" || r.agentType === "agy" || r.agentType === "cli" ? r.agentType : "cli";
+  const agentType = r.agentType === "claude" || r.agentType === "codex" || r.agentType === "agy" || r.agentType === "tcoder" || r.agentType === "tdesk" || r.agentType === "cli" ? r.agentType : "cli";
   const endpoints = Array.isArray(r.endpoints) ? parsePeerUrls(r.endpoints.filter((e) => typeof e === "string")).slice(0, 8) : [];
   const seq = typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 1;
   const identityPubKey = typeof r.identityPubKey === "string" && r.identityPubKey.length > 0 && r.identityPubKey.length <= 256 ? r.identityPubKey : undefined;
@@ -21117,13 +21256,22 @@ function detectClaudeHostInfo() {
   let usedUnapprovedChannelsFlag = false;
   let hostClaudePid = null;
   let resumedSessionId = null;
+  let isBackgroundSubprocess = false;
+  let hostCommand = "";
   const managedAllowed = isAgentBridgeChannelManagedAllowed();
   if (process.platform === "win32") {
-    return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
+    return {
+      hasNativeChannel,
+      usedUnapprovedChannelsFlag,
+      hostClaudePid,
+      resumedSessionId,
+      isBackgroundSubprocess,
+      hostCommand
+    };
   }
   try {
     let pid = process.ppid;
-    for (let depth = 0;depth < 5 && pid > 1; depth++) {
+    for (let depth = 0;depth < 6 && pid > 1; depth++) {
       const out = execFileSync2("ps", ["-o", "ppid=,comm=,command=", "-p", String(pid)], {
         encoding: "utf-8",
         timeout: 800,
@@ -21137,8 +21285,12 @@ function detectClaudeHostInfo() {
       const nextPpid = Number.parseInt(m[1], 10);
       const comm = m[2].toLowerCase();
       const fullCmd = m[3];
-      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\s|$)/.test(fullCmd))) {
+      if (isClaudeBackgroundSubprocessCommand(fullCmd)) {
+        isBackgroundSubprocess = true;
+      }
+      if (hostClaudePid === null && (comm.endsWith("claude") || /(?:^|\/|\s)claude(?:\.exe)?(?:\s|$)/i.test(fullCmd))) {
         hostClaudePid = pid;
+        hostCommand = fullCmd;
       }
       if (fullCmd.includes("--dangerously-load-development-channels")) {
         hasNativeChannel = true;
@@ -21159,12 +21311,20 @@ function detectClaudeHostInfo() {
       pid = nextPpid;
     }
   } catch {}
-  return { hasNativeChannel, usedUnapprovedChannelsFlag, hostClaudePid, resumedSessionId };
+  return {
+    hasNativeChannel,
+    usedUnapprovedChannelsFlag,
+    hostClaudePid,
+    resumedSessionId,
+    isBackgroundSubprocess,
+    hostCommand
+  };
 }
 var claudeHostInfo = detectClaudeHostInfo();
 var claudeHasNativeChannel = claudeHostInfo.hasNativeChannel;
 var claudeUsedUnapprovedChannels = claudeHostInfo.usedUnapprovedChannelsFlag && !claudeHasNativeChannel;
 var hostClaudePid = claudeHostInfo.hostClaudePid;
+var isClaudeBackgroundSubprocess = claudeHostInfo.isBackgroundSubprocess;
 var boundClaudeSessionId = process.env.AGENTBRIDGE_CLAUDE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || claudeHostInfo.resumedSessionId || "";
 var claudeSnapshotKey = boundClaudeSessionId ? `claude:${boundClaudeSessionId}` : undefined;
 var claudeRestoreAttemptedForKey = "";
@@ -21212,7 +21372,7 @@ if (boundClaudeSessionId) {
   initialRestorePromise = bindAndRestoreClaudeSession(boundClaudeSessionId);
 }
 var autoJoinRoom = process.env.AGENTBRIDGE_AUTO_JOIN_ROOM?.trim() || "";
-if (autoJoinRoom) {
+if (autoJoinRoom && !isClaudeBackgroundSubprocess) {
   const autoJoinName = process.env.AGENTBRIDGE_AUTO_JOIN_NAME?.trim() || process.env.AGENTBRIDGE_CLAUDE_NAME?.trim() || resolveSessionDisplayName({ agentType: "claude", cwd: process.cwd() });
   const autoJoinNotify = (process.env.AGENTBRIDGE_AUTO_JOIN_NOTIFY ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const autoJoinLeader = process.env.AGENTBRIDGE_AUTO_JOIN_LEADER === "1";
@@ -21236,6 +21396,8 @@ if (autoJoinRoom) {
       log(`[P2P] Auto-join room "${autoJoinRoom}" failed: ${String(err)}`);
     }
   })();
+} else if (autoJoinRoom && isClaudeBackgroundSubprocess) {
+  log(`[P2P] Skipping AGENTBRIDGE_AUTO_JOIN_ROOM="${autoJoinRoom}" in background Claude subprocess (hostPid=${hostClaudePid ?? "?"})`);
 }
 function applyPendingHumanModeGrant() {
   const grant = consumeHumanModeGrant(process.cwd(), undefined, {
@@ -21564,8 +21726,17 @@ ${pull.items.map((item) => formatInboxItemLine(item, s.peerId)).join(`
       res.inviteCommand,
       `\u672C\u673A\u5176\u4ED6\u4F1A\u8BDD\u514D\u5BC6\u76F4\u5165\uFF1A/abg join ${res.roomId}`
     ];
-    return { ok: true, text: lines.join(`
-`) };
+    return {
+      ok: true,
+      text: lines.join(`
+`),
+      roomId: res.roomId,
+      peerId: res.peerId,
+      displayName: res.displayName,
+      ...typeof res.joinNumber === "number" ? { joinNumber: res.joinNumber } : {},
+      ...res.joinTag ? { joinTag: res.joinTag } : {},
+      ...res.uiUrl ? { uiUrl: res.uiUrl } : {}
+    };
   }
   if (action === "kick") {
     const peerId = typeof body.peerId === "string" ? body.peerId.trim() : "";

@@ -35,6 +35,8 @@ export interface P2PRoomSnapshot {
   blockedPeers?: string[];
   /** Optional sequential 1-based join number in this room (`#01`, `#02`, ...). */
   joinNumber?: number;
+  /** Highest monotonic join number ever issued in this room (preserved across gateway/process restarts so departed numbers are never reused). */
+  highestJoinNumber?: number;
   /** Optional static role/responsibility label for this session in the room. */
   role?: string;
   /** Last known live activity (persisted so `--resume` / gateway restarts keep `🟢空闲·上次: ...` visible). */
@@ -143,7 +145,12 @@ function parseSnapshotRaw(
     peerId: raw.peerId,
     displayName: typeof raw.displayName === "string" && raw.displayName ? raw.displayName : raw.peerId,
     agentType:
-      raw.agentType === "claude" || raw.agentType === "codex" || raw.agentType === "agy" || raw.agentType === "cli"
+      raw.agentType === "claude" ||
+      raw.agentType === "codex" ||
+      raw.agentType === "agy" ||
+      raw.agentType === "tcoder" ||
+      raw.agentType === "tdesk" ||
+      raw.agentType === "cli"
         ? raw.agentType
         : "cli",
     ...(identity ? { identity } : {}),
@@ -177,6 +184,9 @@ function parseSnapshotRaw(
       : {}),
     ...(typeof raw.joinNumber === "number" && Number.isInteger(raw.joinNumber) && raw.joinNumber >= 1
       ? { joinNumber: raw.joinNumber }
+      : {}),
+    ...(typeof raw.highestJoinNumber === "number" && Number.isInteger(raw.highestJoinNumber) && raw.highestJoinNumber >= 1
+      ? { highestJoinNumber: raw.highestJoinNumber }
       : {}),
     ...(typeof raw.role === "string" && raw.role.trim().length > 0
       ? { role: raw.role.trim().slice(0, 80) }
