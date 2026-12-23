@@ -189,7 +189,7 @@ function parsePositiveIntEnv(name, fallback, log = () => {}, env = process.env) 
 var require_package = __commonJS(function(exports, module) {
   module.exports = {
     name: "@raysonmeng/agentbridge",
-    version: "0.2.0-alpha.9",
+    version: "0.2.0-alpha.10",
     description: "Session-scoped P2P multi-agent collaboration rooms (single port 18765, zero central server) for Claude Code, Codex, and Antigravity",
     type: "module",
     packageManager: "bun@1.4.3",
@@ -3824,11 +3824,11 @@ function formatBuildInfo(build) {
 var CODE_HASH_SENTINEL = "source", BUILD_INFO;
 var init_build_info = __esm(() => {
   BUILD_INFO = Object.freeze({
-    version: defineString("0.2.0-alpha.9", "0.0.0-source"),
-    commit: defineString("c671bc7", "source"),
+    version: defineString("0.2.0-alpha.10", "0.0.0-source"),
+    commit: defineString("1cfd648", "source"),
     bundle: defineBundle("dist"),
     contractVersion: defineNumber(1, CONTRACT_VERSION),
-    codeHash: defineString("cc30246c3caa", "source")
+    codeHash: defineString("0b023cc29098", "source")
   });
 });
 
@@ -11328,6 +11328,493 @@ var init_ui_state = __esm(() => {
   init_protocol();
 });
 
+// src/p2p/session-output.ts
+import {
+  closeSync as closeSync6,
+  existsSync as existsSync20,
+  lstatSync,
+  openSync as openSync7,
+  readdirSync as readdirSync8,
+  readSync as readSync2,
+  realpathSync,
+  statSync as statSync7
+} from "fs";
+import { homedir as homedir10 } from "os";
+import { join as join21, resolve as resolve3, sep } from "path";
+function redactOutputText(raw, maxChars = MAX_EVENT_TEXT_CHARS) {
+  let text = String(raw ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
+  let redacted = false;
+  const patterns = [
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    /\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi,
+    /("?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret[_-]?key)"?\s*[:=]\s*"?)([^"\s,}]{8,})/gi
+  ];
+  for (let i = 0;i < patterns.length; i++) {
+    const pat = patterns[i];
+    if (pat.test(text)) {
+      redacted = true;
+      text = text.replace(pat, (match, p1) => {
+        if (i === 2 && typeof p1 === "string")
+          return `${p1}[REDACTED]`;
+        if (i === 3 && typeof p1 === "string")
+          return `${p1}[REDACTED]`;
+        return "[REDACTED]";
+      });
+    }
+  }
+  if (text.length > maxChars) {
+    text = Array.from(text).slice(0, maxChars).join("") + "\u2026";
+  }
+  return { text, redacted };
+}
+function encodeOutputCursor(c) {
+  return Buffer.from(JSON.stringify(c), "utf-8").toString("base64url");
+}
+function decodeOutputCursor(raw) {
+  if (!raw || typeof raw !== "string" || raw.length > 256)
+    return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf-8"));
+    if (typeof parsed.inode === "number" && Number.isFinite(parsed.inode) && typeof parsed.offset === "number" && Number.isFinite(parsed.offset) && parsed.offset >= 0 && typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq >= 0) {
+      return { inode: Math.floor(parsed.inode), offset: Math.floor(parsed.offset), seq: Math.floor(parsed.seq) };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function validateSafeOutputPath(candidatePath, allowedRoots) {
+  if (!candidatePath || !existsSync20(candidatePath))
+    return null;
+  const lowerBase = candidatePath.toLowerCase();
+  if (lowerBase.includes("auth.json") || lowerBase.includes("auth.lock") || lowerBase.includes(".credentials") || lowerBase.endsWith("config.toml") || lowerBase.includes("oauth") || lowerBase.includes(`${sep}.ssh${sep}`)) {
+    return null;
+  }
+  try {
+    const lst = lstatSync(candidatePath);
+    if (lst.isSymbolicLink() || !lst.isFile())
+      return null;
+    const real = realpathSync(candidatePath);
+    for (const root of allowedRoots) {
+      if (!root || !existsSync20(root))
+        continue;
+      const realRoot = realpathSync(root);
+      const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+      if (real.startsWith(prefix)) {
+        return real;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function resolveCodexRolloutPath(threadId, codexHome = process.env.CODEX_HOME?.trim() || join21(homedir10(), ".codex")) {
+  if (!threadId || !/^[0-9a-f-]{16,64}$/i.test(threadId))
+    return null;
+  if (!existsSync20(codexHome))
+    return null;
+  try {
+    const files = readdirSync8(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => (Number.parseInt(b.slice(6, -7), 10) || 0) - (Number.parseInt(a.slice(6, -7), 10) || 0));
+    for (const f of files) {
+      let db = null;
+      try {
+        db = openSqliteReadonlySafe(join21(codexHome, f));
+        const row = db.query("SELECT rollout_path FROM threads WHERE id = ? LIMIT 1").get(threadId) ?? null;
+        if (row?.rollout_path) {
+          const safe = validateSafeOutputPath(row.rollout_path, [join21(codexHome, "sessions"), codexHome]);
+          if (safe)
+            return safe;
+        }
+      } catch {} finally {
+        try {
+          db?.close();
+        } catch {}
+      }
+    }
+  } catch {}
+  return null;
+}
+function resolveClaudeTranscriptPath(opts, claudeHome = process.env.CLAUDE_CONFIG_DIR || join21(homedir10(), ".claude")) {
+  const pidMeta = lookupClaudePidSession(opts.claudePid, claudeHome);
+  const sid = opts.sessionId && /^[0-9a-f-]{16,64}$/i.test(opts.sessionId) ? opts.sessionId : pidMeta?.sessionId;
+  const cwd = opts.cwd || pidMeta?.cwd;
+  if (!sid)
+    return null;
+  const projectsDir = join21(claudeHome, "projects");
+  if (!existsSync20(projectsDir))
+    return null;
+  if (cwd) {
+    const exact = join21(projectsDir, encodeClaudeProjectDir(cwd), `${sid}.jsonl`);
+    const safe = validateSafeOutputPath(exact, [projectsDir]);
+    if (safe)
+      return safe;
+  }
+  try {
+    for (const dirName of readdirSync8(projectsDir)) {
+      const cand = join21(projectsDir, dirName, `${sid}.jsonl`);
+      if (existsSync20(cand)) {
+        const safe = validateSafeOutputPath(cand, [projectsDir]);
+        if (safe)
+          return safe;
+      }
+    }
+  } catch {}
+  return null;
+}
+function resolveTcoderRelayStreamPath(threadId, tasHome = process.env.TAS_HOME?.trim() || join21(homedir10(), ".tas")) {
+  if (!threadId || !/^[a-zA-Z0-9._-]{4,96}$/.test(threadId))
+    return null;
+  const root = join21(tasHome, "relay-streams");
+  const candidate = resolve3(root, `${threadId}.ndjson`);
+  return validateSafeOutputPath(candidate, [root]);
+}
+function parseTimestamp(val, fallback) {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    return val > 1000000000000 ? val : val * 1000;
+  }
+  if (typeof val === "string" && val.trim()) {
+    const parsed = Date.parse(val);
+    if (!Number.isNaN(parsed))
+      return parsed;
+  }
+  return fallback;
+}
+function extractTextFromContent(content) {
+  if (typeof content === "string")
+    return content;
+  if (!Array.isArray(content))
+    return "";
+  const parts = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      parts.push(item);
+    } else if (item && typeof item === "object") {
+      const rec = item;
+      if (typeof rec.text === "string" && (rec.type === "text" || rec.type === "output_text" || rec.type === "input_text" || !rec.type)) {
+        parts.push(rec.text);
+      }
+    }
+  }
+  return parts.join(`
+`).trim();
+}
+function parseClaudeLine(rawLine, fallbackTs) {
+  let ev;
+  try {
+    ev = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  if (!ev || typeof ev !== "object")
+    return [];
+  if (ev.isSidechain === true)
+    return [];
+  const ts = parseTimestamp(ev.timestamp, fallbackTs);
+  const type = typeof ev.type === "string" ? ev.type : "";
+  const out = [];
+  if (type === "user") {
+    const content = ev.message?.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (block?.type === "tool_result") {
+          const txt = extractTextFromContent(block.content);
+          const sc = redactOutputText(txt || (block.is_error ? "\u5DE5\u5177\u6267\u884C\u51FA\u9519" : "\u5B8C\u6210"), MAX_TOOL_RESULT_CHARS);
+          out.push({
+            ts,
+            kind: "tool_result",
+            status: block.is_error ? "error" : "ok",
+            text: sc.text,
+            ...sc.redacted ? { redacted: true } : {}
+          });
+        } else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
+          const sc = redactOutputText(block.text, MAX_EVENT_TEXT_CHARS);
+          out.push({ ts, kind: "user", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+        }
+      }
+    } else if (typeof content === "string" && content.trim()) {
+      const sc = redactOutputText(content, MAX_EVENT_TEXT_CHARS);
+      out.push({ ts, kind: "user", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+    }
+    return out;
+  }
+  if (type === "assistant") {
+    const content = Array.isArray(ev.message?.content) ? ev.message.content : [];
+    for (const block of content) {
+      if (!block || typeof block !== "object")
+        continue;
+      if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+        const sc = redactOutputText(block.thinking, 1600);
+        out.push({ ts, kind: "thinking", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+      } else if (block.type === "tool_use" && typeof block.name === "string") {
+        let argSummary = "";
+        if (block.input && typeof block.input === "object") {
+          const inp = block.input;
+          const hint = inp.command ?? inp.file_path ?? inp.path ?? inp.pattern ?? inp.query ?? inp.text ?? "";
+          if (typeof hint === "string" && hint.trim()) {
+            argSummary = redactOutputText(hint, 240).text;
+          }
+        }
+        out.push({
+          ts,
+          kind: "tool_call",
+          tool: block.name,
+          status: "running",
+          ...argSummary ? { text: argSummary } : {}
+        });
+      } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+        const sc = redactOutputText(block.text, MAX_EVENT_TEXT_CHARS);
+        out.push({ ts, kind: "text", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+      }
+    }
+    return out;
+  }
+  if (type === "system" && ev.subtype === "turn_duration") {
+    const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+    out.push({
+      ts,
+      kind: "turn_end",
+      ...durationMs !== undefined ? { durationMs } : {},
+      text: durationMs !== undefined ? `\u672C\u8F6E\u8017\u65F6 ${(durationMs / 1000).toFixed(1)}s` : "\u672C\u8F6E\u5B8C\u6210"
+    });
+  }
+  return out;
+}
+function parseCodexLine(rawLine, fallbackTs) {
+  let ev;
+  try {
+    ev = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  if (!ev || typeof ev !== "object")
+    return [];
+  const ts = parseTimestamp(ev.timestamp, fallbackTs);
+  const type = typeof ev.type === "string" ? ev.type : "";
+  const payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+  const pType = typeof payload.type === "string" ? payload.type : "";
+  const out = [];
+  if (type === "response_item") {
+    if (pType === "message") {
+      const role = payload.role;
+      const txt = extractTextFromContent(payload.content);
+      if (!txt)
+        return out;
+      const sc = redactOutputText(txt, MAX_EVENT_TEXT_CHARS);
+      if (role === "assistant") {
+        out.push({ ts, kind: "text", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+      } else if (role === "user") {
+        out.push({ ts, kind: "user", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+      }
+    } else if (pType === "reasoning") {
+      const summary = Array.isArray(payload.summary) ? payload.summary.map((s) => typeof s?.text === "string" ? s.text : "").filter(Boolean).join(`
+`) : "";
+      if (summary) {
+        const sc = redactOutputText(summary, 1600);
+        out.push({ ts, kind: "thinking", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+      }
+    } else if (pType === "function_call" || pType === "custom_tool_call" || pType === "local_shell_call") {
+      const tool = typeof payload.name === "string" ? payload.name : pType === "local_shell_call" ? "shell" : "tool";
+      const rawArgs = typeof payload.arguments === "string" ? payload.arguments : typeof payload.input === "string" ? payload.input : "";
+      const sc = rawArgs ? redactOutputText(rawArgs, 240) : { text: "", redacted: false };
+      out.push({
+        ts,
+        kind: "tool_call",
+        tool,
+        status: "running",
+        ...sc.text ? { text: sc.text } : {},
+        ...sc.redacted ? { redacted: true } : {}
+      });
+    } else if (pType === "function_call_output" || pType === "custom_tool_call_output") {
+      const rawOut = typeof payload.output === "string" ? payload.output : "";
+      const sc = redactOutputText(rawOut || "\u5B8C\u6210", MAX_TOOL_RESULT_CHARS);
+      out.push({
+        ts,
+        kind: "tool_result",
+        status: "ok",
+        text: sc.text,
+        ...sc.redacted ? { redacted: true } : {}
+      });
+    }
+    return out;
+  }
+  if (type === "event_msg") {
+    if (pType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
+      const sc = redactOutputText(payload.message, MAX_EVENT_TEXT_CHARS);
+      out.push({ ts, kind: "text", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+    } else if (pType === "agent_reasoning" && typeof payload.text === "string" && payload.text.trim()) {
+      const sc = redactOutputText(payload.text, 1600);
+      out.push({ ts, kind: "thinking", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+    } else if (pType === "task_complete" || pType === "turn_aborted") {
+      out.push({
+        ts,
+        kind: "turn_end",
+        text: pType === "turn_aborted" ? "\u672C\u8F6E\u5DF2\u4E2D\u6B62" : "\u672C\u8F6E\u5B8C\u6210"
+      });
+    }
+  }
+  return out;
+}
+function parseTcoderLine(rawLine, fallbackTs) {
+  let ev;
+  try {
+    ev = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  if (!ev || typeof ev !== "object")
+    return [];
+  const ts = parseTimestamp(ev.ts ?? ev.timestamp, fallbackTs);
+  const type = typeof ev.type === "string" ? ev.type : typeof ev.event === "string" ? ev.event : "";
+  const out = [];
+  if (type === "turn_started" && typeof ev.prompt === "string" && ev.prompt.trim()) {
+    const sc = redactOutputText(ev.prompt, MAX_EVENT_TEXT_CHARS);
+    out.push({ ts, kind: "user", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+  } else if (type === "tool_started") {
+    const tool = typeof ev.tool === "string" ? ev.tool : typeof ev.name === "string" ? ev.name : "tool";
+    const summary = typeof ev.summary === "string" ? redactOutputText(ev.summary, 240).text : "";
+    out.push({ ts, kind: "tool_call", tool, status: "running", ...summary ? { text: summary } : {} });
+  } else if (type === "tool_completed") {
+    const tool = typeof ev.tool === "string" ? ev.tool : typeof ev.name === "string" ? ev.name : undefined;
+    const summary = typeof ev.summary === "string" ? redactOutputText(ev.summary, MAX_TOOL_RESULT_CHARS).text : "\u5B8C\u6210";
+    out.push({
+      ts,
+      kind: "tool_result",
+      ...tool ? { tool } : {},
+      status: ev.ok === false || ev.error ? "error" : "ok",
+      ...typeof ev.durationMs === "number" ? { durationMs: ev.durationMs } : {},
+      text: summary
+    });
+  } else if (type === "agent_completed" || type === "agent_delta") {
+    const txt = typeof ev.text === "string" ? ev.text : typeof ev.delta === "string" ? ev.delta : "";
+    if (txt.trim()) {
+      const sc = redactOutputText(txt, MAX_EVENT_TEXT_CHARS);
+      out.push({ ts, kind: "text", text: sc.text, ...sc.redacted ? { redacted: true } : {} });
+    }
+  } else if (type === "turn_completed") {
+    out.push({
+      ts,
+      kind: "turn_end",
+      ...typeof ev.durationMs === "number" ? { durationMs: ev.durationMs } : {},
+      text: typeof ev.durationMs === "number" ? `\u672C\u8F6E\u8017\u65F6 ${(ev.durationMs / 1000).toFixed(1)}s` : "\u672C\u8F6E\u5B8C\u6210"
+    });
+  }
+  return out;
+}
+function readSessionOutputChunk(params) {
+  const { filePath, source } = params;
+  const maxEvents = Math.max(1, Math.min(200, params.limit ?? 120));
+  const prev = decodeOutputCursor(params.cursor);
+  let st;
+  try {
+    st = statSync7(filePath);
+  } catch {
+    return { ok: false, source, cursor: params.cursor || "", hasMore: false, events: [], reason: "\u8F93\u51FA\u6587\u4EF6\u6682\u4E0D\u53EF\u8BFB" };
+  }
+  const inode = Number(st.ino) || 0;
+  const size = st.size;
+  let reset = false;
+  let startOffset;
+  let nextSeq;
+  if (!prev) {
+    startOffset = Math.max(0, size - INITIAL_TAIL_BYTES);
+    nextSeq = 0;
+  } else if (prev.inode !== inode || size < prev.offset) {
+    reset = true;
+    startOffset = Math.max(0, size - INITIAL_TAIL_BYTES);
+    nextSeq = 0;
+  } else {
+    startOffset = prev.offset;
+    nextSeq = prev.seq;
+  }
+  if (startOffset >= size) {
+    return {
+      ok: true,
+      source,
+      cursor: encodeOutputCursor({ inode, offset: size, seq: nextSeq }),
+      ...reset ? { reset: true } : {},
+      hasMore: false,
+      events: []
+    };
+  }
+  const maxBytes = prev && !reset ? INCREMENTAL_CHUNK_BYTES : INITIAL_TAIL_BYTES;
+  const bytesToRead = Math.min(size - startOffset, maxBytes);
+  const buf = Buffer.alloc(bytesToRead);
+  const fd = openSync7(filePath, "r");
+  let actualRead = 0;
+  try {
+    actualRead = readSync2(fd, buf, 0, bytesToRead, startOffset);
+  } finally {
+    closeSync6(fd);
+  }
+  const slice = buf.subarray(0, actualRead);
+  const lastNewline = slice.lastIndexOf(10);
+  let parseSlice;
+  let nextOffset;
+  if (lastNewline === -1) {
+    if (actualRead >= MAX_LINE_BYTES) {
+      return {
+        ok: true,
+        source,
+        cursor: encodeOutputCursor({ inode, offset: startOffset + actualRead, seq: nextSeq }),
+        ...reset ? { reset: true } : {},
+        hasMore: startOffset + actualRead < size,
+        events: []
+      };
+    }
+    return {
+      ok: true,
+      source,
+      cursor: encodeOutputCursor({ inode, offset: startOffset, seq: nextSeq }),
+      ...reset ? { reset: true } : {},
+      hasMore: false,
+      events: []
+    };
+  } else {
+    parseSlice = slice.subarray(0, lastNewline);
+    nextOffset = startOffset + lastNewline + 1;
+  }
+  if ((!prev || reset) && startOffset > 0) {
+    const firstNl = parseSlice.indexOf(10);
+    parseSlice = firstNl === -1 ? Buffer.alloc(0) : parseSlice.subarray(firstNl + 1);
+  }
+  const parser = source === "claude" ? parseClaudeLine : source === "codex" ? parseCodexLine : parseTcoderLine;
+  const rawLines = parseSlice.toString("utf-8").split(`
+`);
+  const events = [];
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!trimmed)
+      continue;
+    if (Buffer.byteLength(trimmed, "utf-8") > MAX_LINE_BYTES) {
+      continue;
+    }
+    const parsed = parser(trimmed, st.mtimeMs);
+    for (const item of parsed) {
+      events.push({ seq: ++nextSeq, ...item });
+    }
+  }
+  const trimmedEvents = events.length > maxEvents ? events.slice(-maxEvents) : events;
+  return {
+    ok: true,
+    source,
+    cursor: encodeOutputCursor({ inode, offset: nextOffset, seq: nextSeq }),
+    ...reset ? { reset: true } : {},
+    hasMore: nextOffset < size,
+    events: trimmedEvents
+  };
+}
+var INITIAL_TAIL_BYTES, INCREMENTAL_CHUNK_BYTES, MAX_LINE_BYTES, MAX_EVENT_TEXT_CHARS = 4000, MAX_TOOL_RESULT_CHARS = 1200;
+var init_session_output = __esm(() => {
+  init_claude_session();
+  init_ui_focus();
+  init_ui_state();
+  INITIAL_TAIL_BYTES = 256 * 1024;
+  INCREMENTAL_CHUNK_BYTES = 64 * 1024;
+  MAX_LINE_BYTES = 64 * 1024;
+});
+
 // src/p2p/ui-html.ts
 function renderGatewayUiHtml(uiActionToken = "") {
   const safeToken = uiActionToken.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -11368,14 +11855,28 @@ function renderGatewayUiHtml(uiActionToken = "") {
     .stage.free-cam:active { cursor: grabbing; }
     .stage.pointer { cursor: pointer; }
     canvas#world { width: 100%; height: 100%; display: block; }
-    .hud-bottom-left { position: absolute; left: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; z-index: 12; }
+    .hud-bottom-left { position: absolute; left: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; z-index: 14; pointer-events: none; max-width: min(370px, calc(100% - 230px)); }
+    .hud-bottom-left > * { pointer-events: auto; }
     .legend-pop { display: none; flex-direction: column; gap: 6px; padding: 9px 11px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,0.32); font-size: 11px; max-width: 440px; }
     .legend-pop.open { display: flex; }
     .legend-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
     .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
     .dot-sw { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: 0; }
-    .hud-chip-bar { display: flex; align-items: center; gap: 6px; }
+    .hud-chip-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .hud-hint { padding: 3px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); color: var(--muted); font-size: 11px; opacity: 0.9; }
+    /* Transparent livestream-style bullet chat overlay bottom-left: zero opaque frame, messages slide in and fade out gently! */
+    .live-feed-box { width: min(356px, 100%); display: flex; flex-direction: column; gap: 4px; background: transparent; border: none; pointer-events: none; }
+    .live-feed-box.has-items:hover { pointer-events: auto; }
+    .live-feed-bar { display: inline-flex; align-items: center; gap: 6px; padding: 2px 7px; border-radius: 999px; background: rgba(15,23,42,0.42); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); border: 1px solid rgba(148,163,184,0.16); font-size: 10.5px; color: var(--muted); pointer-events: auto; width: fit-content; }
+    body.warm .live-feed-bar { background: rgba(247,241,227,0.58); border-color: rgba(187,163,122,0.45); }
+    .live-dot { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+    .live-feed-box.hidden .feed { display: none; }
+    .feed { max-height: 210px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; gap: 5px; pointer-events: none; mask-image: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.88) 18%, rgba(0,0,0,1) 100%); -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.88) 18%, rgba(0,0,0,1) 100%); }
+    .live-feed-item { align-self: flex-start; max-width: 100%; padding: 4px 9px; border-radius: 12px; background: rgba(15,23,42,0.50); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); border: 1px solid rgba(148,163,184,0.16); font-size: 11px; line-height: 1.38; color: #f1f5f9; text-shadow: 0 1px 2px rgba(0,0,0,0.45); transition: opacity .45s linear, transform .3s ease; will-change: opacity, transform; animation: liveFeedIn .24s ease-out; }
+    body.warm .live-feed-item { background: rgba(247,241,227,0.72); border-color: rgba(187,163,122,0.5); color: #1e293b; text-shadow: none; }
+    @keyframes liveFeedIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .live-feed-item .feed-route { font-weight: 600; }
+    .live-feed-item .feed-text { opacity: 0.88; margin-left: 4px; word-break: break-word; }
     .minimap-wrap { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 12; }
     .zoom-bar { display: flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--border); font-family: ui-monospace, monospace; font-size: 11px; }
     .zoom-bar button { padding: 1px 6px; border: none; background: transparent; font-weight: 700; font-size: 13px; }
@@ -11383,12 +11884,55 @@ function renderGatewayUiHtml(uiActionToken = "") {
     .zoom-bar .lock-btn { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--card-2); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .zoom-bar .lock-btn.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; }
     canvas#minimap { border-radius: 8px; border: 1px solid var(--border); background: var(--card); cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,0.28); }
-    aside { width: 292px; flex-shrink: 0; display: flex; flex-direction: column; background: var(--card); border-left: 1px solid var(--border); }
-    @media (max-width: 920px) { aside { display: none; } }
-    .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; }
-    .inspector { padding: 10px 12px; border-bottom: 1px solid var(--border); line-height: 1.55; }
-    .inspector .title { font-size: 13px; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
-    .tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0; }
+    /* Right member chat & output drawer: hidden by default (100% full-width canvas!), slides open when an actor is selected */
+    aside#inspectorDrawer { position: absolute; top: 10px; right: 10px; bottom: 10px; width: clamp(380px, 34vw, 560px); max-width: calc(100% - 20px); display: flex; flex-direction: column; background: rgba(15,23,42,0.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--border); border-radius: 12px; box-shadow: -8px 10px 30px rgba(0,0,0,0.44); z-index: 24; transform: translateX(calc(100% + 22px)); opacity: 0; pointer-events: none; transition: transform .2s cubic-bezier(0.22, 1, 0.36, 1), opacity .16s ease; overflow: hidden; }
+    aside#inspectorDrawer.maximized { width: min(920px, calc(100% - 20px)) !important; }
+    body.warm aside#inspectorDrawer { background: rgba(247,241,227,0.96); }
+    aside#inspectorDrawer.open { transform: translateX(0); opacity: 1; pointer-events: auto; }
+    .drawer-resize-handle { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 3; }
+    .drawer-resize-handle:hover { background: rgba(56,189,248,0.28); }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; flex-shrink: 0; }
+    .panel-head-actions { display: inline-flex; align-items: center; gap: 5px; }
+    .btn-drawer-close { padding: 2px 7px; font-size: 12px; line-height: 1.2; border-radius: 6px; }
+    .inspector { flex: 1; min-height: 0; padding: 0; line-height: 1.5; display: flex; flex-direction: column; overflow: hidden; }
+    .drawer-meta { padding: 9px 12px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .drawer-meta .title { font-size: 13px; font-weight: 700; margin-bottom: 3px; display: flex; align-items: center; gap: 6px; }
+    .drawer-meta-details { color: var(--muted); font-size: 11px; margin-top: 4px; display: flex; flex-direction: column; gap: 1px; }
+    .drawer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: rgba(15,23,42,0.26); flex-shrink: 0; flex-wrap: wrap; }
+    body.warm .drawer-toolbar { background: rgba(237,226,202,0.55); }
+    .filter-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .filter-pill { padding: 2px 7px; border-radius: 999px; font-size: 10.5px; border: 1px solid var(--border); background: var(--card-2); color: var(--muted); cursor: pointer; }
+    .filter-pill.active { background: rgba(56,189,248,0.2); border-color: #38bdf8; color: #38bdf8; font-weight: 600; }
+    .stream-toggle-btn { padding: 2px 8px; border-radius: 999px; font-size: 10.5px; border: 1px solid var(--border); background: var(--card-2); color: var(--muted); cursor: pointer; }
+    .stream-toggle-btn.active { background: rgba(34,197,94,0.18); border-color: #22c55e; color: #4ade80; font-weight: 600; }
+    body.warm .stream-toggle-btn.active { color: #15803d; }
+    .chat-timeline-wrap { position: relative; flex: 1; min-height: 120px; display: flex; flex-direction: column; overflow: hidden; }
+    .chat-timeline { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; scrollbar-width: thin; user-select: text; }
+    .chat-jump-btn { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; background: rgba(14,165,233,0.92); color: #fff; border: 1px solid #7dd3fc; box-shadow: 0 4px 14px rgba(0,0,0,0.35); display: none; z-index: 4; }
+    .chat-jump-btn.show { display: inline-flex; align-items: center; gap: 4px; }
+    .tl-empty { color: var(--muted); font-size: 11.5px; padding: 16px 6px; text-align: center; opacity: 0.85; }
+    .tl-msg { max-width: 92%; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--card-2); font-size: 12px; line-height: 1.5; word-break: break-word; white-space: pre-wrap; user-select: text; }
+    .tl-msg.mine { align-self: flex-end; background: rgba(14,165,233,0.18); border-color: rgba(56,189,248,0.45); }
+    body.warm .tl-msg.mine { background: rgba(14,165,233,0.14); }
+    .tl-msg.peer { align-self: flex-start; }
+    .tl-msg-head { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted); margin-bottom: 3px; }
+    .tl-msg-sender { font-weight: 600; color: var(--fg); }
+    .tl-msg-time { margin-left: auto; font-family: ui-monospace, monospace; font-size: 10px; }
+    .tl-msg-body { color: var(--fg); }
+    .tl-thinking { align-self: stretch; border-radius: 8px; border: 1px dashed rgba(148,163,184,0.28); background: rgba(15,23,42,0.28); padding: 4px 8px; font-size: 11px; color: var(--muted); }
+    body.warm .tl-thinking { background: rgba(237,226,202,0.5); }
+    .tl-thinking summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 5px; }
+    .tl-thinking pre { margin: 5px 0 2px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); max-height: 220px; overflow-y: auto; }
+    .tl-tool { align-self: stretch; border-radius: 8px; border: 1px solid rgba(56,189,248,0.24); background: rgba(15,23,42,0.34); padding: 4px 8px; font-size: 11px; }
+    body.warm .tl-tool { background: rgba(237,226,202,0.62); }
+    .tl-tool summary { cursor: pointer; display: flex; align-items: center; gap: 6px; list-style: none; color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+    .tl-tool pre { margin: 5px 0 2px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); max-height: 220px; overflow-y: auto; }
+    .tl-sys { align-self: center; padding: 2px 9px; border-radius: 999px; background: rgba(148,163,184,0.14); color: var(--muted); font-size: 10.5px; }
+    .chat-composer { flex-shrink: 0; padding: 8px 10px 10px; border-top: 1px solid var(--border); background: var(--card); display: flex; flex-direction: column; gap: 6px; }
+    .chat-textarea { width: 100%; min-height: 52px; max-height: 132px; resize: vertical; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card-2); color: var(--fg); font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; outline: none; user-select: text; }
+    .chat-textarea:focus { border-color: var(--accent); }
+    .chat-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
     .tag { padding: 1px 6px; border-radius: 4px; background: var(--card-2); border: 1px solid var(--border); font-size: 11px; }
     .tag-cli { border-color: #22c55e; color: #4ade80; }
     .tag-gui { border-color: #38bdf8; color: #38bdf8; }
@@ -11396,17 +11940,18 @@ function renderGatewayUiHtml(uiActionToken = "") {
     body.warm .tag-cli { color: #15803d; }
     body.warm .tag-gui { color: #0369a1; }
     body.warm .tag-leader { color: #b45309; }
-    .feed { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-    .feed-item { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--card-2); }
-    .feed-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; font-size: 11px; color: var(--muted); }
-    .badge { padding: 1px 6px; border-radius: 4px; font-weight: 600; }
-    .b-task { background: rgba(245,158,11,0.16); color: #f59e0b; }
-    .b-ask  { background: rgba(56,189,248,0.16); color: #38bdf8; }
-    .b-dm   { background: rgba(168,85,247,0.16); color: #a855f7; }
-    .b-bc   { background: rgba(16,185,129,0.16); color: #10b981; }
-    .b-sys  { background: rgba(148,163,184,0.16); color: #94a3b8; }
-    .feed-route { font-weight: 600; margin-bottom: 2px; word-break: break-all; }
-    .feed-text { color: var(--muted); word-break: break-word; }
+    .badge { padding: 0 5px; border-radius: 4px; font-weight: 600; font-size: 10px; line-height: 1.5; }
+    .b-task { background: rgba(245,158,11,0.18); color: #fbbf24; }
+    .b-ask  { background: rgba(56,189,248,0.18); color: #38bdf8; }
+    .b-dm   { background: rgba(168,85,247,0.18); color: #c084fc; }
+    .b-bc   { background: rgba(16,185,129,0.18); color: #34d399; }
+    .b-sys  { background: rgba(148,163,184,0.18); color: #94a3b8; }
+    .b-work { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+    body.warm .b-task { color: #b45309; }
+    body.warm .b-ask  { color: #0369a1; }
+    body.warm .b-dm   { color: #7e22ce; }
+    body.warm .b-bc   { color: #047857; }
+    body.warm .b-work { color: #0369a1; }
     label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; font-weight: 400; font-size: 11px; }
     .empty-banner { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); z-index: 12; pointer-events: none; display: none; }
     .tooltip { position: absolute; pointer-events: none; z-index: 16; padding: 4px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); box-shadow: 0 4px 12px rgba(0,0,0,0.3); font-size: 11px; white-space: nowrap; display: none; }
@@ -11435,9 +11980,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
     body.embed #btnHideStale,
     body.embed #btnRecompact,
     body.embed #btnTheme { display: none !important; }
-    body.embed aside { width: 276px; }
-    body.embed.embed-no-aside aside { display: none; }
-    body.embed .hud-hint { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    body.embed aside#inspectorDrawer { width: min(296px, calc(100% - 20px)); }
+    body.embed.embed-no-aside aside#inspectorDrawer { display: none; }
+    body.embed .hud-hint { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     /* Direct click-to-command box in Inspector + compact floating command bar */
     .cmd-box { margin-top: 8px; padding: 8px; border-radius: 8px; background: var(--card-2); border: 1px solid rgba(56,189,248,0.42); display: flex; flex-direction: column; gap: 6px; }
     .cmd-box-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; color: var(--accent); }
@@ -11451,9 +11996,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
     .cmd-chip:hover { color: var(--fg); border-color: var(--accent); }
     .cmd-float-bar { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 22; display: none; flex-direction: column; gap: 5px; width: min(520px, calc(100% - 28px)); padding: 8px 10px; border-radius: 10px; background: var(--card); border: 1px solid rgba(56,189,248,0.55); box-shadow: 0 10px 28px rgba(0,0,0,0.42); }
     .cmd-float-bar.open { display: flex; }
-    @media (min-width: 921px) {
-      body:not(.embed-no-aside) .cmd-float-bar { display: none !important; }
-    }
+    body:not(.embed-no-aside) .cmd-float-bar { display: none !important; }
   </style>
 </head>
 <body>
@@ -11490,6 +12033,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
         <div id="cmdFloatBar" class="cmd-float-bar"></div>
 
         <div class="hud-bottom-left">
+          <div id="liveFeedBox" class="live-feed-box">
+            <div id="feed" class="feed"></div>
+          </div>
           <div id="legendPop" class="legend-pop">
             <div class="legend-row">
               <strong>\u9635\u8425</strong>
@@ -11518,7 +12064,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
           </div>
           <div class="hud-chip-bar">
             <button id="btnLegend">? \u56FE\u4F8B</button>
-            <span id="focusHint" class="hud-hint">\u62D6\u62FD\u5C0F\u4EBA\u8FDB\u51FA\u623F\u95F4 \xB7 \u70B9\u623F\u95F4\u53F3\u4E0A \xD7 \u5173\u95ED \xB7 \u5355\u51FB\u805A\u7126</span>
+            <button id="btnToggleFeed" class="active" title="\u5F00\u542F\u6216\u9690\u85CF\u5DE6\u4E0B\u89D2\u76F4\u64AD\u5F39\u5E55\u64AD\u62A5">\u76F4\u64AD\u5F39\u5E55</button>
+            <label class="chk" style="padding:3px 7px;border-radius:6px;background:var(--card);border:1px solid var(--border)"><input id="chkPrivacy" type="checkbox" /> \u8131\u654F</label>
+            <span id="focusHint" class="hud-hint">\u62D6\u62FD\u5C0F\u4EBA\u8FDB\u51FA\u623F\u95F4 \xB7 \u5355\u51FB\u5C0F\u4EBA\u5C55\u5F00\u4F1A\u8BDD\u6D3B\u52A8\u4E0E\u6307\u6325</span>
           </div>
         </div>
 
@@ -11531,22 +12079,22 @@ function renderGatewayUiHtml(uiActionToken = "") {
           </div>
           <canvas id="minimap" width="196" height="122"></canvas>
         </div>
-      </div>
 
-      <aside>
-        <div class="panel-head">
-          <span>\u89D2\u8272\u8BE6\u60C5</span>
-          <button id="btnFollow" style="display:none">\u8DDF\u968F\u89C6\u89D2</button>
-        </div>
-        <div id="inspector" class="inspector">
-          <div style="color:var(--muted)">\u70B9\u51FB\u4EFB\u610F\u5C0F\u4EBA\u6216\u5DE5\u4F4D\u67E5\u770B\u5B9E\u65F6\u72B6\u6001\u3001CLI/GUI \u5F62\u6001\u3001\u6240\u5C5E\u673A\u5668\u4E0E\u5F53\u524D\u52A8\u6001\u3002</div>
-        </div>
-        <div class="panel-head">
-          <span>\u5B9E\u65F6\u6295\u9012\u52A8\u6001</span>
-          <label class="chk"><input id="chkPrivacy" type="checkbox" /> \u9690\u79C1\u8131\u654F</label>
-        </div>
-        <div id="feed" class="feed"></div>
-      </aside>
+        <aside id="inspectorDrawer" aria-hidden="true">
+          <div id="drawerResizeHandle" class="drawer-resize-handle" title="\u62D6\u62FD\u8C03\u6574\u53F3\u4FA7\u5BF9\u8BDD\u62BD\u5C49\u5BBD\u5EA6"></div>
+          <div class="panel-head">
+            <span id="drawerTitle">\u6210\u5458\u5BF9\u8BDD\u4E0E\u8F93\u51FA</span>
+            <span class="panel-head-actions">
+              <button id="btnFollow" style="display:none">\u8DDF\u968F\u89C6\u89D2</button>
+              <button id="btnMaxDrawer" class="btn-drawer-close" title="\u653E\u5927\u6216\u8FD8\u539F\u62BD\u5C49\u5BBD\u5EA6">\u2922</button>
+              <button id="btnCloseDrawer" class="btn-drawer-close" title="\u6536\u8D77\u53F3\u4FA7\u62BD\u5C49 (Esc)">\u2715</button>
+            </span>
+          </div>
+          <div id="inspector" class="inspector">
+            <div style="color:var(--muted);padding:12px">\u70B9\u51FB\u4EFB\u610F\u5C0F\u4EBA\u6216\u5DE5\u4F4D\u5373\u53EF\u76F4\u63A5\u5BF9\u8BDD\u5E76\u67E5\u770B\u8F93\u51FA\u3002</div>
+          </div>
+        </aside>
+      </div>
     </div>
   </div>
 
@@ -11572,6 +12120,12 @@ function renderGatewayUiHtml(uiActionToken = "") {
     const mctx = mini.getContext('2d');
     const stageWrap = document.getElementById('stageWrap');
     const feedEl = document.getElementById('feed');
+    const liveFeedBox = document.getElementById('liveFeedBox');
+    const btnToggleFeed = document.getElementById('btnToggleFeed');
+    const inspectorDrawer = document.getElementById('inspectorDrawer');
+    const drawerResizeHandle = document.getElementById('drawerResizeHandle');
+    const btnMaxDrawer = document.getElementById('btnMaxDrawer');
+    const btnCloseDrawer = document.getElementById('btnCloseDrawer');
     const inspectorEl = document.getElementById('inspector');
     const btnFollow = document.getElementById('btnFollow');
     const zoomLabel = document.getElementById('zoomLabel');
@@ -12064,10 +12618,16 @@ function renderGatewayUiHtml(uiActionToken = "") {
       return maxSlot + 1;
     }
 
-    function remoteHostKeyForPeer(p) {
+    function remoteHostKeyForPeer(p, pairedHostToLabel) {
       if (p.local) return null;
-      const label = p.pairedMachineLabel || p.remoteHost || '\u8FDC\u7A0B\u673A\u5668';
-      return (p.pairedMachine ? 'paired:' : 'ext:') + label;
+      const ip = (p.remoteHost || '').trim();
+      const matchedPairedLabel = p.pairedMachine
+        ? (p.pairedMachineLabel || ip || '\u8FDC\u7A0B\u673A\u5668')
+        : (ip && pairedHostToLabel && pairedHostToLabel.get(ip)) || '';
+      if (matchedPairedLabel) {
+        return 'paired:' + matchedPairedLabel;
+      }
+      return 'ext:' + (ip || p.pairedMachineLabel || '\u8FDC\u7A0B\u673A\u5668');
     }
 
     function computeRoomLayoutForPeers(roomKey, peers, hasCrossMachineLink, isStale, hasExternalVisitorZone) {
@@ -12221,6 +12781,18 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
       // Separate local peers (inside local hostFrame) vs remote peers (inside each remote machine's OWN device frame!).
       // Cross-machine rooms appear as matching rooms inside each participating machine chassis, linked by glowing channels!
+      // First pass: index every paired machine's remoteHost IP -> pairedMachineLabel so an offline peer on the SAME
+      // paired machine (which lost its transient pairedMachine flag while disconnected) never splits into a fake
+      // second "\u5916\u90E8\u8BBF\u5BA2" chassis or creates a phantom "\u9694\u79BB\u8BBF\u5BA2\u533A"!
+      const pairedHostToLabel = new Map();
+      for (const r of filteredRooms) {
+        for (const p of (r.peers || [])) {
+          if (!p.local && p.pairedMachine && p.remoteHost) {
+            pairedHostToLabel.set(p.remoteHost.trim(), p.pairedMachineLabel || p.remoteHost.trim());
+          }
+        }
+      }
+
       const activeRoomSlotKeys = new Set();
       const remoteHostBuckets = new Map();
       const localRoomEntries = [];
@@ -12230,7 +12802,9 @@ function renderGatewayUiHtml(uiActionToken = "") {
         const localPeers = allPeers.filter(p => p.local);
         const remotePeers = allPeers.filter(p => !p.local);
         const hasRemote = remotePeers.length > 0;
-        const hasExternalRemote = remotePeers.some(p => !p.pairedMachine);
+        const isPeerPairedMachine = (p) => Boolean(p.pairedMachine || (p.remoteHost && pairedHostToLabel.has(p.remoteHost.trim())));
+        // Only genuinely untrusted, LIVE external guests warrant an isolation vestibule!
+        const hasExternalRemote = remotePeers.some(p => !isPeerPairedMachine(p) && !(p.offline && !p.connected));
         const stale = isRoomStale(r, nowMs);
         activeRoomSlotKeys.add(r.roomId);
         localRoomEntries.push({
@@ -12242,21 +12816,24 @@ function renderGatewayUiHtml(uiActionToken = "") {
           stale,
         });
         for (const p of remotePeers) {
-          const rKey = remoteHostKeyForPeer(p);
+          const isPaired = isPeerPairedMachine(p);
+          const rKey = remoteHostKeyForPeer(p, pairedHostToLabel);
+          const resolvedLabel = p.pairedMachineLabel || (p.remoteHost && pairedHostToLabel.get(p.remoteHost.trim())) || p.remoteHost || '\u8FDC\u7A0B\u673A\u5668';
           let hostRec = remoteHostBuckets.get(rKey);
           if (!hostRec) {
             hostRec = {
               key: rKey,
-              label: p.pairedMachineLabel || p.remoteHost || '\u8FDC\u7A0B\u673A\u5668',
+              label: resolvedLabel,
               remoteIp: p.remoteHost || '',
-              paired: Boolean(p.pairedMachine),
+              paired: isPaired,
               rooms: new Map(),
               totalPeers: 0,
+              onlinePeers: 0,
             };
             remoteHostBuckets.set(rKey, hostRec);
           }
           if (p.remoteHost && !hostRec.remoteIp) hostRec.remoteIp = p.remoteHost;
-          if (p.pairedMachine) hostRec.paired = true;
+          if (isPaired) hostRec.paired = true;
           let rRoom = hostRec.rooms.get(r.roomId);
           if (!rRoom) {
             rRoom = { room: r, peers: [], stale };
@@ -12264,6 +12841,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
           }
           rRoom.peers.push(p);
           hostRec.totalPeers++;
+          if (!(p.offline && !p.connected)) hostRec.onlinePeers++;
           activeRoomSlotKeys.add(rKey + '::' + r.roomId);
         }
       }
@@ -12485,11 +13063,29 @@ function renderGatewayUiHtml(uiActionToken = "") {
           a.activitySummary = (p.activity && p.activity.summary) || '';
           if (a.activitySummary && a.activitySummary !== a._lastSpokenSummary && (state === 'busy' || state === 'super')) {
             a._lastSpokenSummary = a.activitySummary;
+            recordSessionActivity(a.peerId || a.id, {
+              dedupKey: 'work:' + a.activitySummary + ':' + Math.floor((p.activity?.updatedAt || Date.now()) / 5000),
+              kind: 'work',
+              title: '\u5F00\u59CB\u5DE5\u4F5C',
+              text: a.activitySummary,
+              roomId: room.roomId,
+              ts: (p.activity && p.activity.updatedAt) || Date.now(),
+            });
             if (!a.bubble || a.bubble.ambient) {
               const txt = chkPrivacy.checked ? '\u5904\u7406\u4EFB\u52A1\u4E2D\u2026' : shortLabel(a.activitySummary, 18);
               a.bubble = { text: txt, ttl: 3.4, maxTtl: 3.4, kind: 'work', ambient: true };
               a.chatterWait = 7.5 + Math.random() * 5;
             }
+          } else if (prevState !== state && (state === 'busy' || state === 'idle' || state === 'sleep')) {
+            const stText = state === 'busy' ? '\u8FDB\u5165\u5FD9\u788C\u5DE5\u4F5C\u6001' : state === 'idle' ? '\u5207\u6362\u4E3A\u7A7A\u95F2\u5F85\u547D' : '\u7A97\u53E3\u63A8\u9001\u65AD\u5F00\uFF08\u7761\u7720\uFF09';
+            recordSessionActivity(a.peerId || a.id, {
+              dedupKey: 'st:' + state + ':' + Math.floor(Date.now() / 3000),
+              kind: state === 'busy' ? 'work' : 'system',
+              title: '\u72B6\u6001\u53D8\u66F4',
+              text: stText,
+              roomId: room.roomId,
+              ts: Date.now(),
+            });
           }
           a.activityUpdatedAt = (p.activity && p.activity.updatedAt) || 0;
           if (state === 'busy' || state === 'super') {
@@ -12638,7 +13234,8 @@ function renderGatewayUiHtml(uiActionToken = "") {
           h: frameH,
           headH: remoteChassisHeadH,
           roomCount: hostRooms.length,
-          peerCount: hostRec.totalPeers,
+          peerCount: hostRec.onlinePeers,
+          totalPeers: hostRec.totalPeers,
         };
         remoteIslands.push(rFrame);
 
@@ -13041,11 +13638,11 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const wasFirstLoad = !hasLoadedInitialSnapshot;
       hasLoadedInitialSnapshot = true;
 
-      // Sync recent throws (deduped)
+      // Sync recent throws (deduped; populate per-session logs and only show fresh ones on livestream overlay)
       for (const ev of (snap.recentThrows || [])) {
         if (!seenThrowIds.has(ev.id)) {
           seenThrowIds.add(ev.id);
-          appendFeedItem(ev);
+          appendFeedItem(ev, { historyOnly: wasFirstLoad });
         }
       }
 
@@ -13517,25 +14114,169 @@ function renderGatewayUiHtml(uiActionToken = "") {
       return found ? found.name : peerId;
     }
 
-    function appendFeedItem(ev) {
+    // Full session-scoped activity history (peerId or soloId -> chronological activity entries)
+    // Used by the right inspector drawer to show everything THIS session did (tasks, messages, work summaries, presence).
+    const sessionActivityLogs = new Map();
+    const liveFeedItems = [];
+    const LIVE_FEED_HOLD_MS = 10_000;
+    const LIVE_FEED_FADE_MS = 4_000;
+    const LIVE_FEED_MAX_VISIBLE = 6;
+    let liveFeedTickAt = 0;
+
+    function recordSessionActivity(key, entry) {
+      if (!key) return;
+      let list = sessionActivityLogs.get(key);
+      if (!list) {
+        list = [];
+        sessionActivityLogs.set(key, list);
+      }
+      const last = list[list.length - 1];
+      if (entry.dedupKey && last && last.dedupKey === entry.dedupKey) return;
+      list.push(entry);
+      if (list.length > 60) list.shift();
+      // Mirror non-chat work/presence events cleanly into the unified single-timeline chat drawer
+      if (entry.kind === 'work' || entry.kind === 'system') {
+        appendSessionTimelineEntry(key, {
+          dedupKey: entry.dedupKey ? ('act:' + entry.dedupKey) : undefined,
+          category: 'system',
+          title: entry.title || '\u52A8\u6001',
+          text: entry.text || '',
+          ts: entry.ts || Date.now(),
+        });
+      }
+    }
+
+    function pushLiveFeedEntry(entry) {
+      if (!feedEl) return;
+      const now = Date.now();
+      const item = { ...entry, addedAt: now };
+      liveFeedItems.push(item);
+      while (liveFeedItems.length > LIVE_FEED_MAX_VISIBLE) {
+        liveFeedItems.shift();
+      }
+      renderLiveFeedOverlay(now);
+    }
+
+    function renderLiveFeedOverlay(nowMs) {
+      if (!feedEl) return;
+      const now = nowMs || Date.now();
+      const totalTtl = LIVE_FEED_HOLD_MS + LIVE_FEED_FADE_MS;
+      for (let i = liveFeedItems.length - 1; i >= 0; i--) {
+        if (now - liveFeedItems[i].addedAt >= totalTtl) {
+          liveFeedItems.splice(i, 1);
+        }
+      }
+      if (liveFeedBox) {
+        liveFeedBox.classList.toggle('has-items', liveFeedItems.length > 0);
+      }
+      if (liveFeedItems.length === 0) {
+        if (feedEl.childElementCount > 0) feedEl.innerHTML = '';
+        return;
+      }
       const kindMap = {
         task: ['\u4EFB\u52A1', 'b-task'],
-        ask:  ['\u53EA\u8BFB\u95EE\u8BE2', 'b-ask'],
+        ask:  ['\u95EE\u8BE2', 'b-ask'],
         dm:   ['\u79C1\u4FE1', 'b-dm'],
         broadcast: ['\u5E7F\u64AD', 'b-bc'],
-        system: ['\u7CFB\u7EDF', 'b-sys'],
+        system: ['\u52A8\u6001', 'b-sys'],
+        work: ['\u5DE5\u4F5C', 'b-work'],
       };
-      const [label, cls] = kindMap[ev.kind] || ['\u6D88\u606F', 'b-task'];
-      const toNames = (ev.toPeerIds || ['*']).map(id => resolvePeerDisplayName(ev.roomId, id)).join(', ');
-      const text = chkPrivacy.checked ? '[\u9690\u79C1\u8131\u654F]' : (ev.summary || '');
-      const div = document.createElement('div');
-      div.className = 'feed-item';
-      div.innerHTML =
-        '<div class="feed-meta"><span class="badge ' + cls + '">' + label + '</span><span>' + escapeHtml(ev.roomId) + ' \xB7 ' + formatTime(ev.ts) + '</span></div>' +
-        '<div class="feed-route">' + escapeHtml(ev.fromName || ev.fromPeerId) + ' \u2192 ' + escapeHtml(toNames) + '</div>' +
-        '<div class="feed-text">' + escapeHtml(text) + '</div>';
-      feedEl.prepend(div);
-      while (feedEl.children.length > 50) feedEl.removeChild(feedEl.lastChild);
+      const frag = document.createDocumentFragment();
+      for (const it of liveFeedItems) {
+        const age = now - it.addedAt;
+        let alpha = 1;
+        if (age > LIVE_FEED_HOLD_MS) {
+          alpha = Math.max(0, 1 - (age - LIVE_FEED_HOLD_MS) / LIVE_FEED_FADE_MS);
+        }
+        const [label, cls] = kindMap[it.kind] || ['\u6D88\u606F', 'b-task'];
+        const text = chkPrivacy.checked ? (it.kind === 'system' ? it.text : '[\u9690\u79C1\u8131\u654F]') : (it.text || '');
+        const div = document.createElement('div');
+        div.className = 'live-feed-item';
+        div.style.opacity = alpha.toFixed(3);
+        div.innerHTML =
+          '<span class="badge ' + cls + '">' + label + '</span> ' +
+          '<span class="feed-route">' + escapeHtml(it.title || '') + '</span>' +
+          (text ? '<span class="feed-text">' + escapeHtml(shortLabel(text, 64)) + '</span>' : '');
+        frag.appendChild(div);
+      }
+      feedEl.innerHTML = '';
+      feedEl.appendChild(frag);
+    }
+
+    function tickLiveFeedFade() {
+      if (liveFeedItems.length === 0) return;
+      const now = Date.now();
+      if (now - liveFeedTickAt < 350) return;
+      liveFeedTickAt = now;
+      renderLiveFeedOverlay(now);
+    }
+
+    function appendFeedItem(ev, opts) {
+      const silentOverlay = Boolean(opts && opts.historyOnly);
+      const toIds = Array.isArray(ev.toPeerIds) && ev.toPeerIds.length > 0 ? ev.toPeerIds : ['*'];
+      const toNames = toIds.map(id => resolvePeerDisplayName(ev.roomId, id)).join(', ');
+      const fromLabel = ev.fromName || ev.fromPeerId || '\u6210\u5458';
+      const ts = ev.ts || Date.now();
+      const summary = ev.summary || '';
+
+      // 1. Always record into sender's & recipient(s)' per-session activity history for the right drawer!
+      if (ev.fromPeerId) {
+        recordSessionActivity(ev.fromPeerId, {
+          dedupKey: 'out:' + ev.id,
+          kind: ev.kind || 'task',
+          dir: 'out',
+          title: '\u53D1\u7ED9 ' + toNames,
+          text: summary,
+          roomId: ev.roomId,
+          ts,
+        });
+      }
+      if (toIds.includes('*')) {
+        for (const a of actors) {
+          if (a.roomId === ev.roomId && a.peerId && a.peerId !== ev.fromPeerId) {
+            recordSessionActivity(a.peerId, {
+              dedupKey: 'in:' + ev.id + ':' + a.peerId,
+              kind: ev.kind || 'broadcast',
+              dir: 'in',
+              title: '\u6536\u5230 ' + fromLabel + ' \u5E7F\u64AD',
+              text: summary,
+              roomId: ev.roomId,
+              ts,
+            });
+          }
+        }
+      } else {
+        for (const tid of toIds) {
+          if (!tid || tid === ev.fromPeerId) continue;
+          recordSessionActivity(tid, {
+            dedupKey: 'in:' + ev.id + ':' + tid,
+            kind: ev.kind || 'task',
+            dir: 'in',
+            title: '\u6536\u5230 ' + fromLabel,
+            text: summary,
+            roomId: ev.roomId,
+            ts,
+          });
+        }
+      }
+
+      // 2. Push fresh events onto the transparent auto-fading livestream overlay (skip stale snapshot replays > 25s old)
+      if (!silentOverlay && Date.now() - ts < 25_000) {
+        pushLiveFeedEntry({
+          kind: ev.kind || 'task',
+          title: fromLabel + ' \u2192 ' + toNames,
+          text: summary,
+          ts,
+        });
+      }
+    }
+
+    function renderFeedList() {
+      renderLiveFeedOverlay(Date.now());
+      if (selectedId) {
+        const sel = actorById.get(selectedId);
+        if (sel) refreshSelectedSessionLogDom(sel);
+      }
     }
 
     function spawnDepartureEffect(actor, kind) {
@@ -13594,6 +14335,27 @@ function renderGatewayUiHtml(uiActionToken = "") {
 
     function handlePresenceEvent(ev) {
       if (!ev || !ev.roomId || !ev.peerId) return;
+      const who = ev.displayName || ev.peerId;
+      const presLabel =
+        ev.kind === 'join' ? '\u52A0\u5165\u623F\u95F4 ' + ev.roomId
+        : ev.kind === 'kicked' ? '\u88AB\u79FB\u51FA\u623F\u95F4 ' + ev.roomId
+        : ev.kind === 'window_closed' ? '\u7A97\u53E3\u5173\u95ED\u4E0B\u7EBF'
+        : ev.kind === 'timeout' ? '\u5FC3\u8DF3\u8D85\u65F6\u65AD\u5F00'
+        : '\u79BB\u5F00\u623F\u95F4 ' + ev.roomId;
+      recordSessionActivity(ev.peerId, {
+        dedupKey: 'pres:' + ev.kind + ':' + ev.roomId + ':' + Math.floor((ev.ts || Date.now()) / 2000),
+        kind: 'system',
+        title: ev.kind === 'join' ? '\u5165\u623F\u62A5\u5230' : '\u79BB\u623F\u52A8\u6001',
+        text: presLabel,
+        roomId: ev.roomId,
+        ts: ev.ts || Date.now(),
+      });
+      pushLiveFeedEntry({
+        kind: 'system',
+        title: who,
+        text: presLabel,
+        ts: ev.ts || Date.now(),
+      });
       if (ev.kind === 'kicked' || ev.kind === 'leave' || ev.kind === 'window_closed' || ev.kind === 'timeout') {
         recentLeaveKinds.set(ev.roomId + '\x00' + ev.peerId, { kind: ev.kind, ts: Date.now() });
         // If actor is currently on canvas, play immediate departure effect and remove so it feels instant!
@@ -15829,10 +16591,14 @@ function renderGatewayUiHtml(uiActionToken = "") {
         ctx.fillText(shortLabel(titleStr, 28), rf.x + 31, rf.y + rf.headH * 0.5);
 
         const roleBadge = rf.paired ? '\u8DE8\u673A\u7ED1\u5B9A \xB7 ' : '\u5916\u90E8\u8BBF\u5BA2 \xB7 ';
+        const offlineCnt = Math.max(0, (rf.totalPeers || 0) - (rf.peerCount || 0));
+        const countLabel = offlineCnt > 0
+          ? (rf.peerCount + ' \u5728\u7EBF / ' + offlineCnt + ' \u79BB\u7EBF')
+          : (rf.peerCount + ' \u5728\u7EBF');
         ctx.fillStyle = rf.paired ? '#38bdf8' : '#94a3b8';
         ctx.font = '600 10.5px -apple-system, system-ui, sans-serif';
         ctx.textAlign = 'right';
-        ctx.fillText(roleBadge + rf.peerCount + ' \u5728\u7EBF', rf.x + rf.w - 14, rf.y + rf.headH * 0.5);
+        ctx.fillText(roleBadge + countLabel, rf.x + rf.w - 14, rf.y + rf.headH * 0.5);
         ctx.restore();
       }
     }
@@ -16444,61 +17210,566 @@ function renderGatewayUiHtml(uiActionToken = "") {
       bindCommandBoxEvents(a, 'float', cmdFloatBar);
     }
 
-    function renderInspector() {
-      const a = selectedId ? actorById.get(selectedId) : null;
-      if (!a) {
-        btnFollow.style.display = 'none';
-        inspectorEl.innerHTML = '<div style="color:var(--muted)">\u70B9\u51FB\u4EFB\u610F\u5C0F\u4EBA\u6216\u5DE5\u4F4D\u67E5\u770B\u5B9E\u65F6\u72B6\u6001\u3001\u4E0B\u53D1\u6307\u4EE4\u3001\u67E5\u770B CLI/GUI \u5F62\u6001\u4E0E\u5F53\u524D\u52A8\u6001\u3002</div>';
-        renderFloatingCommandBar(null);
+    // Per-session timeline store (merges full-text roomMessage events, local process output events, and status events)
+    const sessionTimelineMap = new Map();
+    const sessionTimelineDedup = new Map();
+    const liveStreamEnabledKeys = new Set();
+    let activeOutputStreamAbort = null;
+    let activeOutputStreamKey = null;
+    let drawerRenderedActorId = null;
+    let drawerFilter = 'all'; // 'all' | 'chat' | 'tool' | 'thinking'
+    let drawerStickyBottom = true;
+    let drawerUnreadCount = 0;
+    let pendingTimelineFlushRaf = null;
+    let pendingTimelineNodes = [];
+
+    function timelineKeyForActor(a) {
+      return a ? (a.peerId || a.soloId || a.id) : '';
+    }
+
+    function matchesDrawerFilter(entry) {
+      if (drawerFilter === 'all') return true;
+      if (drawerFilter === 'chat') return entry.category === 'chat' || entry.category === 'system';
+      if (drawerFilter === 'tool') return entry.category === 'tool';
+      if (drawerFilter === 'thinking') return entry.category === 'thinking';
+      return true;
+    }
+
+    function buildTimelineNode(entry) {
+      const text = chkPrivacy.checked && entry.category !== 'system'
+        ? '[\u9690\u79C1\u8131\u654F]'
+        : (entry.text || '');
+
+      if (entry.category === 'system') {
+        const div = document.createElement('div');
+        div.className = 'tl-sys';
+        div.textContent = (entry.title ? entry.title + ' \xB7 ' : '') + (text || '') + '  ' + formatTime(entry.ts);
+        return div;
+      }
+
+      if (entry.category === 'thinking') {
+        const det = document.createElement('details');
+        det.className = 'tl-thinking';
+        const sum = document.createElement('summary');
+        sum.innerHTML = '<span>\uD83D\uDCAD \u601D\u8003\u8FC7\u7A0B</span><span class="tl-msg-time">' + formatTime(entry.ts) + '</span>';
+        const pre = document.createElement('pre');
+        pre.textContent = text;
+        det.appendChild(sum);
+        det.appendChild(pre);
+        return det;
+      }
+
+      if (entry.category === 'tool') {
+        const det = document.createElement('details');
+        det.className = 'tl-tool';
+        const icon = entry.status === 'error' ? '\u2717' : entry.status === 'ok' ? '\u2713' : '\u2699';
+        const dur = typeof entry.durationMs === 'number' ? (' \xB7 ' + (entry.durationMs / 1000).toFixed(1) + 's') : '';
+        const sum = document.createElement('summary');
+        sum.innerHTML =
+          '<span>' + icon + ' ' + escapeHtml(entry.tool || entry.title || '\u5DE5\u5177') + escapeHtml(dur) + '</span>' +
+          '<span class="tl-msg-time">' + formatTime(entry.ts) + '</span>';
+        if (text) {
+          const pre = document.createElement('pre');
+          pre.textContent = text;
+          det.appendChild(sum);
+          det.appendChild(pre);
+        } else {
+          det.appendChild(sum);
+        }
+        return det;
+      }
+
+      const div = document.createElement('div');
+      div.className = 'tl-msg ' + (entry.mine ? 'mine' : 'peer');
+      const badgeCls = entry.kind === 'dm' ? 'b-dm' : entry.kind === 'broadcast' ? 'b-bc' : entry.kind === 'ask' ? 'b-ask' : 'b-task';
+      const badgeTxt = entry.mine ? '\uD83D\uDC64 \u6211' : (entry.badge || (entry.kind === 'dm' ? '\u79C1\u4FE1' : entry.kind === 'broadcast' ? '\u5E7F\u64AD' : '\u56DE\u590D'));
+      div.innerHTML =
+        '<div class="tl-msg-head">' +
+          '<span class="badge ' + badgeCls + '">' + escapeHtml(badgeTxt) + '</span>' +
+          '<span class="tl-msg-sender">' + escapeHtml(entry.title || '') + '</span>' +
+          '<span class="tl-msg-time">' + formatTime(entry.ts) + '</span>' +
+        '</div>' +
+        '<div class="tl-msg-body">' + escapeHtml(text) + '</div>';
+      return div;
+    }
+
+    function flushPendingTimelineNodes() {
+      pendingTimelineFlushRaf = null;
+      const listEl = document.getElementById('chatTimeline');
+      if (!listEl || pendingTimelineNodes.length === 0) {
+        pendingTimelineNodes = [];
         return;
       }
-      // Avoid clobbering the user's cursor/IME composition while typing inside the inspector command box!
-      const activeEl = document.activeElement;
-      if (activeEl && inspectorEl.contains(activeEl) && activeEl.classList.contains('cmd-input') && activeEl.getAttribute('data-actor-id') === a.id) {
-        renderFloatingCommandBar(a);
+      const emptyEl = listEl.querySelector('.tl-empty');
+      if (emptyEl) emptyEl.remove();
+
+      const frag = document.createDocumentFragment();
+      let addedCount = 0;
+      for (const entry of pendingTimelineNodes) {
+        if (!matchesDrawerFilter(entry)) continue;
+        frag.appendChild(buildTimelineNode(entry));
+        addedCount++;
+      }
+      pendingTimelineNodes = [];
+      if (addedCount === 0) return;
+
+      listEl.appendChild(frag);
+      while (listEl.childElementCount > 200) {
+        listEl.removeChild(listEl.firstElementChild);
+      }
+
+      if (drawerStickyBottom) {
+        listEl.scrollTop = listEl.scrollHeight;
+      } else {
+        drawerUnreadCount += addedCount;
+        const jumpBtn = document.getElementById('chatJumpBtn');
+        if (jumpBtn) {
+          jumpBtn.textContent = '\u2193 ' + drawerUnreadCount + ' \u6761\u65B0\u5185\u5BB9';
+          jumpBtn.classList.add('show');
+        }
+      }
+    }
+
+    function appendSessionTimelineEntry(key, entry) {
+      if (!key) return;
+      let dedup = sessionTimelineDedup.get(key);
+      if (!dedup) {
+        dedup = new Set();
+        sessionTimelineDedup.set(key, dedup);
+      }
+      if (entry.dedupKey) {
+        if (dedup.has(entry.dedupKey)) return;
+        dedup.add(entry.dedupKey);
+        if (dedup.size > 400) {
+          const first = dedup.values().next().value;
+          if (first) dedup.delete(first);
+        }
+      }
+      let list = sessionTimelineMap.get(key);
+      if (!list) {
+        list = [];
+        sessionTimelineMap.set(key, list);
+      }
+      list.push(entry);
+      if (list.length > 200) list.shift();
+
+      if (selectedId) {
+        const sel = actorById.get(selectedId);
+        if (sel && timelineKeyForActor(sel) === key && drawerRenderedActorId === sel.id) {
+          pendingTimelineNodes.push(entry);
+          if (!pendingTimelineFlushRaf) {
+            pendingTimelineFlushRaf = requestAnimationFrame(flushPendingTimelineNodes);
+          }
+        }
+      }
+    }
+
+    function handleRoomMessageEvent(ev) {
+      if (!ev || !ev.roomId || !ev.id) return;
+      const mentions = Array.isArray(ev.mentions) ? ev.mentions : [];
+      const isHuman = ev.originKind === 'human' || String(ev.fromName || '').includes('HumanUI');
+      const cleanText = String(ev.text || '').replace(/^[\u4EBA\u7C7B\u63A7\u5236\u53F0]s*/, '');
+      const fromLabel = isHuman ? '\u4EBA\u7C7B\u63A7\u5236\u53F0' : (ev.fromName || ev.fromPeerId || '\u6210\u5458');
+      const toTargets = ev.dmTo ? [ev.dmTo] : (mentions.length > 0 ? mentions : ['*']);
+
+      // Record on sender's timeline
+      if (ev.fromPeerId) {
+        const toLabel = toTargets.map(id => resolvePeerDisplayName(ev.roomId, id)).join(', ');
+        appendSessionTimelineEntry(ev.fromPeerId, {
+          dedupKey: 'rm:out:' + ev.id,
+          category: 'chat',
+          kind: ev.kind || 'task',
+          mine: false,
+          badge: '\u53D1\u51FA',
+          title: fromLabel + ' \u2192 ' + toLabel,
+          text: cleanText,
+          ts: ev.ts || Date.now(),
+        });
+      }
+
+      // Record on each recipient's timeline (if sent by HumanUI, mark mine=true so it renders on the right!)
+      if (toTargets.includes('*')) {
+        for (const a of actors) {
+          if (a.roomId === ev.roomId && a.peerId && a.peerId !== ev.fromPeerId) {
+            appendSessionTimelineEntry(a.peerId, {
+              dedupKey: 'rm:in:' + ev.id + ':' + a.peerId,
+              category: 'chat',
+              kind: ev.kind || 'broadcast',
+              mine: isHuman,
+              badge: isHuman ? '\uD83D\uDC64 \u6211' : '\u6536\u5230\u5E7F\u64AD',
+              title: isHuman ? '\u6211 \u2192 ' + a.name : fromLabel,
+              text: cleanText,
+              ts: ev.ts || Date.now(),
+            });
+          }
+        }
+      } else {
+        for (const tid of toTargets) {
+          if (!tid || tid === ev.fromPeerId) continue;
+          appendSessionTimelineEntry(tid, {
+            dedupKey: 'rm:in:' + ev.id + ':' + tid,
+            category: 'chat',
+            kind: ev.kind || 'task',
+            mine: isHuman,
+            badge: isHuman ? '\uD83D\uDC64 \u6211' : '\u6536\u5230',
+            title: isHuman ? '\u6211' : fromLabel,
+            text: cleanText,
+            ts: ev.ts || Date.now(),
+          });
+        }
+      }
+    }
+
+    function stopSessionOutputStream() {
+      if (activeOutputStreamAbort) {
+        try { activeOutputStreamAbort.abort(); } catch {}
+        activeOutputStreamAbort = null;
+      }
+      activeOutputStreamKey = null;
+    }
+
+    async function fetchRoomMessagesHistoryForActor(a) {
+      if (!a || demoMode || a.actorKind !== 'peer' || !a.roomId || a.roomId === '__plaza__') return;
+      try {
+        const qs = new URLSearchParams({ roomId: a.roomId, peerId: a.peerId, limit: '100' });
+        const res = await fetch('/ui/room-messages?' + qs.toString(), { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.ok && Array.isArray(data.messages)) {
+          for (const m of data.messages) {
+            handleRoomMessageEvent(m);
+          }
+        }
+      } catch {}
+    }
+
+    async function startSessionOutputStream(a) {
+      stopSessionOutputStream();
+      if (!a || demoMode) return;
+      const key = a.sessionKey || a.peerId || a.soloId || '';
+      if (!key) return;
+      const timelineKey = timelineKeyForActor(a);
+      const ac = new AbortController();
+      activeOutputStreamAbort = ac;
+      activeOutputStreamKey = timelineKey;
+
+      const qs = new URLSearchParams({ key });
+      if (a.roomId && a.roomId !== '__plaza__') qs.set('roomId', a.roomId);
+      if (a.actorKind === 'solo') qs.set('allowSolo', '1');
+
+      try {
+        const res = await fetch('/ui/session-output/stream?' + qs.toString(), {
+          method: 'GET',
+          headers: { 'X-ABG-UI-Token': uiActionToken },
+          signal: ac.signal,
+        });
+        if (!res.ok || !res.body) {
+          appendSessionTimelineEntry(timelineKey, {
+            dedupKey: 'out-err:' + Date.now(),
+            category: 'system',
+            title: '\u8FC7\u7A0B\u900F\u89C6',
+            text: '\u65E0\u6CD5\u5F00\u542F\u5B9E\u65F6\u8FC7\u7A0B\u900F\u89C6 (' + res.status + ')',
+            ts: Date.now(),
+          });
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (!ac.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let sep = buf.indexOf('\\n\\n');
+          while (sep !== -1) {
+            const block = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let evName = 'message';
+            let dataStr = '';
+            for (const line of block.split('\\n')) {
+              if (line.startsWith('event:')) evName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (dataStr) {
+              try {
+                const payload = JSON.parse(dataStr);
+                if (evName === 'meta') {
+                  if (payload.source === 'unsupported') {
+                    appendSessionTimelineEntry(timelineKey, {
+                      dedupKey: 'out-meta:' + timelineKey + ':unsupported',
+                      category: 'system',
+                      title: '\u8FC7\u7A0B\u900F\u89C6',
+                      text: payload.reason || '\u8BE5\u7C7B\u578B\u4F1A\u8BDD\u4E0D\u652F\u6301\u672C\u5730\u8FC7\u7A0B\u6D41\uFF0C\u5DF2\u663E\u793A\u623F\u95F4\u5B8C\u6574\u56DE\u590D',
+                      ts: Date.now(),
+                    });
+                  } else {
+                    appendSessionTimelineEntry(timelineKey, {
+                      dedupKey: 'out-meta:' + timelineKey + ':' + payload.source,
+                      category: 'system',
+                      title: '\u8FC7\u7A0B\u900F\u89C6\u5DF2\u8FDE\u63A5',
+                      text: '\u6570\u636E\u6E90: ' + payload.source + '\uFF08\u81EA\u52A8\u8131\u654F\uFF09',
+                      ts: Date.now(),
+                    });
+                  }
+                } else if (evName === 'output' && Array.isArray(payload.events)) {
+                  for (const oev of payload.events) {
+                    const cat =
+                      oev.kind === 'thinking' ? 'thinking'
+                      : (oev.kind === 'tool_call' || oev.kind === 'tool_result') ? 'tool'
+                      : oev.kind === 'turn_end' ? 'system'
+                      : 'chat';
+                    appendSessionTimelineEntry(timelineKey, {
+                      dedupKey: 'so:' + timelineKey + ':' + oev.seq + ':' + oev.kind,
+                      category: cat,
+                      kind: oev.kind === 'user' ? 'task' : 'broadcast',
+                      mine: oev.kind === 'user',
+                      badge: oev.kind === 'user' ? '\u8F93\u5165' : '\u5B9E\u65F6\u8F93\u51FA',
+                      title: oev.kind === 'user' ? '\u4F1A\u8BDD\u8F93\u5165' : (oev.tool || a.name),
+                      tool: oev.tool,
+                      status: oev.status,
+                      durationMs: oev.durationMs,
+                      text: oev.text || '',
+                      ts: oev.ts || Date.now(),
+                    });
+                  }
+                }
+              } catch {}
+            }
+            sep = buf.indexOf('\\n\\n');
+          }
+        }
+      } catch {
+        /* aborted or closed */
+      }
+    }
+
+    function rerenderFullChatTimeline(a) {
+      const listEl = document.getElementById('chatTimeline');
+      if (!listEl || !a) return;
+      const key = timelineKeyForActor(a);
+      const items = (sessionTimelineMap.get(key) || []).filter(matchesDrawerFilter);
+      listEl.innerHTML = '';
+      drawerUnreadCount = 0;
+      const jumpBtn = document.getElementById('chatJumpBtn');
+      if (jumpBtn) jumpBtn.classList.remove('show');
+      if (items.length === 0) {
+        listEl.innerHTML = '<div class="tl-empty">\u6682\u65E0\u8BB0\u5F55\u3002\u76F4\u63A5\u5728\u4E0B\u65B9\u8F93\u5165\u6D88\u606F\u5373\u53EF\u5411 ' + escapeHtml(a.name) + ' \u53D1\u8D77\u5BF9\u8BDD\uFF1B\u672C\u5730 Claude / Codex / T-Coder \u8FD8\u53EF\u70B9\u51FB\u4E0A\u65B9\u300C\u5F00\u542F\u8FC7\u7A0B\u900F\u89C6\u300D\u5B9E\u65F6\u67E5\u770B\u601D\u8003\u4E0E\u5DE5\u5177\u8F93\u51FA\u3002</div>';
         return;
       }
-      btnFollow.style.display = 'inline-block';
+      const frag = document.createDocumentFragment();
+      for (const it of items) {
+        frag.appendChild(buildTimelineNode(it));
+      }
+      listEl.appendChild(frag);
+      drawerStickyBottom = true;
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+
+    function refreshSelectedSessionLogDom(a) {
+      // Kept for compatibility when privacy toggle changes
+      if (a && drawerRenderedActorId === a.id) rerenderFullChatTimeline(a);
+    }
+
+    function closeInspectorDrawer() {
+      stopSessionOutputStream();
+      selectedId = null;
+      drawerRenderedActorId = null;
+      followSelected = false;
+      btnFollow.classList.remove('active');
+      renderInspector();
+    }
+
+    function updateDrawerMetaOnly(a) {
+      const metaEl = document.getElementById('drawerMetaBox');
+      if (!metaEl || !a) return;
       const style = AGENT_STYLE[a.agent] || AGENT_STYLE.unknown;
       const stateLabels = { idle: '\u7A7A\u95F2\u4F11\u606F', busy: '\u5FD9\u788C\u5DE5\u4F5C', super: '\u9AD8\u9891\u7206\u5FD9', sleep: '\u5F85\u6062\u590D(\u63A8\u9001\u672A\u8FDE)', offline: '\u5DF2\u79BB\u7EBF' };
-      const idleSub = a.state === 'idle'
-        ? (a.idleMode === 'heading' ? '\uFF08\u8D70\u5411\u5DE5\u4F4D\uFF09' : a.idleMode === 'slack' ? '\uFF08\u5DE5\u4F4D\u6478\u9C7C\u4E2D\uFF09' : a.idleMode === 'chat' ? '\uFF08\u6B63\u5728\u5520\u55D1\uFF09' : '\uFF08\u56DB\u5904\u6E9C\u8FBE\uFF09')
-        : '';
-      const trustLabels = { local: '\u672C\u673A\u8FDB\u7A0B', paired: '\u8DE8\u673A\u7ED1\u5B9A (' + (a.pairedMachineLabel || a.remoteHost || '\u5DF2\u914D\u5BF9') + ')', external: '\u5916\u90E8\u8BBF\u5BA2 (' + (a.remoteHost || '\u8FDC\u7A0B') + ')' };
-      const surfLabel = a.surface === 'gui' ? 'GUI \u684C\u9762\u5BA2\u6237\u7AEF' : 'CLI \u547D\u4EE4\u884C\u7EC8\u7AEF';
+      const surfLabel = a.surface === 'gui' ? 'GUI' : 'CLI';
       const surfClass = a.surface === 'gui' ? 'tag tag-gui' : 'tag tag-cli';
       const roomLabel = a.roomId === '__plaza__' ? '\u672A\u5165\u623F\u5EAD\u9662' : a.roomId;
-
       const idleLongText = (a.state !== 'busy' && a.state !== 'super' && a.lastWorkedAt)
         ? formatIdleDuration(a.lastWorkedAt, false)
         : '';
-
-      inspectorEl.innerHTML =
+      metaEl.innerHTML =
         '<div class="title"><span class="dot-sw" style="background:' + (STATUS_COLOR[a.state] || '#94a3b8') + '"></span>' + escapeHtml(a.name) + '</div>' +
-        buildCommandBoxHtml(a, 'insp') +
-        '<div class="tags" style="margin-top:8px">' +
+        '<div class="tags">' +
           (a.isLeader ? '<span class="tag tag-leader">\u2605 Leader</span>' : '') +
           '<span class="tag">' + escapeHtml(style.name) + '</span>' +
           '<span class="' + surfClass + '">' + surfLabel + '</span>' +
-          '<span class="tag">' + (stateLabels[a.state] || a.state) + idleSub + '</span>' +
+          '<span class="tag">' + (stateLabels[a.state] || a.state) + '</span>' +
           '<span class="tag">' + escapeHtml(roomLabel) + '</span>' +
-          (a.modeTag ? '<span class="tag">' + escapeHtml(a.modeTag) + '</span>' : '') +
         '</div>' +
-        '<div style="color:var(--muted);font-size:11.5px">' +
-          '<div>\u5F52\u5C5E: ' + escapeHtml(trustLabels[a.trust] || a.trust) + (a.pid ? ' \xB7 PID ' + a.pid : '') + '</div>' +
-          (idleLongText ? '<div style="color:' + ((Date.now() - a.lastWorkedAt) >= 24 * 3600 * 1000 ? '#f43f5e' : '#f59e0b') + '">\u6478\u9C7C\u65F6\u957F: ' + escapeHtml(idleLongText) + '</div>' : '') +
+        '<div class="drawer-meta-details">' +
           (a.role ? '<div>\u804C\u8D23: ' + escapeHtml(a.role) + '</div>' : '') +
           (a.activitySummary ? '<div>\u52A8\u6001: ' + escapeHtml(a.activitySummary) + '</div>' : '') +
-          (a.cwd ? '<div>\u76EE\u5F55: ' + escapeHtml(a.cwd) + '</div>' : '') +
-          (a.state === 'sleep' && a.agent === 'agy'
-            ? '<div style="color:#f59e0b;margin-top:4px">\u63D0\u793A: \u63A8\u9001\u901A\u9053\u672A\u8FDE\uFF08\u65E7\u7A97\u53E3\u5DF2\u5173\uFF0C\u6216\u4E3A\u72EC\u7ACB agy CLI \u9700\u5728\u8BE5\u7A97\u53E3\u8DD1\u4E00\u6B21 /abg who \u91CD\u8FDE\uFF1B\u82E5\u786E\u8BA4\u5E9F\u5F03\u53EF\u7528 /abg kick \u79FB\u51FA\uFF09</div>'
-            : '') +
+          (idleLongText ? '<div style="color:' + ((Date.now() - a.lastWorkedAt) >= 24 * 3600 * 1000 ? '#f43f5e' : '#f59e0b') + '">\u7A7A\u95F2\u65F6\u957F: ' + escapeHtml(idleLongText) + '</div>' : '') +
           (a.mailboxCount > 0 ? '<div style="color:#f43f5e">\u79BB\u7EBF\u4FE1\u7B52\u79EF\u538B: ' + a.mailboxCount + ' \u6761</div>' : '') +
         '</div>' +
         buildInspectorActionsHtml(a);
-      bindCommandBoxEvents(a, 'insp', inspectorEl);
       bindInspectorActions(a);
+    }
+
+    function renderInspector() {
+      const a = selectedId ? actorById.get(selectedId) : null;
+      if (!a) {
+        stopSessionOutputStream();
+        drawerRenderedActorId = null;
+        if (inspectorDrawer) {
+          inspectorDrawer.classList.remove('open');
+          inspectorDrawer.setAttribute('aria-hidden', 'true');
+        }
+        btnFollow.style.display = 'none';
+        inspectorEl.innerHTML = '<div style="color:var(--muted);padding:12px">\u70B9\u51FB\u4EFB\u610F\u5C0F\u4EBA\u6216\u5DE5\u4F4D\u5373\u53EF\u76F4\u63A5\u5BF9\u8BDD\u5E76\u67E5\u770B\u8F93\u51FA\u3002</div>';
+        renderFloatingCommandBar(null);
+        return;
+      }
+      if (inspectorDrawer) {
+        inspectorDrawer.classList.add('open');
+        inspectorDrawer.setAttribute('aria-hidden', 'false');
+      }
+      btnFollow.style.display = 'inline-block';
+
+      // If the SAME actor is already mounted in the drawer, ONLY refresh the top metadata strip \u2014
+      // NEVER clobber the chat timeline scroll position or the user's typing textarea!
+      if (drawerRenderedActorId === a.id && document.getElementById('chatTimeline')) {
+        updateDrawerMetaOnly(a);
+        renderFloatingCommandBar(a);
+        return;
+      }
+
+      drawerRenderedActorId = a.id;
+      drawerStickyBottom = true;
+      drawerUnreadCount = 0;
+      const tKey = timelineKeyForActor(a);
+      const streamOn = liveStreamEnabledKeys.has(tKey);
+      const canChat = !demoMode && a.actorKind === 'peer' && a.roomId && a.roomId !== '__plaza__';
+      const draft = cmdDraftByActorId.get(a.id) || '';
+      const chipsHtml = QUICK_CMD_PRESETS.map(
+        (c, idx) => '<button type="button" class="cmd-chip" data-cmd-prefix="insp" data-cmd-idx="' + idx + '">' + escapeHtml(c.label) + '</button>'
+      ).join('');
+
+      inspectorEl.innerHTML =
+        '<div id="drawerMetaBox" class="drawer-meta"></div>' +
+        '<div class="drawer-toolbar">' +
+          '<div class="filter-pills">' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'all' ? ' active' : '') + '" data-tl-filter="all">\u5168\u90E8</button>' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'chat' ? ' active' : '') + '" data-tl-filter="chat">\u5BF9\u8BDD</button>' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'tool' ? ' active' : '') + '" data-tl-filter="tool">\u5DE5\u5177</button>' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'thinking' ? ' active' : '') + '" data-tl-filter="thinking">\u601D\u8003</button>' +
+          '</div>' +
+          '<button type="button" id="btnStreamOutput" class="stream-toggle-btn' + (streamOn ? ' active' : '') + '" title="\u6309\u9700\u5F00\u542F\u672C\u673A Claude / Codex / T-Coder \u5B9E\u65F6\u601D\u8003\u4E0E\u5DE5\u5177\u8FC7\u7A0B\u8F93\u51FA\u900F\u89C6">' +
+            (streamOn ? '\u25CF \u8FC7\u7A0B\u900F\u89C6\u4E2D' : '\u25CB \u5F00\u542F\u8FC7\u7A0B\u900F\u89C6') +
+          '</button>' +
+        '</div>' +
+        '<div class="chat-timeline-wrap">' +
+          '<div id="chatTimeline" class="chat-timeline"></div>' +
+          '<button type="button" id="chatJumpBtn" class="chat-jump-btn">\u2193 \u65B0\u5185\u5BB9</button>' +
+        '</div>' +
+        (canChat
+          ? ('<div class="chat-composer">' +
+              '<div class="cmd-chips">' + chipsHtml + '</div>' +
+              '<textarea id="inspCmdInput" class="chat-textarea" data-actor-id="' + escapeHtml(a.id) + '" placeholder="\u5411 ' + escapeHtml(formatActorCommandTarget(a)) + ' \u53D1\u6D88\u606F\uFF08Enter \u53D1\u9001 \xB7 Shift+Enter \u6362\u884C\uFF09\u2026">' + escapeHtml(draft) + '</textarea>' +
+              '<div class="chat-composer-foot">' +
+                '<span style="font-size:10.5px;color:var(--muted)">\u4EE5 \uD83D\uDC64 \u4EBA\u7C7B\u63A7\u5236\u53F0 \u72EC\u7ACB\u8EAB\u4EFD\u53D1\u9001</span>' +
+                '<button type="button" id="inspCmdSend" class="cmd-send">\u53D1\u9001\u6D88\u606F</button>' +
+              '</div>' +
+            '</div>')
+          : '');
+
+      updateDrawerMetaOnly(a);
+      rerenderFullChatTimeline(a);
+
+      // Bind filter pills
+      const pills = inspectorEl.querySelectorAll('.filter-pill[data-tl-filter]');
+      for (const pill of pills) {
+        pill.onclick = () => {
+          drawerFilter = pill.getAttribute('data-tl-filter') || 'all';
+          for (const p of pills) p.classList.toggle('active', p === pill);
+          rerenderFullChatTimeline(a);
+        };
+      }
+
+      // Bind sticky-bottom scroll watcher + jump button
+      const listEl = document.getElementById('chatTimeline');
+      const jumpBtn = document.getElementById('chatJumpBtn');
+      if (listEl) {
+        listEl.onscroll = () => {
+          const distFromBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+          drawerStickyBottom = distFromBottom <= 48;
+          if (drawerStickyBottom && jumpBtn) {
+            drawerUnreadCount = 0;
+            jumpBtn.classList.remove('show');
+          }
+        };
+      }
+      if (jumpBtn && listEl) {
+        jumpBtn.onclick = () => {
+          drawerStickyBottom = true;
+          drawerUnreadCount = 0;
+          jumpBtn.classList.remove('show');
+          listEl.scrollTop = listEl.scrollHeight;
+        };
+      }
+
+      // Bind opt-in process output stream toggle
+      const btnStream = document.getElementById('btnStreamOutput');
+      if (btnStream) {
+        btnStream.onclick = () => {
+          if (liveStreamEnabledKeys.has(tKey)) {
+            liveStreamEnabledKeys.delete(tKey);
+            stopSessionOutputStream();
+            btnStream.classList.remove('active');
+            btnStream.textContent = '\u25CB \u5F00\u542F\u8FC7\u7A0B\u900F\u89C6';
+          } else {
+            liveStreamEnabledKeys.add(tKey);
+            btnStream.classList.add('active');
+            btnStream.textContent = '\u25CF \u8FC7\u7A0B\u900F\u89C6\u4E2D';
+            void startSessionOutputStream(a);
+          }
+        };
+      }
+
+      // Bind textarea composer (Enter sends, Shift+Enter newline)
+      if (canChat) {
+        const inputEl = document.getElementById('inspCmdInput');
+        const sendBtnEl = document.getElementById('inspCmdSend');
+        if (inputEl) {
+          inputEl.oninput = () => { cmdDraftByActorId.set(a.id, inputEl.value); };
+          inputEl.onkeydown = (ev) => {
+            ev.stopPropagation();
+            if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+              ev.preventDefault();
+              void sendDirectCommandToActor(a, inputEl.value, inputEl, sendBtnEl);
+            } else if (ev.key === 'Escape') {
+              inputEl.blur();
+            }
+          };
+        }
+        if (sendBtnEl) {
+          sendBtnEl.onclick = () => {
+            void sendDirectCommandToActor(a, inputEl ? inputEl.value : '', inputEl, sendBtnEl);
+          };
+        }
+        const chips = inspectorEl.querySelectorAll('.cmd-chip[data-cmd-prefix="insp"]');
+        for (const chip of chips) {
+          chip.onclick = () => {
+            const idx = Number(chip.getAttribute('data-cmd-idx'));
+            const preset = QUICK_CMD_PRESETS[idx];
+            if (!preset || !inputEl) return;
+            inputEl.value = preset.text;
+            cmdDraftByActorId.set(a.id, preset.text);
+            inputEl.focus();
+          };
+        }
+      }
+
       renderFloatingCommandBar(a);
+      void fetchRoomMessagesHistoryForActor(a);
+      if (streamOn) {
+        void startSessionOutputStream(a);
+      } else {
+        stopSessionOutputStream();
+      }
     }
 
     function buildInspectorActionsHtml(a) {
@@ -16891,13 +18162,13 @@ function renderGatewayUiHtml(uiActionToken = "") {
         if (owner) selectActorWithFeedback(owner);
       } else if (hit && hit.type === 'zone') {
         const targetFocus = hit.zone.type === 'room' ? hit.zone.roomId : hit.zone.id;
-        // Clicking inside the ALREADY focused room stays put \u2014 only clicking OUTSIDE the room returns to overview!
+        // Clicking empty floor inside a room closes the member drawer; stays in room if already focused!
+        if (selectedId) closeInspectorDrawer();
         if (focusedRoomId !== targetFocus) {
           focusRoom(targetFocus);
         }
       } else {
-        selectedId = null;
-        renderInspector();
+        closeInspectorDrawer();
         if (focusedRoomId) focusAll(false);
       }
     });
@@ -16972,8 +18243,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
       if (e.key === 'Escape') {
         const tag = document.activeElement && document.activeElement.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-        selectedId = null;
-        renderInspector();
+        if (selectedId) {
+          closeInspectorDrawer();
+          return;
+        }
         focusAll(false);
       }
     });
@@ -17054,6 +18327,57 @@ function renderGatewayUiHtml(uiActionToken = "") {
         }
         showToast(curfewMode ? '\u5DF2\u5F00\u542F\u5BB5\u7981\u6A21\u5F0F\uFF1A\u5168\u5458\u56DE\u5DE5\u4F4D\u5750\u597D\uFF08\u6478\u9C7C\u4E0E\u9694\u684C\u804A\u5929\u4E0D\u53D7\u5F71\u54CD\uFF09' : '\u5DF2\u89E3\u9664\u5BB5\u7981\uFF1A\u7A7A\u95F2\u5C0F\u4EBA\u53EF\u4EE5\u81EA\u7531\u8D70\u52A8\u4E86', false);
       };
+    }
+    if (btnCloseDrawer) {
+      btnCloseDrawer.onclick = () => closeInspectorDrawer();
+    }
+    if (btnMaxDrawer && inspectorDrawer) {
+      btnMaxDrawer.onclick = () => {
+        const maxed = inspectorDrawer.classList.toggle('maximized');
+        btnMaxDrawer.textContent = maxed ? '\u2921' : '\u2922';
+      };
+    }
+    // Restore saved drawer width & support smooth left-edge dragging
+    if (inspectorDrawer) {
+      try {
+        const savedW = Number(localStorage.getItem('abg_ui_drawer_w'));
+        if (Number.isFinite(savedW) && savedW >= 340 && savedW <= 760) {
+          inspectorDrawer.style.width = savedW + 'px';
+        }
+      } catch {}
+    }
+    if (drawerResizeHandle && inspectorDrawer) {
+      let resizingDrawer = false;
+      drawerResizeHandle.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        resizingDrawer = true;
+        inspectorDrawer.classList.remove('maximized');
+        if (btnMaxDrawer) btnMaxDrawer.textContent = '\u2922';
+      });
+      window.addEventListener('mousemove', (ev) => {
+        if (!resizingDrawer) return;
+        const rect = stageWrap.getBoundingClientRect();
+        const nextW = Math.max(340, Math.min(Math.min(760, rect.width - 40), Math.round(rect.right - ev.clientX - 10)));
+        inspectorDrawer.style.width = nextW + 'px';
+      });
+      window.addEventListener('mouseup', () => {
+        if (!resizingDrawer) return;
+        resizingDrawer = false;
+        try {
+          const w = parseInt(inspectorDrawer.style.width, 10);
+          if (Number.isFinite(w) && w >= 340) localStorage.setItem('abg_ui_drawer_w', String(w));
+        } catch {}
+      });
+    }
+    if (btnToggleFeed && liveFeedBox) {
+      btnToggleFeed.onclick = () => {
+        const hidden = liveFeedBox.classList.toggle('hidden');
+        btnToggleFeed.classList.toggle('active', !hidden);
+      };
+    }
+    if (chkPrivacy) {
+      chkPrivacy.onchange = () => renderFeedList();
     }
     btnLegend.onclick = () => {
       legendPop.classList.toggle('open');
@@ -17180,6 +18504,10 @@ function renderGatewayUiHtml(uiActionToken = "") {
         if (demoMode) return;
         try { triggerThrowEvent(JSON.parse(e.data)); } catch {}
       });
+      es.addEventListener('roomMessage', (e) => {
+        if (demoMode) return;
+        try { handleRoomMessageEvent(JSON.parse(e.data)); } catch {}
+      });
       es.addEventListener('presence', (e) => {
         if (demoMode) return;
         try { handlePresenceEvent(JSON.parse(e.data)); } catch {}
@@ -17262,6 +18590,7 @@ function renderGatewayUiHtml(uiActionToken = "") {
       const dt = Math.min(0.05, (now - lastTs) / 1000);
       lastTs = now;
       updateSim(dt);
+      tickLiveFeedFade();
       renderWorld();
       requestAnimationFrame(loop);
     }
@@ -17288,23 +18617,23 @@ __export(exports_p2p_gateway, {
   writeSessionToken: () => writeSessionToken
 });
 import { createHash as createHash7, randomBytes as randomBytes4 } from "crypto";
-import { chmodSync as chmodSync8, existsSync as existsSync20, mkdirSync as mkdirSync12, readdirSync as readdirSync8, readFileSync as readFileSync14, rmSync as rmSync6, statSync as statSync7 } from "fs";
-import { homedir as homedir10, hostname as hostname3 } from "os";
-import { dirname as dirname4, join as join21 } from "path";
+import { chmodSync as chmodSync8, existsSync as existsSync21, mkdirSync as mkdirSync12, readdirSync as readdirSync9, readFileSync as readFileSync14, rmSync as rmSync6, statSync as statSync8 } from "fs";
+import { homedir as homedir11, hostname as hostname3 } from "os";
+import { dirname as dirname4, join as join22 } from "path";
 function agyHandoffFilePath(runtimeRoot) {
-  return join21(runtimeRoot, "agy-restart-handoff.json");
+  return join22(runtimeRoot, "agy-restart-handoff.json");
 }
 function sessionTokensDir(runtimeRoot = p2pRuntimeRoot()) {
-  return join21(runtimeRoot, "session-tokens");
+  return join22(runtimeRoot, "session-tokens");
 }
 function sessionTokenFilePath(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const hash = createHash7("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join21(sessionTokensDir(runtimeRoot), `${hash}.json`);
+  return join22(sessionTokensDir(runtimeRoot), `${hash}.json`);
 }
 function readSessionToken(sessionKey, runtimeRoot = p2pRuntimeRoot()) {
   const file = sessionTokenFilePath(sessionKey, runtimeRoot);
   try {
-    if (!existsSync20(file))
+    if (!existsSync21(file))
       return null;
     const raw = JSON.parse(readFileSync14(file, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.token !== "string" || !raw.token)
@@ -17374,11 +18703,18 @@ class P2PGatewayServer {
   codexSingleInflightCooldownMs;
   uiSessionFocuser;
   sessionIdleTtlMs;
+  deadOwnerGraceMs;
+  pidLivenessChecker;
   reapIntervalMs;
   uiSseListeners = new Set;
   uiSseCloseFns = new Set;
   uiRecentThrows = [];
   uiSeenThrowIds = new Map;
+  uiRoomMessages = new Map;
+  uiSeenRoomMsgIds = new Map;
+  uiRoomMsgSeq = 0;
+  uiOutputStreamCloseFns = new Set;
+  uiCmdRateByRoom = new Map;
   uiSeenPresenceKeys = new Map;
   peerMsgTimestamps = new Map;
   uiSnapshotPushTimer = null;
@@ -17402,6 +18738,17 @@ class P2PGatewayServer {
     this.codexSingleInflightCooldownMs = Math.max(0, opts.codexQueueTimings?.singleInflightCooldownMs ?? CODEX_SINGLE_INFLIGHT_COOLDOWN_MS);
     this.uiSessionFocuser = opts.uiSessionFocuser ?? ((t) => focusLocalSessionWindow(t));
     this.sessionIdleTtlMs = opts.sessionIdleTtlMs ?? resolveSessionIdleTtlMs();
+    this.deadOwnerGraceMs = opts.deadOwnerGraceMs ?? 60000;
+    this.pidLivenessChecker = opts.pidLivenessChecker ?? ((pid) => {
+      if (!Number.isInteger(pid) || pid <= 0)
+        return false;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return err?.code === "EPERM";
+      }
+    });
     this.reapIntervalMs = opts.reapIntervalMs ?? 30000;
     this.router = new P2PPortRouter({
       bindHost: opts.bindHost ?? "0.0.0.0",
@@ -17413,10 +18760,10 @@ class P2PGatewayServer {
       log: this.log
     });
     const selfScript = process.argv[1] ?? "";
-    const wrapperSibling = selfScript ? join21(dirname4(selfScript), "run-with-bun.mjs") : "";
+    const wrapperSibling = selfScript ? join22(dirname4(selfScript), "run-with-bun.mjs") : "";
     const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
-    const hasGlobalAbg = pathDirs.some((dir) => existsSync20(join21(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
-    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync20(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
+    const hasGlobalAbg = pathDirs.some((dir) => existsSync21(join22(dir, process.platform === "win32" ? "abg.cmd" : "abg")));
+    this.agyReplyRunner = hasGlobalAbg ? "abg" : selfScript && existsSync21(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : selfScript ? `"${process.execPath}" "${selfScript}"` : "abg";
   }
   get lanPort() {
     return this.router.port;
@@ -17467,6 +18814,7 @@ class P2PGatewayServer {
       }
       if (pruned.length > 0)
         this.log(`pruned ${pruned.length} dead loopback proxy route(s)`);
+      this.reapDeadOwnerSessions();
       this.reapIdleSessions();
     }, this.reapIntervalMs);
     this.pruneTimer.unref();
@@ -17482,14 +18830,53 @@ class P2PGatewayServer {
     return this.restorePromise;
   }
   isExternalPidAlive(pid) {
-    if (!Number.isInteger(pid) || pid <= 0)
-      return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err) {
-      return err?.code === "EPERM";
+    return this.pidLivenessChecker(pid);
+  }
+  async reapDeadOwnerSessions(now = Date.now()) {
+    let markedClosed = 0;
+    let reaped = 0;
+    for (const [key, sess] of [...this.sessions.entries()]) {
+      if (!sess.ownerPid || !sess.node.active)
+        continue;
+      if (this.isExternalPidAlive(sess.ownerPid)) {
+        sess.ownerPidDeadSince = undefined;
+        continue;
+      }
+      if (sess.ownerPidDeadSince === undefined) {
+        sess.ownerPidDeadSince = now;
+        if (sess.node.isWindowOpen() || sess.codexQueueContext !== null) {
+          sess.codexQueueContext = null;
+          sess.codexQueuePending.length = 0;
+          sess.node.setWindowOpen(false);
+          markedClosed++;
+          this.log(`[${key}] host ownerPid=${sess.ownerPid} exited; marked windowOpen=false (auto-reap in ${Math.round(this.deadOwnerGraceMs / 1000)}s)`);
+        }
+      }
+      if (now - sess.ownerPidDeadSince >= this.deadOwnerGraceMs) {
+        const st = sess.node.getStatus();
+        this.log(`[${key}] auto-reaping zombie session (ownerPid=${sess.ownerPid} dead >= ${Math.round(this.deadOwnerGraceMs / 1000)}s)`);
+        if (st.roomId && st.peerId) {
+          this.emitUiPresence({
+            kind: "window_closed",
+            roomId: st.roomId,
+            peerId: st.peerId,
+            displayName: st.displayName || st.peerId,
+            agentType: sess.agentType,
+            ts: now
+          });
+        }
+        this.cleanupHostedSessionResources(sess);
+        await sess.node.leave().catch(() => {});
+        removeSessionToken(key, this.runtimeRoot);
+        this.parkedMailboxes.delete(key);
+        this.sessions.delete(key);
+        reaped++;
+      }
     }
+    if ((markedClosed > 0 || reaped > 0) && this.uiSseListeners.size > 0) {
+      this.broadcastUiSnapshotNow(false);
+    }
+    return { markedClosed, reaped };
   }
   cleanupHostedSessionResources(sess) {
     if (sess.agyFlushTimer) {
@@ -17570,7 +18957,7 @@ class P2PGatewayServer {
   }
   consumeAgyRestartHandoff() {
     const file = agyHandoffFilePath(this.runtimeRoot);
-    if (!existsSync20(file))
+    if (!existsSync21(file))
       return null;
     let parsed = null;
     try {
@@ -17612,6 +18999,12 @@ class P2PGatewayServer {
     }
     this.uiSseCloseFns.clear();
     this.uiSseListeners.clear();
+    for (const closeOut of [...this.uiOutputStreamCloseFns]) {
+      try {
+        closeOut();
+      } catch {}
+    }
+    this.uiOutputStreamCloseFns.clear();
     const allSessions = [...this.sessions.values()];
     for (const s of allSessions) {
       if (s.agyFlushTimer) {
@@ -17813,6 +19206,18 @@ class P2PGatewayServer {
         summary: ev.dmTo ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : sanitizeInline(ev.text, 72),
         ts: ev.ts
       });
+      this.recordUiRoomMessage({
+        id: ev.messageId,
+        roomId: ev.roomId,
+        fromPeerId: ev.originPeerId,
+        fromName: ev.originName,
+        fromAgentType: ev.originAgentType,
+        mentions: ev.mentions,
+        ...ev.dmTo ? { dmTo: ev.dmTo } : {},
+        kind: ev.dmTo ? "dm" : ev.mentions.length === 0 || ev.mentions.includes("*") ? "broadcast" : "task",
+        rawText: ev.text,
+        ts: ev.ts
+      });
     });
     node.on("message", (ev) => {
       this.recordUiThrow({
@@ -17824,6 +19229,18 @@ class P2PGatewayServer {
         toPeerIds: ev.item.dmTo ? [ev.item.dmTo] : ev.item.mentions && ev.item.mentions.length > 0 ? ev.item.mentions : ["*"],
         kind: ev.item.dmTo ? "dm" : ev.externalAsk ? "ask" : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*") ? "broadcast" : "task",
         summary: ev.item.dmTo ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : sanitizeInline(ev.item.text, 72),
+        ts: ev.item.ts
+      });
+      this.recordUiRoomMessage({
+        id: ev.item.messageId,
+        roomId: ev.item.roomId,
+        fromPeerId: ev.item.originPeerId,
+        fromName: ev.item.originName,
+        fromAgentType: ev.item.originAgentType,
+        mentions: ev.item.mentions ?? [],
+        ...ev.item.dmTo ? { dmTo: ev.item.dmTo } : {},
+        kind: ev.item.dmTo ? "dm" : ev.externalAsk ? "ask" : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*") ? "broadcast" : "task",
+        rawText: ev.item.text,
         ts: ev.item.ts
       });
       if (!ev.shouldWake)
@@ -18101,6 +19518,10 @@ class P2PGatewayServer {
             await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
           }
         } else if (sess.codexQueueContext?.threadId) {
+          if (sess.ownerPid && !this.isExternalPidAlive(sess.ownerPid)) {
+            await this.reapDeadOwnerSessions();
+            continue;
+          }
           const probe = this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
           if (probe?.state === "idle" && sess.codexQueuePending.length > 0 && !sess.codexQueueSending) {
             const waitMs = sess.codexQueueHoldUntil && sess.codexQueueHoldUntil > Date.now() ? sess.codexQueueHoldUntil - Date.now() : 50;
@@ -18158,10 +19579,10 @@ class P2PGatewayServer {
     if (!threadId)
       return null;
     try {
-      const codexHome = process.env.CODEX_HOME?.trim() || join21(homedir10(), ".codex");
-      if (!existsSync20(codexHome))
+      const codexHome = process.env.CODEX_HOME?.trim() || join22(homedir11(), ".codex");
+      if (!existsSync21(codexHome))
         return null;
-      const files = readdirSync8(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
+      const files = readdirSync9(codexHome).filter((f) => /^state_\d+\.sqlite$/.test(f)).sort((a, b) => {
         const na = Number.parseInt(a.slice(6, -7), 10) || 0;
         const nb = Number.parseInt(b.slice(6, -7), 10) || 0;
         return nb - na;
@@ -18170,7 +19591,7 @@ class P2PGatewayServer {
       for (const f of files) {
         let db = null;
         try {
-          db = openSqliteReadonlySafe(join21(codexHome, f));
+          db = openSqliteReadonlySafe(join22(codexHome, f));
           row = db.query("SELECT title, rollout_path, updated_at_ms FROM threads WHERE id = ? LIMIT 1").get(threadId) ?? null;
           if (row)
             break;
@@ -18482,6 +19903,103 @@ ${replyHint}` : batch.join(`
       }
     }
   }
+  scrubUiDisplayText(raw, maxChars = 4000) {
+    let text = String(raw ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, "").trim();
+    let redacted = false;
+    const patterns = [
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      /\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,})\b/g,
+      /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi
+    ];
+    for (const pat of patterns) {
+      pat.lastIndex = 0;
+      if (pat.test(text)) {
+        redacted = true;
+        pat.lastIndex = 0;
+        text = text.replace(pat, (m, p1) => typeof p1 === "string" && /^Bearer\s+/i.test(p1) ? `${p1}[REDACTED]` : "[REDACTED]");
+      }
+    }
+    if (text.length > maxChars) {
+      text = Array.from(text).slice(0, maxChars).join("") + "\u2026";
+    }
+    return { text, redacted };
+  }
+  isLocalPeerInRoom(roomId, peerId) {
+    if (!peerId)
+      return false;
+    for (const s of this.sessions.values()) {
+      if (s.node.active && s.node.currentRoomId === roomId && s.node.currentPeerId === peerId)
+        return true;
+    }
+    const proxy = this.proxyRoutes.get(`${roomId}\x00${peerId}`);
+    if (proxy && (proxy.ownerPid <= 0 || this.isExternalPidAlive(proxy.ownerPid)))
+      return true;
+    return false;
+  }
+  recordUiRoomMessage(params) {
+    const now = Date.now();
+    const dedupKey = `${params.roomId}\x00${params.id}`;
+    if (this.uiSeenRoomMsgIds.has(dedupKey))
+      return;
+    this.uiSeenRoomMsgIds.set(dedupKey, now);
+    if (this.uiSeenRoomMsgIds.size > 800) {
+      const oldest = this.uiSeenRoomMsgIds.keys().next().value;
+      if (oldest)
+        this.uiSeenRoomMsgIds.delete(oldest);
+    }
+    const humanKey = `cli:ui-human:${params.roomId}`;
+    const humanSess = this.sessions.get(humanKey);
+    const humanPeerId = humanSess?.node.currentPeerId;
+    const isHumanOrigin = Boolean(humanPeerId && humanPeerId === params.fromPeerId || params.fromName.includes("\u4EBA\u7C7B\u63A7\u5236\u53F0"));
+    let text;
+    let redacted = false;
+    if (params.dmTo) {
+      const involvesHumanUi = Boolean(humanPeerId && (params.fromPeerId === humanPeerId || params.dmTo === humanPeerId));
+      if (involvesHumanUi) {
+        const sc = this.scrubUiDisplayText(params.rawText, 4000);
+        text = sc.text;
+        redacted = sc.redacted;
+      } else {
+        text = "\uD83D\uDD12 \u76F2\u79C1\u4FE1\uFF08\u5185\u5BB9\u5DF2\u9690\u85CF\uFF09";
+        redacted = true;
+      }
+    } else {
+      const sc = this.scrubUiDisplayText(params.rawText, 4000);
+      text = sc.text;
+      redacted = sc.redacted;
+    }
+    const ev = {
+      type: "roomMessage",
+      seq: ++this.uiRoomMsgSeq,
+      id: params.id,
+      roomId: params.roomId,
+      fromPeerId: params.fromPeerId,
+      fromName: params.fromName,
+      fromAgentType: params.fromAgentType,
+      originKind: isHumanOrigin ? "human" : "agent",
+      mentions: params.mentions,
+      ...params.dmTo ? { dmTo: params.dmTo } : {},
+      kind: params.kind,
+      text,
+      ...redacted ? { redacted: true } : {},
+      ts: params.ts
+    };
+    let bucket = this.uiRoomMessages.get(params.roomId);
+    if (!bucket) {
+      bucket = [];
+      this.uiRoomMessages.set(params.roomId, bucket);
+    }
+    bucket.push(ev);
+    if (bucket.length > 200)
+      bucket.shift();
+    for (const fn of [...this.uiSseListeners]) {
+      try {
+        fn("roomMessage", ev);
+      } catch {
+        this.uiSseListeners.delete(fn);
+      }
+    }
+  }
   ensureUiSnapshotTimer() {
     if (this.uiSnapshotPushTimer || this.uiSseListeners.size === 0 || this.shuttingDown)
       return;
@@ -18513,24 +20031,24 @@ ${replyHint}` : batch.join(`
     const backlogByPeer = new Map;
     const hostedPeerAuthority = new Map;
     const localControllableClaudePeers = new Set;
-    const claudeDir = join21(this.runtimeRoot, "claude-bridges");
+    const claudeDir = join22(this.runtimeRoot, "claude-bridges");
     for (const reg of this.proxyRoutes.values()) {
       if (reg.agentType === "claude" && (reg.ownerPid <= 0 || this.isExternalPidAlive(reg.ownerPid))) {
         localControllableClaudePeers.add(reg.peerId);
       }
     }
-    const agyCliConvDir = join21(homedir10(), ".gemini", "antigravity-cli", "conversations");
-    const agyGuiConvDir = join21(homedir10(), ".gemini", "antigravity", "conversations");
+    const agyCliConvDir = join22(homedir11(), ".gemini", "antigravity-cli", "conversations");
+    const agyGuiConvDir = join22(homedir11(), ".gemini", "antigravity", "conversations");
     const detectDiskAgySurface = (sessionKey) => {
       if (!sessionKey.startsWith("agy:"))
         return;
       const cid = sessionKey.slice("agy:".length).trim();
       if (!/^[0-9a-f-]{16,64}$/i.test(cid))
         return;
-      const inCli = existsSync20(join21(agyCliConvDir, `${cid}.db`)) || existsSync20(join21(agyCliConvDir, `${cid}.pb`));
+      const inCli = existsSync21(join22(agyCliConvDir, `${cid}.db`)) || existsSync21(join22(agyCliConvDir, `${cid}.pb`));
       if (inCli)
         return "cli";
-      const inGui = existsSync20(join21(agyGuiConvDir, `${cid}.db`)) || existsSync20(join21(agyGuiConvDir, `${cid}.pb`));
+      const inGui = existsSync21(join22(agyGuiConvDir, `${cid}.db`)) || existsSync21(join22(agyGuiConvDir, `${cid}.pb`));
       if (inGui)
         return "gui";
       return;
@@ -18575,15 +20093,15 @@ ${replyHint}` : batch.join(`
           const cid = sess.sessionKey.slice("agy:".length).trim();
           if (/^[0-9a-f-]{16,64}$/i.test(cid)) {
             for (const baseDir of [agyCliConvDir, agyGuiConvDir]) {
-              const dbFile = join21(baseDir, `${cid}.db`);
+              const dbFile = join22(baseDir, `${cid}.db`);
               const walFile = `${dbFile}-wal`;
               try {
-                if (existsSync20(walFile)) {
-                  selfLastWorkedAt = statSync7(walFile).mtimeMs;
+                if (existsSync21(walFile)) {
+                  selfLastWorkedAt = statSync8(walFile).mtimeMs;
                   break;
                 }
-                if (existsSync20(dbFile)) {
-                  selfLastWorkedAt = statSync7(dbFile).mtimeMs;
+                if (existsSync21(dbFile)) {
+                  selfLastWorkedAt = statSync8(dbFile).mtimeMs;
                   break;
                 }
               } catch {}
@@ -18828,13 +20346,13 @@ ${replyHint}` : batch.join(`
     return snap;
   }
   async findLocalClaudeBridgeControl(match) {
-    const dir = join21(this.runtimeRoot, "claude-bridges");
-    if (!existsSync20(dir))
+    const dir = join22(this.runtimeRoot, "claude-bridges");
+    if (!existsSync21(dir))
       return null;
-    const files = readdirSync8(dir).filter((f) => f.endsWith(".json")).slice(0, 32);
+    const files = readdirSync9(dir).filter((f) => f.endsWith(".json")).slice(0, 32);
     for (const f of files) {
       try {
-        const raw = JSON.parse(readFileSync14(join21(dir, f), "utf-8"));
+        const raw = JSON.parse(readFileSync14(join22(dir, f), "utf-8"));
         if (typeof raw.port !== "number" || raw.port <= 0 || typeof raw.secret !== "string" || !raw.secret)
           continue;
         if (typeof raw.claudePid === "number" && !this.isExternalPidAlive(raw.claudePid))
@@ -18867,13 +20385,13 @@ ${replyHint}` : batch.join(`
     return null;
   }
   async findLocalClaudeBridgesInRoom(roomId) {
-    const dir = join21(this.runtimeRoot, "claude-bridges");
+    const dir = join22(this.runtimeRoot, "claude-bridges");
     const matches = [];
-    if (!existsSync20(dir))
+    if (!existsSync21(dir))
       return matches;
-    for (const f of readdirSync8(dir).filter((name) => name.endsWith(".json")).slice(0, 32)) {
+    for (const f of readdirSync9(dir).filter((name) => name.endsWith(".json")).slice(0, 32)) {
       try {
-        const raw = JSON.parse(readFileSync14(join21(dir, f), "utf-8"));
+        const raw = JSON.parse(readFileSync14(join22(dir, f), "utf-8"));
         if (typeof raw.port !== "number" || raw.port <= 0 || typeof raw.secret !== "string" || !raw.secret)
           continue;
         if (typeof raw.claudePid === "number" && !this.isExternalPidAlive(raw.claudePid))
@@ -18967,68 +20485,60 @@ ${replyHint}` : batch.join(`
       if (!rawText) {
         return Response.json({ ok: false, error: "\u8BF7\u8F93\u5165\u8981\u4E0B\u53D1\u7684\u6307\u4EE4\u5185\u5BB9" }, { status: 400 });
       }
-      const roomCandidates = [];
-      for (const sess of this.sessions.values()) {
-        if (!sess.node.active || sess.node.currentRoomId !== roomId)
-          continue;
-        if (sess.node.currentPeerId === targetPeerId)
-          continue;
-        roomCandidates.push(sess);
+      if (rawText.length > 4000) {
+        return Response.json({ ok: false, error: "\u5355\u6761\u6307\u4EE4\u8D85\u8FC7 4000 \u5B57\u7B26\u4E0A\u9650\uFF0C\u8BF7\u7CBE\u7B80\u540E\u518D\u53D1\u9001" }, { status: 400 });
       }
-      const rankSender = (s) => {
-        if (s.node.policy.isLeader())
-          return 0;
-        if (s.sessionKey === `cli:ui-commander:${roomId}`)
-          return 1;
-        if (s.node.isWindowOpen())
-          return 2;
-        return 3;
-      };
-      roomCandidates.sort((a, b) => rankSender(a) - rankSender(b));
-      let senderSess = roomCandidates[0];
-      if (!senderSess) {
-        const commanderKey = `cli:ui-commander:${roomId}`;
-        const existingKey = this.resolveLocalRoomKey(roomId);
-        let existingIsPublic = false;
-        if (!existingKey) {
-          for (const s of this.sessions.values()) {
-            if (s.node.active && s.node.currentRoomId === roomId) {
-              existingIsPublic = !s.node.getStatus().locked;
-              break;
-            }
+      const nowMs = Date.now();
+      const recentCmds = (this.uiCmdRateByRoom.get(roomId) ?? []).filter((t) => nowMs - t < 1e4);
+      if (recentCmds.length >= 20) {
+        return Response.json({ ok: false, error: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u5019\u518D\u8BD5" }, { status: 429 });
+      }
+      recentCmds.push(nowMs);
+      this.uiCmdRateByRoom.set(roomId, recentCmds);
+      const humanKey = `cli:ui-human:${roomId}`;
+      const existingKey = this.resolveLocalRoomKey(roomId);
+      let existingIsPublic = false;
+      if (!existingKey) {
+        for (const s of this.sessions.values()) {
+          if (s.node.active && s.node.currentRoomId === roomId) {
+            existingIsPublic = !s.node.getStatus().locked;
+            break;
           }
         }
-        const commander = this.getOrCreateSession(commanderKey, "cli");
-        if (!commander.node.active || commander.node.currentRoomId !== roomId) {
-          const joinRes = await commander.node.join({
-            room: roomId,
-            ...existingKey ? { key: existingKey } : existingIsPublic ? { public: true } : {},
-            name: "Commander",
-            explicitName: true,
-            role: "UI \u6307\u6325\u53F0"
+      }
+      const humanSess = this.getOrCreateSession(humanKey, "cli");
+      if (!humanSess.node.active || humanSess.node.currentRoomId !== roomId) {
+        const joinRes = await humanSess.node.join({
+          room: roomId,
+          ...existingKey ? { key: existingKey } : existingIsPublic ? { public: true } : {},
+          name: "HumanUI",
+          explicitName: true,
+          role: "\uD83D\uDC64 \u4EBA\u7C7B\u63A7\u5236\u53F0"
+        });
+        humanSess.node.setWindowOpen(true);
+        writeSessionToken(humanKey, humanSess.sessionToken, this.runtimeRoot);
+        if (joinRes.roomId && joinRes.peerId) {
+          this.emitUiPresence({
+            kind: "join",
+            roomId: joinRes.roomId,
+            peerId: joinRes.peerId,
+            displayName: joinRes.displayName || joinRes.peerId,
+            agentType: humanSess.agentType,
+            ts: Date.now()
           });
-          commander.node.setWindowOpen(true);
-          writeSessionToken(commanderKey, commander.sessionToken, this.runtimeRoot);
-          if (joinRes.roomId && joinRes.peerId) {
-            this.emitUiPresence({
-              kind: "join",
-              roomId: joinRes.roomId,
-              peerId: joinRes.peerId,
-              displayName: joinRes.displayName || joinRes.peerId,
-              agentType: commander.agentType,
-              ts: Date.now()
-            });
-            if (this.uiSseListeners.size > 0) {
-              await this.broadcastUiSnapshotNow(false).catch(() => {});
-            }
+          if (this.uiSseListeners.size > 0) {
+            await this.broadcastUiSnapshotNow(false).catch(() => {});
           }
-          await new Promise((r) => setTimeout(r, 80));
         }
-        senderSess = commander;
+        await new Promise((r) => setTimeout(r, 80));
       }
-      const resolvedTargetId = senderSess.node.resolvePeerRef(targetPeerId);
-      const sendRes = senderSess.node.send({
-        text: rawText,
+      if (humanSess.node.currentPeerId === targetPeerId) {
+        return Response.json({ ok: false, error: "\u4E0D\u80FD\u5411\u4EBA\u7C7B\u63A7\u5236\u53F0\u81EA\u5DF1\u4E0B\u53D1\u6307\u4EE4\uFF0C\u8BF7\u9009\u62E9\u5176\u4ED6 Agent \u6210\u5458" }, { status: 400 });
+      }
+      const resolvedTargetId = humanSess.node.resolvePeerRef(targetPeerId);
+      const prefixedText = rawText.startsWith("[\u4EBA\u7C7B\u63A7\u5236\u53F0]") ? rawText : `[\u4EBA\u7C7B\u63A7\u5236\u53F0] ${rawText}`;
+      const sendRes = humanSess.node.send({
+        text: prefixedText,
         mentions: [resolvedTargetId]
       });
       if (!sendRes.ok) {
@@ -19038,7 +20548,7 @@ ${replyHint}` : batch.join(`
       return Response.json({
         ok: true,
         message: sendRes.info || `\u5DF2\u5411 ${resolvedTargetId} \u4E0B\u53D1\u6307\u4EE4`,
-        fromPeerId: senderSess.node.currentPeerId,
+        fromPeerId: humanSess.node.currentPeerId,
         targetPeerId: resolvedTargetId,
         delivered: sendRes.deliveredPeers,
         snapshot
@@ -19049,6 +20559,8 @@ ${replyHint}` : batch.join(`
       if (!roomId || !validRoomRe.test(roomId)) {
         return Response.json({ ok: false, error: "\u65E0\u6548\u7684\u623F\u95F4\u540D" }, { status: 400 });
       }
+      this.uiRoomMessages.delete(roomId);
+      this.uiCmdRateByRoom.delete(roomId);
       let leftCount = 0;
       for (const [key, sess] of [...this.sessions.entries()]) {
         if (sess.node.currentRoomId !== roomId)
@@ -19401,7 +20913,7 @@ ${replyHint}` : batch.join(`
             const isCodexDesktop = sess.sessionKey.startsWith("codex-desktop:") || sess.codexQueueContext?.desktop === true;
             const codexThreadId = sess.codexQueueContext?.threadId ?? (sess.sessionKey.startsWith("codex-desktop:") ? sess.sessionKey.slice("codex-desktop:".length) : sess.sessionKey.startsWith("codex-queue:") ? sess.sessionKey.slice("codex-queue:".length) : sess.sessionKey.startsWith("codex-cli:") ? sess.sessionKey.slice("codex-cli:".length) : undefined);
             const conversationId = sess.sessionKey.startsWith("agy:") ? sess.sessionKey.slice("agy:".length) : undefined;
-            const diskAgyCli = conversationId && /^[0-9a-f-]{16,64}$/i.test(conversationId) && (existsSync20(join21(homedir10(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.db`)) || existsSync20(join21(homedir10(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.pb`)));
+            const diskAgyCli = conversationId && /^[0-9a-f-]{16,64}$/i.test(conversationId) && (existsSync21(join22(homedir11(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.db`)) || existsSync21(join22(homedir11(), ".gemini", "antigravity-cli", "conversations", `${conversationId}.pb`)));
             const surface = sess.agySurface ?? (diskAgyCli ? "cli" : isCodexDesktop || sess.agentType === "agy" ? "gui" : "cli");
             const target = {
               agentType: sess.agentType,
@@ -19434,6 +20946,75 @@ ${replyHint}` : batch.join(`
     }
     return Response.json({ ok: false, error: `\u672A\u77E5\u64CD\u4F5C: ${action}` }, { status: 400 });
   }
+  async resolveUiSessionOutputSource(key, opts = {}) {
+    const cleanKey = key.trim();
+    if (!cleanKey)
+      return { source: "unsupported", reason: "\u7F3A\u5C11\u4F1A\u8BDD\u6807\u8BC6 key" };
+    let hosted = this.sessions.get(cleanKey);
+    if (!hosted) {
+      for (const s of this.sessions.values()) {
+        if (s.node.active && s.node.currentPeerId === cleanKey && (!opts.roomId || s.node.currentRoomId === opts.roomId)) {
+          hosted = s;
+          break;
+        }
+      }
+    }
+    if (hosted) {
+      const sk = hosted.sessionKey;
+      if (sk.startsWith("codex-queue:") || sk.startsWith("codex-desktop:") || sk.startsWith("codex-cli:")) {
+        const tid = sk.slice(sk.indexOf(":") + 1).trim();
+        const filePath = resolveCodexRolloutPath(tid);
+        if (filePath)
+          return { source: "codex", filePath };
+        return { source: "unsupported", reason: "\u672A\u627E\u5230\u8BE5 Codex \u4F1A\u8BDD\u7684\u672C\u5730 rollout \u65E5\u5FD7" };
+      }
+      if (sk.startsWith("tcoder:")) {
+        const tid = sk.slice("tcoder:".length).trim();
+        const filePath = resolveTcoderRelayStreamPath(tid);
+        if (filePath)
+          return { source: "tcoder", filePath };
+        return { source: "unsupported", reason: "\u8BE5 T-Coder \u4F1A\u8BDD\u6682\u65E0\u672C\u5730\u8F93\u51FA\u6D41\u6587\u4EF6\uFF08\u4EC5\u5C55\u793A\u623F\u95F4\u56DE\u590D\uFF09" };
+      }
+      if (hosted.agentType === "agy" || hosted.agentType === "tdesk") {
+        return { source: "unsupported", reason: "\u8BE5\u7C7B\u578B\u4F1A\u8BDD\u65E0\u660E\u6587\u672C\u5730\u65E5\u5FD7\uFF0C\u5C06\u81EA\u52A8\u5C55\u793A\u623F\u95F4\u5B8C\u6574\u56DE\u590D\u4E0E\u5B9E\u65F6\u52A8\u6001" };
+      }
+      return { source: "unsupported", reason: "\u5F53\u524D\u4F1A\u8BDD\u4EC5\u652F\u6301\u623F\u95F4\u5BF9\u8BDD\u6D88\u606F\u5C55\u793A" };
+    }
+    for (const reg of this.proxyRoutes.values()) {
+      if (reg.ownerPid > 0 && !this.isExternalPidAlive(reg.ownerPid))
+        continue;
+      if (reg.peerId === cleanKey || reg.sessionKey === cleanKey) {
+        if (reg.agentType === "claude") {
+          const cb = await this.findLocalClaudeBridgeControl({ peerId: reg.peerId, roomId: reg.roomId });
+          const sidFromKey = reg.sessionKey && reg.sessionKey.startsWith("claude:") ? reg.sessionKey.slice("claude:".length).trim() : undefined;
+          const filePath = resolveClaudeTranscriptPath({
+            sessionId: sidFromKey,
+            cwd: cb?.cwd,
+            claudePid: cb?.claudePid ?? (reg.ownerPid > 0 ? reg.ownerPid : undefined)
+          });
+          if (filePath)
+            return { source: "claude", filePath };
+          return { source: "unsupported", reason: "\u672A\u5B9A\u4F4D\u5230\u8BE5 Claude \u4F1A\u8BDD\u7684\u672C\u5730 transcript" };
+        }
+      }
+    }
+    if (opts.allowSolo) {
+      const solo = this.cachedSoloSessions.find((s) => s.id === cleanKey);
+      if (solo) {
+        if (solo.agentType === "claude") {
+          const filePath = resolveClaudeTranscriptPath({ cwd: solo.cwd, claudePid: solo.pid });
+          if (filePath)
+            return { source: "claude", filePath };
+        } else if (solo.agentType === "codex" && solo.id.startsWith("solo:codex:")) {
+          const tid = solo.id.slice("solo:codex:".length).trim();
+          const filePath = resolveCodexRolloutPath(tid);
+          if (filePath)
+            return { source: "codex", filePath };
+        }
+      }
+    }
+    return { source: "unsupported", reason: "\u8FDC\u7AEF\u6216\u975E\u672C\u673A\u6258\u7BA1\u4F1A\u8BDD\uFF0C\u5C06\u5C55\u793A\u623F\u95F4\u5B8C\u6574\u56DE\u590D" };
+  }
   async handlePublicHttpRequest(req, remoteIp) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health") {
@@ -19456,6 +21037,20 @@ ${replyHint}` : batch.join(`
     }
     if (!isLoopbackRemoteIp(remoteIp)) {
       return new Response("Forbidden: AgentBridge UI is localhost-only (127.0.0.1)", { status: 403 });
+    }
+    const rawHost = req.headers.get("host");
+    if (rawHost) {
+      const hostLower = rawHost.trim().toLowerCase();
+      const allowedPort = String(this.router.port);
+      const okHost = hostLower === `127.0.0.1:${allowedPort}` || hostLower === `localhost:${allowedPort}` || hostLower === `[::1]:${allowedPort}` || hostLower === "127.0.0.1" || hostLower === "localhost" || hostLower === "[::1]";
+      if (!okHost) {
+        return new Response("Forbidden: invalid Host header", { status: 403 });
+      }
+    }
+    const secFetchSite = req.headers.get("sec-fetch-site");
+    const isHtmlRoot = (req.method === "GET" || req.method === "HEAD") && (url.pathname === "/ui" || url.pathname === "/ui/");
+    if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none" && !(isHtmlRoot && secFetchSite === "cross-site")) {
+      return Response.json({ ok: false, error: "Forbidden cross-site UI request" }, { status: 403 });
     }
     if ((req.method === "GET" || req.method === "HEAD") && (url.pathname === "/ui" || url.pathname === "/ui/")) {
       return new Response(req.method === "HEAD" ? null : renderGatewayUiHtml(this.uiActionToken), {
@@ -19504,6 +21099,157 @@ ${replyHint}` : batch.join(`
       const snapshot = await this.buildUiWorldSnapshot(true);
       return Response.json(snapshot, {
         headers: { "Cache-Control": "no-store" }
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/ui/room-messages") {
+      await this.phase1ReadyPromise;
+      const roomId = url.searchParams.get("roomId")?.trim() || "";
+      const peerId = url.searchParams.get("peerId")?.trim() || "";
+      const sinceSeq = Number.parseInt(url.searchParams.get("sinceSeq") || "0", 10) || 0;
+      const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get("limit") || "120", 10) || 120));
+      let list = [];
+      if (roomId) {
+        list = (this.uiRoomMessages.get(roomId) ?? []).slice();
+      } else {
+        for (const arr of this.uiRoomMessages.values())
+          list.push(...arr);
+        list.sort((a, b) => a.seq - b.seq);
+      }
+      if (sinceSeq > 0) {
+        list = list.filter((m) => m.seq > sinceSeq);
+      }
+      if (peerId) {
+        list = list.filter((m) => m.fromPeerId === peerId || m.dmTo === peerId || m.mentions.includes(peerId) || m.mentions.includes("*"));
+      }
+      const sliced = list.slice(-limit);
+      return Response.json({ ok: true, seq: this.uiRoomMsgSeq, messages: sliced }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (req.method === "GET" && url.pathname === "/ui/session-output") {
+      if (!verifyGatewaySecret(this.uiActionToken, req.headers.get("x-abg-ui-token"))) {
+        return Response.json({ ok: false, error: "Invalid UI action token" }, { status: 403 });
+      }
+      await this.phase1ReadyPromise;
+      const key = url.searchParams.get("key")?.trim() || "";
+      const roomId = url.searchParams.get("roomId")?.trim() || undefined;
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const allowSolo = url.searchParams.get("allowSolo") === "1";
+      const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get("limit") || "120", 10) || 120));
+      const resolved = await this.resolveUiSessionOutputSource(key, { roomId, allowSolo });
+      if (resolved.source === "unsupported" || !resolved.filePath) {
+        return Response.json({
+          ok: true,
+          source: "unsupported",
+          cursor: "",
+          hasMore: false,
+          events: [],
+          reason: resolved.reason || "\u5F53\u524D\u4F1A\u8BDD\u4E0D\u652F\u6301\u672C\u5730\u8FC7\u7A0B\u900F\u89C6"
+        }, { headers: { "Cache-Control": "no-store" } });
+      }
+      const chunk = readSessionOutputChunk({
+        filePath: resolved.filePath,
+        source: resolved.source,
+        cursor,
+        limit
+      });
+      return Response.json(chunk, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (req.method === "GET" && url.pathname === "/ui/session-output/stream") {
+      if (!verifyGatewaySecret(this.uiActionToken, req.headers.get("x-abg-ui-token"))) {
+        return Response.json({ ok: false, error: "Invalid UI action token" }, { status: 403 });
+      }
+      await this.phase1ReadyPromise;
+      if (this.uiOutputStreamCloseFns.size >= 4) {
+        return new Response("Too many session-output subscribers (max 4)", { status: 429 });
+      }
+      const key = url.searchParams.get("key")?.trim() || "";
+      const roomId = url.searchParams.get("roomId")?.trim() || undefined;
+      const allowSolo = url.searchParams.get("allowSolo") === "1";
+      let cursor = url.searchParams.get("cursor") || "";
+      const resolved = await this.resolveUiSessionOutputSource(key, { roomId, allowSolo });
+      const encoder = new TextEncoder;
+      const self = this;
+      let pollTimer = null;
+      let pingTimer = null;
+      let closeRef = null;
+      const stream = new ReadableStream({
+        start(controller) {
+          const sendEvent = (event, data) => {
+            try {
+              controller.enqueue(encoder.encode(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`));
+            } catch {
+              cleanup();
+            }
+          };
+          const cleanup = () => {
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+            if (pingTimer) {
+              clearInterval(pingTimer);
+              pingTimer = null;
+            }
+            if (closeRef) {
+              self.uiOutputStreamCloseFns.delete(closeRef);
+              closeRef = null;
+            }
+            try {
+              controller.close();
+            } catch {}
+          };
+          closeRef = cleanup;
+          self.uiOutputStreamCloseFns.add(cleanup);
+          if (resolved.source === "unsupported" || !resolved.filePath) {
+            sendEvent("meta", { ok: true, source: "unsupported", reason: resolved.reason || "\u4EC5\u652F\u6301\u623F\u95F4\u6D88\u606F\u5C55\u793A" });
+            cleanup();
+            return;
+          }
+          const filePath = resolved.filePath;
+          const source = resolved.source;
+          sendEvent("meta", { ok: true, source, key });
+          const pushDelta = () => {
+            if (self.shuttingDown) {
+              cleanup();
+              return;
+            }
+            const chunk = readSessionOutputChunk({ filePath, source, cursor, limit: 120 });
+            if (!chunk.ok)
+              return;
+            cursor = chunk.cursor;
+            if (chunk.reset || chunk.events.length > 0) {
+              sendEvent("output", chunk);
+            }
+          };
+          pushDelta();
+          pollTimer = setInterval(pushDelta, 400);
+          pollTimer.unref?.();
+          pingTimer = setInterval(() => {
+            try {
+              controller.enqueue(encoder.encode(`: keepalive
+
+`));
+            } catch {
+              cleanup();
+            }
+          }, 20000);
+          pingTimer.unref?.();
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          if (closeRef)
+            closeRef();
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-store",
+          Connection: "keep-alive"
+        }
       });
     }
     if (req.method === "GET" && url.pathname === "/ui/events") {
@@ -19610,16 +21356,33 @@ data: ${JSON.stringify(data)}
         const rawKind = body.kind;
         const kind = rawKind === "task" || rawKind === "ask" || rawKind === "dm" || rawKind === "broadcast" || rawKind === "system" ? rawKind : "task";
         const toPeerIds = Array.isArray(body.toPeerIds) ? body.toPeerIds.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 32).map((x) => x.trim().slice(0, 64)) : ["*"];
+        const ts = typeof body.ts === "number" && Number.isFinite(body.ts) ? body.ts : Date.now();
+        const fromName = sanitizeInline(typeof body.fromName === "string" && body.fromName ? body.fromName : fromPeerId, 48);
+        const fromAgentType = sanitizeInline(typeof body.fromAgentType === "string" ? body.fromAgentType : "claude", 16);
+        const rawSummary = typeof body.summary === "string" ? body.summary : "";
+        const rawFullText = typeof body.text === "string" ? String(body.text) : rawSummary;
         this.recordUiThrow({
           id,
           roomId,
           fromPeerId,
-          fromName: sanitizeInline(typeof body.fromName === "string" && body.fromName ? body.fromName : fromPeerId, 48),
-          fromAgentType: sanitizeInline(typeof body.fromAgentType === "string" ? body.fromAgentType : "claude", 16),
+          fromName,
+          fromAgentType,
           toPeerIds: toPeerIds.length > 0 ? toPeerIds : ["*"],
           kind,
-          summary: kind === "dm" ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : sanitizeInline(typeof body.summary === "string" ? body.summary : "", 72),
-          ts: typeof body.ts === "number" && Number.isFinite(body.ts) ? body.ts : Date.now()
+          summary: kind === "dm" ? "\uD83D\uDD12 \u76F2\u79C1\u4FE1" : sanitizeInline(rawSummary, 72),
+          ts
+        });
+        this.recordUiRoomMessage({
+          id,
+          roomId,
+          fromPeerId,
+          fromName,
+          fromAgentType,
+          mentions: toPeerIds.length > 0 ? toPeerIds : ["*"],
+          ...kind === "dm" && toPeerIds[0] && toPeerIds[0] !== "*" ? { dmTo: toPeerIds[0] } : {},
+          kind,
+          rawText: rawFullText,
+          ts
         });
         return Response.json({ ok: true });
       } catch {
@@ -20032,6 +21795,10 @@ data: ${JSON.stringify(data)}
       if (sess && typeof envelope.clientTty === "string" && envelope.clientTty.trim()) {
         sess.clientTty = envelope.clientTty.trim();
       }
+      if (sess && typeof envelope.ownerPid === "number" && Number.isInteger(envelope.ownerPid) && envelope.ownerPid > 1) {
+        sess.ownerPid = envelope.ownerPid;
+        sess.ownerPidDeadSince = undefined;
+      }
       if (sess && envelope.agyContext) {
         this.refreshAgyContext(sess, envelope.agyContext);
       } else if (!sess && envelope.agyContext) {
@@ -20417,6 +22184,9 @@ data: ${JSON.stringify(data)}
               return target.agyContext !== null;
             }
             if (target.sessionKey.startsWith("codex-queue:") || target.sessionKey.startsWith("codex-desktop:")) {
+              if (target.ownerPid && !this.isExternalPidAlive(target.ownerPid)) {
+                return false;
+              }
               return target.codexQueueContext !== null;
             }
             if (target.agentType === "tcoder" || target.agentType === "tdesk") {
@@ -20558,6 +22328,7 @@ var init_p2p_gateway = __esm(() => {
   init_mode_grant();
   init_protocol();
   init_session_naming();
+  init_session_output();
   init_ui_state();
   init_ui_html();
   init_ui_focus();
@@ -20572,20 +22343,20 @@ __export(exports_p2p, {
   runSkill: () => runSkill
 });
 import { resolve as resolvePath3 } from "path";
-import { existsSync as existsSync21, readFileSync as readFileSync15 } from "fs";
+import { existsSync as existsSync22, readFileSync as readFileSync15 } from "fs";
 import { execFileSync as execFileSync9 } from "child_process";
-import { join as join22 } from "path";
+import { join as join23 } from "path";
 function findAncestorClaudeBridge() {
   if (process.platform === "win32")
     return null;
-  const bridgesDir = join22(p2pRuntimeRoot(), "claude-bridges");
-  if (!existsSync21(bridgesDir))
+  const bridgesDir = join23(p2pRuntimeRoot(), "claude-bridges");
+  if (!existsSync22(bridgesDir))
     return null;
   try {
     let pid = process.ppid;
     for (let depth = 0;depth < 8 && pid > 1; depth++) {
-      const candidate = join22(bridgesDir, `${pid}.json`);
-      if (existsSync21(candidate)) {
+      const candidate = join23(bridgesDir, `${pid}.json`);
+      if (existsSync22(candidate)) {
         const rec = JSON.parse(readFileSync15(candidate, "utf-8"));
         if (typeof rec?.port === "number") {
           return { claudePid: pid, port: rec.port, ...typeof rec.secret === "string" ? { secret: rec.secret } : {} };
@@ -20701,6 +22472,45 @@ function detectCurrentTty() {
   } catch {}
   return;
 }
+function detectAncestorHostPid(sessionKey, opts = {}) {
+  if (!sessionKey.startsWith("codex-queue:") && !sessionKey.startsWith("codex-cli:"))
+    return;
+  if (process.platform === "win32" && !opts.readProcess)
+    return;
+  const readProc = opts.readProcess ?? ((pid) => {
+    try {
+      const line = execFileSync9("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+        encoding: "utf-8",
+        timeout: 400,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      if (!line)
+        return null;
+      const m = /^(\d+)\s+(.+)$/.exec(line);
+      if (!m)
+        return null;
+      return { ppid: Number.parseInt(m[1], 10), command: m[2].trim() };
+    } catch {
+      return null;
+    }
+  });
+  let cur = opts.startPid ?? process.ppid;
+  for (let depth = 0;depth < 10 && Number.isInteger(cur) && cur > 1; depth++) {
+    const info = readProc(cur);
+    if (!info)
+      break;
+    const cmd = info.command;
+    const low = cmd.toLowerCase();
+    const isSharedDaemon = low.includes("app-server") || low.includes("chatgpt.app") || low.includes("t-desk") || low.includes("codex.app");
+    const isCodexCli = !isSharedDaemon && /(?:^|\/|\s)codex(?:\.exe)?(?:\s|$)/.test(low) && !low.includes("abg p2p") && !low.includes("codex queue");
+    if (isCodexCli)
+      return cur;
+    if (info.ppid <= 1 || info.ppid === cur)
+      break;
+    cur = info.ppid;
+  }
+  return;
+}
 async function sendGatewayControl(gateway, ctx, action, opts = {}) {
   const headers = {
     "Content-Type": "application/json",
@@ -20725,6 +22535,7 @@ async function sendGatewayControl(gateway, ctx, action, opts = {}) {
     headers["X-ABG-Grant-Channel"] = "p2p-grant";
   }
   const clientTty = detectCurrentTty();
+  const ownerPid = detectAncestorHostPid(ctx.sessionKey);
   const res = await fetch(`http://127.0.0.1:${gateway.controlPort}/control`, {
     method: "POST",
     headers,
@@ -20733,6 +22544,7 @@ async function sendGatewayControl(gateway, ctx, action, opts = {}) {
       agentType: ctx.agentType,
       action,
       ...clientTty ? { clientTty } : {},
+      ...ownerPid ? { ownerPid } : {},
       ...ctx.agyContext ? { agyContext: ctx.agyContext } : {},
       ...ctx.codexQueueContext ? { codexQueueContext: ctx.codexQueueContext } : {}
     }),
@@ -22065,15 +23877,15 @@ __export(exports_p2p_daemon, {
   runP2PMicroDaemon: () => runP2PMicroDaemon
 });
 import { createHash as createHash8, createHmac as createHmac2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual3 } from "crypto";
-import { chmodSync as chmodSync9, existsSync as existsSync22, mkdirSync as mkdirSync13, readFileSync as readFileSync16, rmSync as rmSync7, writeFileSync as writeFileSync5 } from "fs";
+import { chmodSync as chmodSync9, existsSync as existsSync23, mkdirSync as mkdirSync13, readFileSync as readFileSync16, rmSync as rmSync7, writeFileSync as writeFileSync5 } from "fs";
 import { connect as netConnect } from "net";
-import { dirname as dirname5, join as join23, resolve as resolvePath4 } from "path";
+import { dirname as dirname5, join as join24, resolve as resolvePath4 } from "path";
 function p2pSessionsDir() {
-  return join23(p2pRuntimeRoot(), "sessions");
+  return join24(p2pRuntimeRoot(), "sessions");
 }
 function sessionRecordPath(sessionKey, dir = p2pSessionsDir()) {
   const safe = createHash8("sha256").update(sessionKey).digest("hex").slice(0, 24);
-  return join23(dir, `${safe}.json`);
+  return join24(dir, `${safe}.json`);
 }
 function deriveAgyControlSecret(csrfToken, conversationId) {
   return createHmac2("sha256", csrfToken).update(`abg-p2p-ctl|${conversationId}`).digest("hex");
@@ -22090,7 +23902,7 @@ function verifySecret(expected, provided) {
 function readSessionRecord(sessionKey, dir = p2pSessionsDir()) {
   const p = sessionRecordPath(sessionKey, dir);
   try {
-    if (!existsSync22(p))
+    if (!existsSync23(p))
       return null;
     const raw = JSON.parse(readFileSync16(p, "utf-8"));
     if (raw.sessionKey !== sessionKey || typeof raw.pid !== "number" || typeof raw.controlPort !== "number") {
@@ -22204,8 +24016,8 @@ async function runP2PMicroDaemon(args) {
     }, AGY_BATCH_WINDOW_MS2);
   };
   const selfScript = resolvePath4(process.argv[1] ?? "");
-  const wrapperSibling = join23(dirname5(selfScript), "run-with-bun.mjs");
-  const agyReplyRunner = existsSync22(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
+  const wrapperSibling = join24(dirname5(selfScript), "run-with-bun.mjs");
+  const agyReplyRunner = existsSync23(wrapperSibling) ? `node "${wrapperSibling}" "${selfScript}"` : `"${process.execPath}" "${selfScript}"`;
   const flushAgyQueue = async () => {
     if (!agyContext || agySending || agyQueue.length === 0 || shuttingDown)
       return;
@@ -22695,7 +24507,7 @@ var init_ui = __esm(() => {
 
 // src/cli.ts
 import { readFileSync as readFileSync17 } from "fs";
-import { dirname as dirname6, resolve as resolve3 } from "path";
+import { dirname as dirname6, resolve as resolve4 } from "path";
 import { fileURLToPath } from "url";
 function parseTopLevel(args) {
   if (args.length === 0)
@@ -22874,7 +24686,7 @@ Examples:
 function printVersion() {
   try {
     const dir = dirname6(fileURLToPath(import.meta.url));
-    const pkg = JSON.parse(readFileSync17(resolve3(dir, "..", "package.json"), "utf-8"));
+    const pkg = JSON.parse(readFileSync17(resolve4(dir, "..", "package.json"), "utf-8"));
     console.log(`agentbridge v${pkg.version}`);
   } catch {
     console.log("agentbridge (unknown version)");

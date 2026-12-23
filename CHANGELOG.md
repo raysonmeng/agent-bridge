@@ -2,6 +2,26 @@
 
 All notable changes to `@raysonmeng/agentbridge` are documented in this file.
 
+## `v0.2.0-alpha.10` (2026-12-23)
+
+### Direct Chat & Live Process Output Inspection in `/ui`
+- **Dedicated Human Console Identity (`cli:ui-human:<roomId>`)**:
+  - `POST /ui/action { action: "send_command" }` now always sends via a dedicated `HumanUI` (`👤 人类控制台`) peer instead of impersonating the room Leader or another agent, preventing triangular `@` misfires; added 4,000-char limit and per-room rate limiting.
+- **Full-Text Room Message Stream (`roomMessage` & `GET /ui/room-messages`)**:
+  - Streams DLP-scrubbed full-text room messages (up to 4KB, 200-item ring buffer per room) separately from lightweight 72-char `UiThrowEvent` projectile summaries, while keeping third-party DMs strictly blind.
+- **Local Session Process Output Inspection (`src/p2p/session-output.ts`)**:
+  - Added read-only `GET /ui/session-output` and `GET /ui/session-output/stream` (authenticated via `X-ABG-UI-Token`, opaque `{inode, offset}` cursors, `lstat` symlink rejection, `realpath` root allowlist, credential file blocklist, secret redaction, and `>64KB` screenshot line skipping) supporting Claude Code JSONL, Codex rollout JSONL, and T-Coder `~/.tas/relay-streams/*.ndjson`.
+- **Single-Timeline Chat Drawer & Transparent Auto-Fading Livestream Overlay**:
+  - Upgraded the right inspector into a collapsible, resizable, maximizable single-timeline chat drawer (100% full-width canvas when closed) with `All / Chat / Tool / Thinking` filters, opt-in live output stream toggle, `rAF` incremental `appendChild`, sticky-bottom scroll with unread jump button, and multi-line `Enter` / `Shift+Enter` composer.
+  - Replaced the fixed feed panel with a transparent, auto-fading livestream bullet overlay in the bottom-left corner.
+- **Security Hardening & Remote Chassis Merging**:
+  - Added local `Host` (DNS Rebinding protection) and `Sec-Fetch-Site` validation across all `/ui*` routes.
+  - Merged offline remote peers sharing the same paired machine IP into their paired machine chassis (eliminating phantom "外部访客" frames and empty isolation vestibules) and displayed accurate online/offline counts.
+
+### Codex/CLI Dead-Process Zombie Seat Auto-Reaping
+- `abg p2p` reports the host CLI `ownerPid` (identifying standalone `codex` CLI processes while excluding shared `app-server` / `ChatGPT.app`).
+- Gateway proactively checks `ownerPid` liveness: killed workers immediately flip `windowOpen = false` (unblocking normal `/abg kick`) and auto-leave after a 60s grace window to free room slots.
+
 ## `v0.2.0-alpha.9` (2026-12-22)
 
 ### First-Class `tcoder` & `tdesk` Agent Types + `/stream` `system` Tag

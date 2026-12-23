@@ -186,6 +186,61 @@ function detectCurrentTty(): string | undefined {
   return undefined;
 }
 
+/**
+ * Walk ancestor PIDs to locate the long-lived host CLI process (`codex`, `claude`, etc.)
+ * that spawned this short-lived `abg p2p` command. Used by the gateway to detect when a
+ * hosted `codex-queue:*` CLI worker was killed without calling `abg leave` so zombie seats
+ * are promptly marked `windowOpen=false` and auto-reaped instead of occupying room slots!
+ * Never returns a desktop GUI app / shared daemon PID (e.g. `codex app-server`, `ChatGPT.app`).
+ */
+export function detectAncestorHostPid(
+  sessionKey: string,
+  opts: { startPid?: number; readProcess?: (pid: number) => { ppid: number; command: string } | null } = {},
+): number | undefined {
+  if (!sessionKey.startsWith("codex-queue:") && !sessionKey.startsWith("codex-cli:")) return undefined;
+  if (process.platform === "win32" && !opts.readProcess) return undefined;
+  const readProc =
+    opts.readProcess ??
+    ((pid: number) => {
+      try {
+        const line = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+          encoding: "utf-8",
+          timeout: 400,
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (!line) return null;
+        const m = /^(\d+)\s+(.+)$/.exec(line);
+        if (!m) return null;
+        return { ppid: Number.parseInt(m[1]!, 10), command: m[2]!.trim() };
+      } catch {
+        return null;
+      }
+    });
+
+  let cur = opts.startPid ?? process.ppid;
+  for (let depth = 0; depth < 10 && Number.isInteger(cur) && cur > 1; depth++) {
+    const info = readProc(cur);
+    if (!info) break;
+    const cmd = info.command;
+    const low = cmd.toLowerCase();
+    // Skip shared app-server daemons & Desktop apps; match standalone Codex CLI sessions!
+    const isSharedDaemon =
+      low.includes("app-server") ||
+      low.includes("chatgpt.app") ||
+      low.includes("t-desk") ||
+      low.includes("codex.app");
+    const isCodexCli =
+      !isSharedDaemon &&
+      /(?:^|\/|\s)codex(?:\.exe)?(?:\s|$)/.test(low) &&
+      !low.includes("abg p2p") &&
+      !low.includes("codex queue");
+    if (isCodexCli) return cur;
+    if (info.ppid <= 1 || info.ppid === cur) break;
+    cur = info.ppid;
+  }
+  return undefined;
+}
+
 async function sendGatewayControl(
   gateway: GatewayRecord,
   ctx: {
@@ -225,6 +280,7 @@ async function sendGatewayControl(
     headers["X-ABG-Grant-Channel"] = "p2p-grant";
   }
   const clientTty = detectCurrentTty();
+  const ownerPid = detectAncestorHostPid(ctx.sessionKey);
   const res = await fetch(`http://127.0.0.1:${gateway.controlPort}/control`, {
     method: "POST",
     headers,
@@ -233,6 +289,7 @@ async function sendGatewayControl(
       agentType: ctx.agentType,
       action,
       ...(clientTty ? { clientTty } : {}),
+      ...(ownerPid ? { ownerPid } : {}),
       ...(ctx.agyContext ? { agyContext: ctx.agyContext } : {}),
       ...(ctx.codexQueueContext ? { codexQueueContext: ctx.codexQueueContext } : {}),
     }),

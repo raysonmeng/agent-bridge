@@ -56,14 +56,28 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     .stage.free-cam:active { cursor: grabbing; }
     .stage.pointer { cursor: pointer; }
     canvas#world { width: 100%; height: 100%; display: block; }
-    .hud-bottom-left { position: absolute; left: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; z-index: 12; }
+    .hud-bottom-left { position: absolute; left: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; z-index: 14; pointer-events: none; max-width: min(370px, calc(100% - 230px)); }
+    .hud-bottom-left > * { pointer-events: auto; }
     .legend-pop { display: none; flex-direction: column; gap: 6px; padding: 9px 11px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,0.32); font-size: 11px; max-width: 440px; }
     .legend-pop.open { display: flex; }
     .legend-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
     .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
     .dot-sw { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: 0; }
-    .hud-chip-bar { display: flex; align-items: center; gap: 6px; }
+    .hud-chip-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .hud-hint { padding: 3px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); color: var(--muted); font-size: 11px; opacity: 0.9; }
+    /* Transparent livestream-style bullet chat overlay bottom-left: zero opaque frame, messages slide in and fade out gently! */
+    .live-feed-box { width: min(356px, 100%); display: flex; flex-direction: column; gap: 4px; background: transparent; border: none; pointer-events: none; }
+    .live-feed-box.has-items:hover { pointer-events: auto; }
+    .live-feed-bar { display: inline-flex; align-items: center; gap: 6px; padding: 2px 7px; border-radius: 999px; background: rgba(15,23,42,0.42); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); border: 1px solid rgba(148,163,184,0.16); font-size: 10.5px; color: var(--muted); pointer-events: auto; width: fit-content; }
+    body.warm .live-feed-bar { background: rgba(247,241,227,0.58); border-color: rgba(187,163,122,0.45); }
+    .live-dot { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+    .live-feed-box.hidden .feed { display: none; }
+    .feed { max-height: 210px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; gap: 5px; pointer-events: none; mask-image: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.88) 18%, rgba(0,0,0,1) 100%); -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.88) 18%, rgba(0,0,0,1) 100%); }
+    .live-feed-item { align-self: flex-start; max-width: 100%; padding: 4px 9px; border-radius: 12px; background: rgba(15,23,42,0.50); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); border: 1px solid rgba(148,163,184,0.16); font-size: 11px; line-height: 1.38; color: #f1f5f9; text-shadow: 0 1px 2px rgba(0,0,0,0.45); transition: opacity .45s linear, transform .3s ease; will-change: opacity, transform; animation: liveFeedIn .24s ease-out; }
+    body.warm .live-feed-item { background: rgba(247,241,227,0.72); border-color: rgba(187,163,122,0.5); color: #1e293b; text-shadow: none; }
+    @keyframes liveFeedIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .live-feed-item .feed-route { font-weight: 600; }
+    .live-feed-item .feed-text { opacity: 0.88; margin-left: 4px; word-break: break-word; }
     .minimap-wrap { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 12; }
     .zoom-bar { display: flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--border); font-family: ui-monospace, monospace; font-size: 11px; }
     .zoom-bar button { padding: 1px 6px; border: none; background: transparent; font-weight: 700; font-size: 13px; }
@@ -71,12 +85,55 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     .zoom-bar .lock-btn { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--card-2); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .zoom-bar .lock-btn.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; }
     canvas#minimap { border-radius: 8px; border: 1px solid var(--border); background: var(--card); cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,0.28); }
-    aside { width: 292px; flex-shrink: 0; display: flex; flex-direction: column; background: var(--card); border-left: 1px solid var(--border); }
-    @media (max-width: 920px) { aside { display: none; } }
-    .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; }
-    .inspector { padding: 10px 12px; border-bottom: 1px solid var(--border); line-height: 1.55; }
-    .inspector .title { font-size: 13px; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
-    .tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0; }
+    /* Right member chat & output drawer: hidden by default (100% full-width canvas!), slides open when an actor is selected */
+    aside#inspectorDrawer { position: absolute; top: 10px; right: 10px; bottom: 10px; width: clamp(380px, 34vw, 560px); max-width: calc(100% - 20px); display: flex; flex-direction: column; background: rgba(15,23,42,0.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--border); border-radius: 12px; box-shadow: -8px 10px 30px rgba(0,0,0,0.44); z-index: 24; transform: translateX(calc(100% + 22px)); opacity: 0; pointer-events: none; transition: transform .2s cubic-bezier(0.22, 1, 0.36, 1), opacity .16s ease; overflow: hidden; }
+    aside#inspectorDrawer.maximized { width: min(920px, calc(100% - 20px)) !important; }
+    body.warm aside#inspectorDrawer { background: rgba(247,241,227,0.96); }
+    aside#inspectorDrawer.open { transform: translateX(0); opacity: 1; pointer-events: auto; }
+    .drawer-resize-handle { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 3; }
+    .drawer-resize-handle:hover { background: rgba(56,189,248,0.28); }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; flex-shrink: 0; }
+    .panel-head-actions { display: inline-flex; align-items: center; gap: 5px; }
+    .btn-drawer-close { padding: 2px 7px; font-size: 12px; line-height: 1.2; border-radius: 6px; }
+    .inspector { flex: 1; min-height: 0; padding: 0; line-height: 1.5; display: flex; flex-direction: column; overflow: hidden; }
+    .drawer-meta { padding: 9px 12px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .drawer-meta .title { font-size: 13px; font-weight: 700; margin-bottom: 3px; display: flex; align-items: center; gap: 6px; }
+    .drawer-meta-details { color: var(--muted); font-size: 11px; margin-top: 4px; display: flex; flex-direction: column; gap: 1px; }
+    .drawer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: rgba(15,23,42,0.26); flex-shrink: 0; flex-wrap: wrap; }
+    body.warm .drawer-toolbar { background: rgba(237,226,202,0.55); }
+    .filter-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .filter-pill { padding: 2px 7px; border-radius: 999px; font-size: 10.5px; border: 1px solid var(--border); background: var(--card-2); color: var(--muted); cursor: pointer; }
+    .filter-pill.active { background: rgba(56,189,248,0.2); border-color: #38bdf8; color: #38bdf8; font-weight: 600; }
+    .stream-toggle-btn { padding: 2px 8px; border-radius: 999px; font-size: 10.5px; border: 1px solid var(--border); background: var(--card-2); color: var(--muted); cursor: pointer; }
+    .stream-toggle-btn.active { background: rgba(34,197,94,0.18); border-color: #22c55e; color: #4ade80; font-weight: 600; }
+    body.warm .stream-toggle-btn.active { color: #15803d; }
+    .chat-timeline-wrap { position: relative; flex: 1; min-height: 120px; display: flex; flex-direction: column; overflow: hidden; }
+    .chat-timeline { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; scrollbar-width: thin; user-select: text; }
+    .chat-jump-btn { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; background: rgba(14,165,233,0.92); color: #fff; border: 1px solid #7dd3fc; box-shadow: 0 4px 14px rgba(0,0,0,0.35); display: none; z-index: 4; }
+    .chat-jump-btn.show { display: inline-flex; align-items: center; gap: 4px; }
+    .tl-empty { color: var(--muted); font-size: 11.5px; padding: 16px 6px; text-align: center; opacity: 0.85; }
+    .tl-msg { max-width: 92%; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--card-2); font-size: 12px; line-height: 1.5; word-break: break-word; white-space: pre-wrap; user-select: text; }
+    .tl-msg.mine { align-self: flex-end; background: rgba(14,165,233,0.18); border-color: rgba(56,189,248,0.45); }
+    body.warm .tl-msg.mine { background: rgba(14,165,233,0.14); }
+    .tl-msg.peer { align-self: flex-start; }
+    .tl-msg-head { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted); margin-bottom: 3px; }
+    .tl-msg-sender { font-weight: 600; color: var(--fg); }
+    .tl-msg-time { margin-left: auto; font-family: ui-monospace, monospace; font-size: 10px; }
+    .tl-msg-body { color: var(--fg); }
+    .tl-thinking { align-self: stretch; border-radius: 8px; border: 1px dashed rgba(148,163,184,0.28); background: rgba(15,23,42,0.28); padding: 4px 8px; font-size: 11px; color: var(--muted); }
+    body.warm .tl-thinking { background: rgba(237,226,202,0.5); }
+    .tl-thinking summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 5px; }
+    .tl-thinking pre { margin: 5px 0 2px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); max-height: 220px; overflow-y: auto; }
+    .tl-tool { align-self: stretch; border-radius: 8px; border: 1px solid rgba(56,189,248,0.24); background: rgba(15,23,42,0.34); padding: 4px 8px; font-size: 11px; }
+    body.warm .tl-tool { background: rgba(237,226,202,0.62); }
+    .tl-tool summary { cursor: pointer; display: flex; align-items: center; gap: 6px; list-style: none; color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+    .tl-tool pre { margin: 5px 0 2px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); max-height: 220px; overflow-y: auto; }
+    .tl-sys { align-self: center; padding: 2px 9px; border-radius: 999px; background: rgba(148,163,184,0.14); color: var(--muted); font-size: 10.5px; }
+    .chat-composer { flex-shrink: 0; padding: 8px 10px 10px; border-top: 1px solid var(--border); background: var(--card); display: flex; flex-direction: column; gap: 6px; }
+    .chat-textarea { width: 100%; min-height: 52px; max-height: 132px; resize: vertical; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card-2); color: var(--fg); font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; outline: none; user-select: text; }
+    .chat-textarea:focus { border-color: var(--accent); }
+    .chat-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
     .tag { padding: 1px 6px; border-radius: 4px; background: var(--card-2); border: 1px solid var(--border); font-size: 11px; }
     .tag-cli { border-color: #22c55e; color: #4ade80; }
     .tag-gui { border-color: #38bdf8; color: #38bdf8; }
@@ -84,17 +141,18 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     body.warm .tag-cli { color: #15803d; }
     body.warm .tag-gui { color: #0369a1; }
     body.warm .tag-leader { color: #b45309; }
-    .feed { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-    .feed-item { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--card-2); }
-    .feed-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; font-size: 11px; color: var(--muted); }
-    .badge { padding: 1px 6px; border-radius: 4px; font-weight: 600; }
-    .b-task { background: rgba(245,158,11,0.16); color: #f59e0b; }
-    .b-ask  { background: rgba(56,189,248,0.16); color: #38bdf8; }
-    .b-dm   { background: rgba(168,85,247,0.16); color: #a855f7; }
-    .b-bc   { background: rgba(16,185,129,0.16); color: #10b981; }
-    .b-sys  { background: rgba(148,163,184,0.16); color: #94a3b8; }
-    .feed-route { font-weight: 600; margin-bottom: 2px; word-break: break-all; }
-    .feed-text { color: var(--muted); word-break: break-word; }
+    .badge { padding: 0 5px; border-radius: 4px; font-weight: 600; font-size: 10px; line-height: 1.5; }
+    .b-task { background: rgba(245,158,11,0.18); color: #fbbf24; }
+    .b-ask  { background: rgba(56,189,248,0.18); color: #38bdf8; }
+    .b-dm   { background: rgba(168,85,247,0.18); color: #c084fc; }
+    .b-bc   { background: rgba(16,185,129,0.18); color: #34d399; }
+    .b-sys  { background: rgba(148,163,184,0.18); color: #94a3b8; }
+    .b-work { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+    body.warm .b-task { color: #b45309; }
+    body.warm .b-ask  { color: #0369a1; }
+    body.warm .b-dm   { color: #7e22ce; }
+    body.warm .b-bc   { color: #047857; }
+    body.warm .b-work { color: #0369a1; }
     label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; font-weight: 400; font-size: 11px; }
     .empty-banner { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); z-index: 12; pointer-events: none; display: none; }
     .tooltip { position: absolute; pointer-events: none; z-index: 16; padding: 4px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); box-shadow: 0 4px 12px rgba(0,0,0,0.3); font-size: 11px; white-space: nowrap; display: none; }
@@ -123,9 +181,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     body.embed #btnHideStale,
     body.embed #btnRecompact,
     body.embed #btnTheme { display: none !important; }
-    body.embed aside { width: 276px; }
-    body.embed.embed-no-aside aside { display: none; }
-    body.embed .hud-hint { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    body.embed aside#inspectorDrawer { width: min(296px, calc(100% - 20px)); }
+    body.embed.embed-no-aside aside#inspectorDrawer { display: none; }
+    body.embed .hud-hint { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     /* Direct click-to-command box in Inspector + compact floating command bar */
     .cmd-box { margin-top: 8px; padding: 8px; border-radius: 8px; background: var(--card-2); border: 1px solid rgba(56,189,248,0.42); display: flex; flex-direction: column; gap: 6px; }
     .cmd-box-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; color: var(--accent); }
@@ -139,9 +197,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     .cmd-chip:hover { color: var(--fg); border-color: var(--accent); }
     .cmd-float-bar { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 22; display: none; flex-direction: column; gap: 5px; width: min(520px, calc(100% - 28px)); padding: 8px 10px; border-radius: 10px; background: var(--card); border: 1px solid rgba(56,189,248,0.55); box-shadow: 0 10px 28px rgba(0,0,0,0.42); }
     .cmd-float-bar.open { display: flex; }
-    @media (min-width: 921px) {
-      body:not(.embed-no-aside) .cmd-float-bar { display: none !important; }
-    }
+    body:not(.embed-no-aside) .cmd-float-bar { display: none !important; }
   </style>
 </head>
 <body>
@@ -178,6 +234,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         <div id="cmdFloatBar" class="cmd-float-bar"></div>
 
         <div class="hud-bottom-left">
+          <div id="liveFeedBox" class="live-feed-box">
+            <div id="feed" class="feed"></div>
+          </div>
           <div id="legendPop" class="legend-pop">
             <div class="legend-row">
               <strong>阵营</strong>
@@ -206,7 +265,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           </div>
           <div class="hud-chip-bar">
             <button id="btnLegend">? 图例</button>
-            <span id="focusHint" class="hud-hint">拖拽小人进出房间 · 点房间右上 × 关闭 · 单击聚焦</span>
+            <button id="btnToggleFeed" class="active" title="开启或隐藏左下角直播弹幕播报">直播弹幕</button>
+            <label class="chk" style="padding:3px 7px;border-radius:6px;background:var(--card);border:1px solid var(--border)"><input id="chkPrivacy" type="checkbox" /> 脱敏</label>
+            <span id="focusHint" class="hud-hint">拖拽小人进出房间 · 单击小人展开会话活动与指挥</span>
           </div>
         </div>
 
@@ -219,22 +280,22 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           </div>
           <canvas id="minimap" width="196" height="122"></canvas>
         </div>
-      </div>
 
-      <aside>
-        <div class="panel-head">
-          <span>角色详情</span>
-          <button id="btnFollow" style="display:none">跟随视角</button>
-        </div>
-        <div id="inspector" class="inspector">
-          <div style="color:var(--muted)">点击任意小人或工位查看实时状态、CLI/GUI 形态、所属机器与当前动态。</div>
-        </div>
-        <div class="panel-head">
-          <span>实时投递动态</span>
-          <label class="chk"><input id="chkPrivacy" type="checkbox" /> 隐私脱敏</label>
-        </div>
-        <div id="feed" class="feed"></div>
-      </aside>
+        <aside id="inspectorDrawer" aria-hidden="true">
+          <div id="drawerResizeHandle" class="drawer-resize-handle" title="拖拽调整右侧对话抽屉宽度"></div>
+          <div class="panel-head">
+            <span id="drawerTitle">成员对话与输出</span>
+            <span class="panel-head-actions">
+              <button id="btnFollow" style="display:none">跟随视角</button>
+              <button id="btnMaxDrawer" class="btn-drawer-close" title="放大或还原抽屉宽度">⤢</button>
+              <button id="btnCloseDrawer" class="btn-drawer-close" title="收起右侧抽屉 (Esc)">✕</button>
+            </span>
+          </div>
+          <div id="inspector" class="inspector">
+            <div style="color:var(--muted);padding:12px">点击任意小人或工位即可直接对话并查看输出。</div>
+          </div>
+        </aside>
+      </div>
     </div>
   </div>
 
@@ -260,6 +321,12 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
     const mctx = mini.getContext('2d');
     const stageWrap = document.getElementById('stageWrap');
     const feedEl = document.getElementById('feed');
+    const liveFeedBox = document.getElementById('liveFeedBox');
+    const btnToggleFeed = document.getElementById('btnToggleFeed');
+    const inspectorDrawer = document.getElementById('inspectorDrawer');
+    const drawerResizeHandle = document.getElementById('drawerResizeHandle');
+    const btnMaxDrawer = document.getElementById('btnMaxDrawer');
+    const btnCloseDrawer = document.getElementById('btnCloseDrawer');
     const inspectorEl = document.getElementById('inspector');
     const btnFollow = document.getElementById('btnFollow');
     const zoomLabel = document.getElementById('zoomLabel');
@@ -752,10 +819,16 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       return maxSlot + 1;
     }
 
-    function remoteHostKeyForPeer(p) {
+    function remoteHostKeyForPeer(p, pairedHostToLabel) {
       if (p.local) return null;
-      const label = p.pairedMachineLabel || p.remoteHost || '远程机器';
-      return (p.pairedMachine ? 'paired:' : 'ext:') + label;
+      const ip = (p.remoteHost || '').trim();
+      const matchedPairedLabel = p.pairedMachine
+        ? (p.pairedMachineLabel || ip || '远程机器')
+        : (ip && pairedHostToLabel && pairedHostToLabel.get(ip)) || '';
+      if (matchedPairedLabel) {
+        return 'paired:' + matchedPairedLabel;
+      }
+      return 'ext:' + (ip || p.pairedMachineLabel || '远程机器');
     }
 
     function computeRoomLayoutForPeers(roomKey, peers, hasCrossMachineLink, isStale, hasExternalVisitorZone) {
@@ -909,6 +982,18 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
 
       // Separate local peers (inside local hostFrame) vs remote peers (inside each remote machine's OWN device frame!).
       // Cross-machine rooms appear as matching rooms inside each participating machine chassis, linked by glowing channels!
+      // First pass: index every paired machine's remoteHost IP -> pairedMachineLabel so an offline peer on the SAME
+      // paired machine (which lost its transient pairedMachine flag while disconnected) never splits into a fake
+      // second "外部访客" chassis or creates a phantom "隔离访客区"!
+      const pairedHostToLabel = new Map();
+      for (const r of filteredRooms) {
+        for (const p of (r.peers || [])) {
+          if (!p.local && p.pairedMachine && p.remoteHost) {
+            pairedHostToLabel.set(p.remoteHost.trim(), p.pairedMachineLabel || p.remoteHost.trim());
+          }
+        }
+      }
+
       const activeRoomSlotKeys = new Set();
       const remoteHostBuckets = new Map();
       const localRoomEntries = [];
@@ -918,7 +1003,9 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         const localPeers = allPeers.filter(p => p.local);
         const remotePeers = allPeers.filter(p => !p.local);
         const hasRemote = remotePeers.length > 0;
-        const hasExternalRemote = remotePeers.some(p => !p.pairedMachine);
+        const isPeerPairedMachine = (p) => Boolean(p.pairedMachine || (p.remoteHost && pairedHostToLabel.has(p.remoteHost.trim())));
+        // Only genuinely untrusted, LIVE external guests warrant an isolation vestibule!
+        const hasExternalRemote = remotePeers.some(p => !isPeerPairedMachine(p) && !(p.offline && !p.connected));
         const stale = isRoomStale(r, nowMs);
         activeRoomSlotKeys.add(r.roomId);
         localRoomEntries.push({
@@ -930,21 +1017,24 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           stale,
         });
         for (const p of remotePeers) {
-          const rKey = remoteHostKeyForPeer(p);
+          const isPaired = isPeerPairedMachine(p);
+          const rKey = remoteHostKeyForPeer(p, pairedHostToLabel);
+          const resolvedLabel = p.pairedMachineLabel || (p.remoteHost && pairedHostToLabel.get(p.remoteHost.trim())) || p.remoteHost || '远程机器';
           let hostRec = remoteHostBuckets.get(rKey);
           if (!hostRec) {
             hostRec = {
               key: rKey,
-              label: p.pairedMachineLabel || p.remoteHost || '远程机器',
+              label: resolvedLabel,
               remoteIp: p.remoteHost || '',
-              paired: Boolean(p.pairedMachine),
+              paired: isPaired,
               rooms: new Map(),
               totalPeers: 0,
+              onlinePeers: 0,
             };
             remoteHostBuckets.set(rKey, hostRec);
           }
           if (p.remoteHost && !hostRec.remoteIp) hostRec.remoteIp = p.remoteHost;
-          if (p.pairedMachine) hostRec.paired = true;
+          if (isPaired) hostRec.paired = true;
           let rRoom = hostRec.rooms.get(r.roomId);
           if (!rRoom) {
             rRoom = { room: r, peers: [], stale };
@@ -952,6 +1042,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           }
           rRoom.peers.push(p);
           hostRec.totalPeers++;
+          if (!(p.offline && !p.connected)) hostRec.onlinePeers++;
           activeRoomSlotKeys.add(rKey + '::' + r.roomId);
         }
       }
@@ -1173,11 +1264,29 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           a.activitySummary = (p.activity && p.activity.summary) || '';
           if (a.activitySummary && a.activitySummary !== a._lastSpokenSummary && (state === 'busy' || state === 'super')) {
             a._lastSpokenSummary = a.activitySummary;
+            recordSessionActivity(a.peerId || a.id, {
+              dedupKey: 'work:' + a.activitySummary + ':' + Math.floor((p.activity?.updatedAt || Date.now()) / 5000),
+              kind: 'work',
+              title: '开始工作',
+              text: a.activitySummary,
+              roomId: room.roomId,
+              ts: (p.activity && p.activity.updatedAt) || Date.now(),
+            });
             if (!a.bubble || a.bubble.ambient) {
               const txt = chkPrivacy.checked ? '处理任务中…' : shortLabel(a.activitySummary, 18);
               a.bubble = { text: txt, ttl: 3.4, maxTtl: 3.4, kind: 'work', ambient: true };
               a.chatterWait = 7.5 + Math.random() * 5;
             }
+          } else if (prevState !== state && (state === 'busy' || state === 'idle' || state === 'sleep')) {
+            const stText = state === 'busy' ? '进入忙碌工作态' : state === 'idle' ? '切换为空闲待命' : '窗口推送断开（睡眠）';
+            recordSessionActivity(a.peerId || a.id, {
+              dedupKey: 'st:' + state + ':' + Math.floor(Date.now() / 3000),
+              kind: state === 'busy' ? 'work' : 'system',
+              title: '状态变更',
+              text: stText,
+              roomId: room.roomId,
+              ts: Date.now(),
+            });
           }
           a.activityUpdatedAt = (p.activity && p.activity.updatedAt) || 0;
           if (state === 'busy' || state === 'super') {
@@ -1326,7 +1435,8 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
           h: frameH,
           headH: remoteChassisHeadH,
           roomCount: hostRooms.length,
-          peerCount: hostRec.totalPeers,
+          peerCount: hostRec.onlinePeers,
+          totalPeers: hostRec.totalPeers,
         };
         remoteIslands.push(rFrame);
 
@@ -1729,11 +1839,11 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       const wasFirstLoad = !hasLoadedInitialSnapshot;
       hasLoadedInitialSnapshot = true;
 
-      // Sync recent throws (deduped)
+      // Sync recent throws (deduped; populate per-session logs and only show fresh ones on livestream overlay)
       for (const ev of (snap.recentThrows || [])) {
         if (!seenThrowIds.has(ev.id)) {
           seenThrowIds.add(ev.id);
-          appendFeedItem(ev);
+          appendFeedItem(ev, { historyOnly: wasFirstLoad });
         }
       }
 
@@ -2205,25 +2315,169 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       return found ? found.name : peerId;
     }
 
-    function appendFeedItem(ev) {
+    // Full session-scoped activity history (peerId or soloId -> chronological activity entries)
+    // Used by the right inspector drawer to show everything THIS session did (tasks, messages, work summaries, presence).
+    const sessionActivityLogs = new Map();
+    const liveFeedItems = [];
+    const LIVE_FEED_HOLD_MS = 10_000;
+    const LIVE_FEED_FADE_MS = 4_000;
+    const LIVE_FEED_MAX_VISIBLE = 6;
+    let liveFeedTickAt = 0;
+
+    function recordSessionActivity(key, entry) {
+      if (!key) return;
+      let list = sessionActivityLogs.get(key);
+      if (!list) {
+        list = [];
+        sessionActivityLogs.set(key, list);
+      }
+      const last = list[list.length - 1];
+      if (entry.dedupKey && last && last.dedupKey === entry.dedupKey) return;
+      list.push(entry);
+      if (list.length > 60) list.shift();
+      // Mirror non-chat work/presence events cleanly into the unified single-timeline chat drawer
+      if (entry.kind === 'work' || entry.kind === 'system') {
+        appendSessionTimelineEntry(key, {
+          dedupKey: entry.dedupKey ? ('act:' + entry.dedupKey) : undefined,
+          category: 'system',
+          title: entry.title || '动态',
+          text: entry.text || '',
+          ts: entry.ts || Date.now(),
+        });
+      }
+    }
+
+    function pushLiveFeedEntry(entry) {
+      if (!feedEl) return;
+      const now = Date.now();
+      const item = { ...entry, addedAt: now };
+      liveFeedItems.push(item);
+      while (liveFeedItems.length > LIVE_FEED_MAX_VISIBLE) {
+        liveFeedItems.shift();
+      }
+      renderLiveFeedOverlay(now);
+    }
+
+    function renderLiveFeedOverlay(nowMs) {
+      if (!feedEl) return;
+      const now = nowMs || Date.now();
+      const totalTtl = LIVE_FEED_HOLD_MS + LIVE_FEED_FADE_MS;
+      for (let i = liveFeedItems.length - 1; i >= 0; i--) {
+        if (now - liveFeedItems[i].addedAt >= totalTtl) {
+          liveFeedItems.splice(i, 1);
+        }
+      }
+      if (liveFeedBox) {
+        liveFeedBox.classList.toggle('has-items', liveFeedItems.length > 0);
+      }
+      if (liveFeedItems.length === 0) {
+        if (feedEl.childElementCount > 0) feedEl.innerHTML = '';
+        return;
+      }
       const kindMap = {
         task: ['任务', 'b-task'],
-        ask:  ['只读问询', 'b-ask'],
+        ask:  ['问询', 'b-ask'],
         dm:   ['私信', 'b-dm'],
         broadcast: ['广播', 'b-bc'],
-        system: ['系统', 'b-sys'],
+        system: ['动态', 'b-sys'],
+        work: ['工作', 'b-work'],
       };
-      const [label, cls] = kindMap[ev.kind] || ['消息', 'b-task'];
-      const toNames = (ev.toPeerIds || ['*']).map(id => resolvePeerDisplayName(ev.roomId, id)).join(', ');
-      const text = chkPrivacy.checked ? '[隐私脱敏]' : (ev.summary || '');
-      const div = document.createElement('div');
-      div.className = 'feed-item';
-      div.innerHTML =
-        '<div class="feed-meta"><span class="badge ' + cls + '">' + label + '</span><span>' + escapeHtml(ev.roomId) + ' · ' + formatTime(ev.ts) + '</span></div>' +
-        '<div class="feed-route">' + escapeHtml(ev.fromName || ev.fromPeerId) + ' → ' + escapeHtml(toNames) + '</div>' +
-        '<div class="feed-text">' + escapeHtml(text) + '</div>';
-      feedEl.prepend(div);
-      while (feedEl.children.length > 50) feedEl.removeChild(feedEl.lastChild);
+      const frag = document.createDocumentFragment();
+      for (const it of liveFeedItems) {
+        const age = now - it.addedAt;
+        let alpha = 1;
+        if (age > LIVE_FEED_HOLD_MS) {
+          alpha = Math.max(0, 1 - (age - LIVE_FEED_HOLD_MS) / LIVE_FEED_FADE_MS);
+        }
+        const [label, cls] = kindMap[it.kind] || ['消息', 'b-task'];
+        const text = chkPrivacy.checked ? (it.kind === 'system' ? it.text : '[隐私脱敏]') : (it.text || '');
+        const div = document.createElement('div');
+        div.className = 'live-feed-item';
+        div.style.opacity = alpha.toFixed(3);
+        div.innerHTML =
+          '<span class="badge ' + cls + '">' + label + '</span> ' +
+          '<span class="feed-route">' + escapeHtml(it.title || '') + '</span>' +
+          (text ? '<span class="feed-text">' + escapeHtml(shortLabel(text, 64)) + '</span>' : '');
+        frag.appendChild(div);
+      }
+      feedEl.innerHTML = '';
+      feedEl.appendChild(frag);
+    }
+
+    function tickLiveFeedFade() {
+      if (liveFeedItems.length === 0) return;
+      const now = Date.now();
+      if (now - liveFeedTickAt < 350) return;
+      liveFeedTickAt = now;
+      renderLiveFeedOverlay(now);
+    }
+
+    function appendFeedItem(ev, opts) {
+      const silentOverlay = Boolean(opts && opts.historyOnly);
+      const toIds = Array.isArray(ev.toPeerIds) && ev.toPeerIds.length > 0 ? ev.toPeerIds : ['*'];
+      const toNames = toIds.map(id => resolvePeerDisplayName(ev.roomId, id)).join(', ');
+      const fromLabel = ev.fromName || ev.fromPeerId || '成员';
+      const ts = ev.ts || Date.now();
+      const summary = ev.summary || '';
+
+      // 1. Always record into sender's & recipient(s)' per-session activity history for the right drawer!
+      if (ev.fromPeerId) {
+        recordSessionActivity(ev.fromPeerId, {
+          dedupKey: 'out:' + ev.id,
+          kind: ev.kind || 'task',
+          dir: 'out',
+          title: '发给 ' + toNames,
+          text: summary,
+          roomId: ev.roomId,
+          ts,
+        });
+      }
+      if (toIds.includes('*')) {
+        for (const a of actors) {
+          if (a.roomId === ev.roomId && a.peerId && a.peerId !== ev.fromPeerId) {
+            recordSessionActivity(a.peerId, {
+              dedupKey: 'in:' + ev.id + ':' + a.peerId,
+              kind: ev.kind || 'broadcast',
+              dir: 'in',
+              title: '收到 ' + fromLabel + ' 广播',
+              text: summary,
+              roomId: ev.roomId,
+              ts,
+            });
+          }
+        }
+      } else {
+        for (const tid of toIds) {
+          if (!tid || tid === ev.fromPeerId) continue;
+          recordSessionActivity(tid, {
+            dedupKey: 'in:' + ev.id + ':' + tid,
+            kind: ev.kind || 'task',
+            dir: 'in',
+            title: '收到 ' + fromLabel,
+            text: summary,
+            roomId: ev.roomId,
+            ts,
+          });
+        }
+      }
+
+      // 2. Push fresh events onto the transparent auto-fading livestream overlay (skip stale snapshot replays > 25s old)
+      if (!silentOverlay && Date.now() - ts < 25_000) {
+        pushLiveFeedEntry({
+          kind: ev.kind || 'task',
+          title: fromLabel + ' → ' + toNames,
+          text: summary,
+          ts,
+        });
+      }
+    }
+
+    function renderFeedList() {
+      renderLiveFeedOverlay(Date.now());
+      if (selectedId) {
+        const sel = actorById.get(selectedId);
+        if (sel) refreshSelectedSessionLogDom(sel);
+      }
     }
 
     function spawnDepartureEffect(actor, kind) {
@@ -2282,6 +2536,27 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
 
     function handlePresenceEvent(ev) {
       if (!ev || !ev.roomId || !ev.peerId) return;
+      const who = ev.displayName || ev.peerId;
+      const presLabel =
+        ev.kind === 'join' ? '加入房间 ' + ev.roomId
+        : ev.kind === 'kicked' ? '被移出房间 ' + ev.roomId
+        : ev.kind === 'window_closed' ? '窗口关闭下线'
+        : ev.kind === 'timeout' ? '心跳超时断开'
+        : '离开房间 ' + ev.roomId;
+      recordSessionActivity(ev.peerId, {
+        dedupKey: 'pres:' + ev.kind + ':' + ev.roomId + ':' + Math.floor((ev.ts || Date.now()) / 2000),
+        kind: 'system',
+        title: ev.kind === 'join' ? '入房报到' : '离房动态',
+        text: presLabel,
+        roomId: ev.roomId,
+        ts: ev.ts || Date.now(),
+      });
+      pushLiveFeedEntry({
+        kind: 'system',
+        title: who,
+        text: presLabel,
+        ts: ev.ts || Date.now(),
+      });
       if (ev.kind === 'kicked' || ev.kind === 'leave' || ev.kind === 'window_closed' || ev.kind === 'timeout') {
         recentLeaveKinds.set(ev.roomId + '\0' + ev.peerId, { kind: ev.kind, ts: Date.now() });
         // If actor is currently on canvas, play immediate departure effect and remove so it feels instant!
@@ -4517,10 +4792,14 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         ctx.fillText(shortLabel(titleStr, 28), rf.x + 31, rf.y + rf.headH * 0.5);
 
         const roleBadge = rf.paired ? '跨机绑定 · ' : '外部访客 · ';
+        const offlineCnt = Math.max(0, (rf.totalPeers || 0) - (rf.peerCount || 0));
+        const countLabel = offlineCnt > 0
+          ? (rf.peerCount + ' 在线 / ' + offlineCnt + ' 离线')
+          : (rf.peerCount + ' 在线');
         ctx.fillStyle = rf.paired ? '#38bdf8' : '#94a3b8';
         ctx.font = '600 10.5px -apple-system, system-ui, sans-serif';
         ctx.textAlign = 'right';
-        ctx.fillText(roleBadge + rf.peerCount + ' 在线', rf.x + rf.w - 14, rf.y + rf.headH * 0.5);
+        ctx.fillText(roleBadge + countLabel, rf.x + rf.w - 14, rf.y + rf.headH * 0.5);
         ctx.restore();
       }
     }
@@ -5132,61 +5411,566 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       bindCommandBoxEvents(a, 'float', cmdFloatBar);
     }
 
-    function renderInspector() {
-      const a = selectedId ? actorById.get(selectedId) : null;
-      if (!a) {
-        btnFollow.style.display = 'none';
-        inspectorEl.innerHTML = '<div style="color:var(--muted)">点击任意小人或工位查看实时状态、下发指令、查看 CLI/GUI 形态与当前动态。</div>';
-        renderFloatingCommandBar(null);
+    // Per-session timeline store (merges full-text roomMessage events, local process output events, and status events)
+    const sessionTimelineMap = new Map();
+    const sessionTimelineDedup = new Map();
+    const liveStreamEnabledKeys = new Set();
+    let activeOutputStreamAbort = null;
+    let activeOutputStreamKey = null;
+    let drawerRenderedActorId = null;
+    let drawerFilter = 'all'; // 'all' | 'chat' | 'tool' | 'thinking'
+    let drawerStickyBottom = true;
+    let drawerUnreadCount = 0;
+    let pendingTimelineFlushRaf = null;
+    let pendingTimelineNodes = [];
+
+    function timelineKeyForActor(a) {
+      return a ? (a.peerId || a.soloId || a.id) : '';
+    }
+
+    function matchesDrawerFilter(entry) {
+      if (drawerFilter === 'all') return true;
+      if (drawerFilter === 'chat') return entry.category === 'chat' || entry.category === 'system';
+      if (drawerFilter === 'tool') return entry.category === 'tool';
+      if (drawerFilter === 'thinking') return entry.category === 'thinking';
+      return true;
+    }
+
+    function buildTimelineNode(entry) {
+      const text = chkPrivacy.checked && entry.category !== 'system'
+        ? '[隐私脱敏]'
+        : (entry.text || '');
+
+      if (entry.category === 'system') {
+        const div = document.createElement('div');
+        div.className = 'tl-sys';
+        div.textContent = (entry.title ? entry.title + ' · ' : '') + (text || '') + '  ' + formatTime(entry.ts);
+        return div;
+      }
+
+      if (entry.category === 'thinking') {
+        const det = document.createElement('details');
+        det.className = 'tl-thinking';
+        const sum = document.createElement('summary');
+        sum.innerHTML = '<span>💭 思考过程</span><span class="tl-msg-time">' + formatTime(entry.ts) + '</span>';
+        const pre = document.createElement('pre');
+        pre.textContent = text;
+        det.appendChild(sum);
+        det.appendChild(pre);
+        return det;
+      }
+
+      if (entry.category === 'tool') {
+        const det = document.createElement('details');
+        det.className = 'tl-tool';
+        const icon = entry.status === 'error' ? '✗' : entry.status === 'ok' ? '✓' : '⚙';
+        const dur = typeof entry.durationMs === 'number' ? (' · ' + (entry.durationMs / 1000).toFixed(1) + 's') : '';
+        const sum = document.createElement('summary');
+        sum.innerHTML =
+          '<span>' + icon + ' ' + escapeHtml(entry.tool || entry.title || '工具') + escapeHtml(dur) + '</span>' +
+          '<span class="tl-msg-time">' + formatTime(entry.ts) + '</span>';
+        if (text) {
+          const pre = document.createElement('pre');
+          pre.textContent = text;
+          det.appendChild(sum);
+          det.appendChild(pre);
+        } else {
+          det.appendChild(sum);
+        }
+        return det;
+      }
+
+      const div = document.createElement('div');
+      div.className = 'tl-msg ' + (entry.mine ? 'mine' : 'peer');
+      const badgeCls = entry.kind === 'dm' ? 'b-dm' : entry.kind === 'broadcast' ? 'b-bc' : entry.kind === 'ask' ? 'b-ask' : 'b-task';
+      const badgeTxt = entry.mine ? '👤 我' : (entry.badge || (entry.kind === 'dm' ? '私信' : entry.kind === 'broadcast' ? '广播' : '回复'));
+      div.innerHTML =
+        '<div class="tl-msg-head">' +
+          '<span class="badge ' + badgeCls + '">' + escapeHtml(badgeTxt) + '</span>' +
+          '<span class="tl-msg-sender">' + escapeHtml(entry.title || '') + '</span>' +
+          '<span class="tl-msg-time">' + formatTime(entry.ts) + '</span>' +
+        '</div>' +
+        '<div class="tl-msg-body">' + escapeHtml(text) + '</div>';
+      return div;
+    }
+
+    function flushPendingTimelineNodes() {
+      pendingTimelineFlushRaf = null;
+      const listEl = document.getElementById('chatTimeline');
+      if (!listEl || pendingTimelineNodes.length === 0) {
+        pendingTimelineNodes = [];
         return;
       }
-      // Avoid clobbering the user's cursor/IME composition while typing inside the inspector command box!
-      const activeEl = document.activeElement;
-      if (activeEl && inspectorEl.contains(activeEl) && activeEl.classList.contains('cmd-input') && activeEl.getAttribute('data-actor-id') === a.id) {
-        renderFloatingCommandBar(a);
+      const emptyEl = listEl.querySelector('.tl-empty');
+      if (emptyEl) emptyEl.remove();
+
+      const frag = document.createDocumentFragment();
+      let addedCount = 0;
+      for (const entry of pendingTimelineNodes) {
+        if (!matchesDrawerFilter(entry)) continue;
+        frag.appendChild(buildTimelineNode(entry));
+        addedCount++;
+      }
+      pendingTimelineNodes = [];
+      if (addedCount === 0) return;
+
+      listEl.appendChild(frag);
+      while (listEl.childElementCount > 200) {
+        listEl.removeChild(listEl.firstElementChild);
+      }
+
+      if (drawerStickyBottom) {
+        listEl.scrollTop = listEl.scrollHeight;
+      } else {
+        drawerUnreadCount += addedCount;
+        const jumpBtn = document.getElementById('chatJumpBtn');
+        if (jumpBtn) {
+          jumpBtn.textContent = '↓ ' + drawerUnreadCount + ' 条新内容';
+          jumpBtn.classList.add('show');
+        }
+      }
+    }
+
+    function appendSessionTimelineEntry(key, entry) {
+      if (!key) return;
+      let dedup = sessionTimelineDedup.get(key);
+      if (!dedup) {
+        dedup = new Set();
+        sessionTimelineDedup.set(key, dedup);
+      }
+      if (entry.dedupKey) {
+        if (dedup.has(entry.dedupKey)) return;
+        dedup.add(entry.dedupKey);
+        if (dedup.size > 400) {
+          const first = dedup.values().next().value;
+          if (first) dedup.delete(first);
+        }
+      }
+      let list = sessionTimelineMap.get(key);
+      if (!list) {
+        list = [];
+        sessionTimelineMap.set(key, list);
+      }
+      list.push(entry);
+      if (list.length > 200) list.shift();
+
+      if (selectedId) {
+        const sel = actorById.get(selectedId);
+        if (sel && timelineKeyForActor(sel) === key && drawerRenderedActorId === sel.id) {
+          pendingTimelineNodes.push(entry);
+          if (!pendingTimelineFlushRaf) {
+            pendingTimelineFlushRaf = requestAnimationFrame(flushPendingTimelineNodes);
+          }
+        }
+      }
+    }
+
+    function handleRoomMessageEvent(ev) {
+      if (!ev || !ev.roomId || !ev.id) return;
+      const mentions = Array.isArray(ev.mentions) ? ev.mentions : [];
+      const isHuman = ev.originKind === 'human' || String(ev.fromName || '').includes('HumanUI');
+      const cleanText = String(ev.text || '').replace(/^\[人类控制台\]\s*/, '');
+      const fromLabel = isHuman ? '人类控制台' : (ev.fromName || ev.fromPeerId || '成员');
+      const toTargets = ev.dmTo ? [ev.dmTo] : (mentions.length > 0 ? mentions : ['*']);
+
+      // Record on sender's timeline
+      if (ev.fromPeerId) {
+        const toLabel = toTargets.map(id => resolvePeerDisplayName(ev.roomId, id)).join(', ');
+        appendSessionTimelineEntry(ev.fromPeerId, {
+          dedupKey: 'rm:out:' + ev.id,
+          category: 'chat',
+          kind: ev.kind || 'task',
+          mine: false,
+          badge: '发出',
+          title: fromLabel + ' → ' + toLabel,
+          text: cleanText,
+          ts: ev.ts || Date.now(),
+        });
+      }
+
+      // Record on each recipient's timeline (if sent by HumanUI, mark mine=true so it renders on the right!)
+      if (toTargets.includes('*')) {
+        for (const a of actors) {
+          if (a.roomId === ev.roomId && a.peerId && a.peerId !== ev.fromPeerId) {
+            appendSessionTimelineEntry(a.peerId, {
+              dedupKey: 'rm:in:' + ev.id + ':' + a.peerId,
+              category: 'chat',
+              kind: ev.kind || 'broadcast',
+              mine: isHuman,
+              badge: isHuman ? '👤 我' : '收到广播',
+              title: isHuman ? '我 → ' + a.name : fromLabel,
+              text: cleanText,
+              ts: ev.ts || Date.now(),
+            });
+          }
+        }
+      } else {
+        for (const tid of toTargets) {
+          if (!tid || tid === ev.fromPeerId) continue;
+          appendSessionTimelineEntry(tid, {
+            dedupKey: 'rm:in:' + ev.id + ':' + tid,
+            category: 'chat',
+            kind: ev.kind || 'task',
+            mine: isHuman,
+            badge: isHuman ? '👤 我' : '收到',
+            title: isHuman ? '我' : fromLabel,
+            text: cleanText,
+            ts: ev.ts || Date.now(),
+          });
+        }
+      }
+    }
+
+    function stopSessionOutputStream() {
+      if (activeOutputStreamAbort) {
+        try { activeOutputStreamAbort.abort(); } catch {}
+        activeOutputStreamAbort = null;
+      }
+      activeOutputStreamKey = null;
+    }
+
+    async function fetchRoomMessagesHistoryForActor(a) {
+      if (!a || demoMode || a.actorKind !== 'peer' || !a.roomId || a.roomId === '__plaza__') return;
+      try {
+        const qs = new URLSearchParams({ roomId: a.roomId, peerId: a.peerId, limit: '100' });
+        const res = await fetch('/ui/room-messages?' + qs.toString(), { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.ok && Array.isArray(data.messages)) {
+          for (const m of data.messages) {
+            handleRoomMessageEvent(m);
+          }
+        }
+      } catch {}
+    }
+
+    async function startSessionOutputStream(a) {
+      stopSessionOutputStream();
+      if (!a || demoMode) return;
+      const key = a.sessionKey || a.peerId || a.soloId || '';
+      if (!key) return;
+      const timelineKey = timelineKeyForActor(a);
+      const ac = new AbortController();
+      activeOutputStreamAbort = ac;
+      activeOutputStreamKey = timelineKey;
+
+      const qs = new URLSearchParams({ key });
+      if (a.roomId && a.roomId !== '__plaza__') qs.set('roomId', a.roomId);
+      if (a.actorKind === 'solo') qs.set('allowSolo', '1');
+
+      try {
+        const res = await fetch('/ui/session-output/stream?' + qs.toString(), {
+          method: 'GET',
+          headers: { 'X-ABG-UI-Token': uiActionToken },
+          signal: ac.signal,
+        });
+        if (!res.ok || !res.body) {
+          appendSessionTimelineEntry(timelineKey, {
+            dedupKey: 'out-err:' + Date.now(),
+            category: 'system',
+            title: '过程透视',
+            text: '无法开启实时过程透视 (' + res.status + ')',
+            ts: Date.now(),
+          });
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (!ac.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let sep = buf.indexOf('\\n\\n');
+          while (sep !== -1) {
+            const block = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let evName = 'message';
+            let dataStr = '';
+            for (const line of block.split('\\n')) {
+              if (line.startsWith('event:')) evName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (dataStr) {
+              try {
+                const payload = JSON.parse(dataStr);
+                if (evName === 'meta') {
+                  if (payload.source === 'unsupported') {
+                    appendSessionTimelineEntry(timelineKey, {
+                      dedupKey: 'out-meta:' + timelineKey + ':unsupported',
+                      category: 'system',
+                      title: '过程透视',
+                      text: payload.reason || '该类型会话不支持本地过程流，已显示房间完整回复',
+                      ts: Date.now(),
+                    });
+                  } else {
+                    appendSessionTimelineEntry(timelineKey, {
+                      dedupKey: 'out-meta:' + timelineKey + ':' + payload.source,
+                      category: 'system',
+                      title: '过程透视已连接',
+                      text: '数据源: ' + payload.source + '（自动脱敏）',
+                      ts: Date.now(),
+                    });
+                  }
+                } else if (evName === 'output' && Array.isArray(payload.events)) {
+                  for (const oev of payload.events) {
+                    const cat =
+                      oev.kind === 'thinking' ? 'thinking'
+                      : (oev.kind === 'tool_call' || oev.kind === 'tool_result') ? 'tool'
+                      : oev.kind === 'turn_end' ? 'system'
+                      : 'chat';
+                    appendSessionTimelineEntry(timelineKey, {
+                      dedupKey: 'so:' + timelineKey + ':' + oev.seq + ':' + oev.kind,
+                      category: cat,
+                      kind: oev.kind === 'user' ? 'task' : 'broadcast',
+                      mine: oev.kind === 'user',
+                      badge: oev.kind === 'user' ? '输入' : '实时输出',
+                      title: oev.kind === 'user' ? '会话输入' : (oev.tool || a.name),
+                      tool: oev.tool,
+                      status: oev.status,
+                      durationMs: oev.durationMs,
+                      text: oev.text || '',
+                      ts: oev.ts || Date.now(),
+                    });
+                  }
+                }
+              } catch {}
+            }
+            sep = buf.indexOf('\\n\\n');
+          }
+        }
+      } catch {
+        /* aborted or closed */
+      }
+    }
+
+    function rerenderFullChatTimeline(a) {
+      const listEl = document.getElementById('chatTimeline');
+      if (!listEl || !a) return;
+      const key = timelineKeyForActor(a);
+      const items = (sessionTimelineMap.get(key) || []).filter(matchesDrawerFilter);
+      listEl.innerHTML = '';
+      drawerUnreadCount = 0;
+      const jumpBtn = document.getElementById('chatJumpBtn');
+      if (jumpBtn) jumpBtn.classList.remove('show');
+      if (items.length === 0) {
+        listEl.innerHTML = '<div class="tl-empty">暂无记录。直接在下方输入消息即可向 ' + escapeHtml(a.name) + ' 发起对话；本地 Claude / Codex / T-Coder 还可点击上方「开启过程透视」实时查看思考与工具输出。</div>';
         return;
       }
-      btnFollow.style.display = 'inline-block';
+      const frag = document.createDocumentFragment();
+      for (const it of items) {
+        frag.appendChild(buildTimelineNode(it));
+      }
+      listEl.appendChild(frag);
+      drawerStickyBottom = true;
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+
+    function refreshSelectedSessionLogDom(a) {
+      // Kept for compatibility when privacy toggle changes
+      if (a && drawerRenderedActorId === a.id) rerenderFullChatTimeline(a);
+    }
+
+    function closeInspectorDrawer() {
+      stopSessionOutputStream();
+      selectedId = null;
+      drawerRenderedActorId = null;
+      followSelected = false;
+      btnFollow.classList.remove('active');
+      renderInspector();
+    }
+
+    function updateDrawerMetaOnly(a) {
+      const metaEl = document.getElementById('drawerMetaBox');
+      if (!metaEl || !a) return;
       const style = AGENT_STYLE[a.agent] || AGENT_STYLE.unknown;
       const stateLabels = { idle: '空闲休息', busy: '忙碌工作', super: '高频爆忙', sleep: '待恢复(推送未连)', offline: '已离线' };
-      const idleSub = a.state === 'idle'
-        ? (a.idleMode === 'heading' ? '（走向工位）' : a.idleMode === 'slack' ? '（工位摸鱼中）' : a.idleMode === 'chat' ? '（正在唠嗑）' : '（四处溜达）')
-        : '';
-      const trustLabels = { local: '本机进程', paired: '跨机绑定 (' + (a.pairedMachineLabel || a.remoteHost || '已配对') + ')', external: '外部访客 (' + (a.remoteHost || '远程') + ')' };
-      const surfLabel = a.surface === 'gui' ? 'GUI 桌面客户端' : 'CLI 命令行终端';
+      const surfLabel = a.surface === 'gui' ? 'GUI' : 'CLI';
       const surfClass = a.surface === 'gui' ? 'tag tag-gui' : 'tag tag-cli';
       const roomLabel = a.roomId === '__plaza__' ? '未入房庭院' : a.roomId;
-
       const idleLongText = (a.state !== 'busy' && a.state !== 'super' && a.lastWorkedAt)
         ? formatIdleDuration(a.lastWorkedAt, false)
         : '';
-
-      inspectorEl.innerHTML =
+      metaEl.innerHTML =
         '<div class="title"><span class="dot-sw" style="background:' + (STATUS_COLOR[a.state] || '#94a3b8') + '"></span>' + escapeHtml(a.name) + '</div>' +
-        buildCommandBoxHtml(a, 'insp') +
-        '<div class="tags" style="margin-top:8px">' +
+        '<div class="tags">' +
           (a.isLeader ? '<span class="tag tag-leader">★ Leader</span>' : '') +
           '<span class="tag">' + escapeHtml(style.name) + '</span>' +
           '<span class="' + surfClass + '">' + surfLabel + '</span>' +
-          '<span class="tag">' + (stateLabels[a.state] || a.state) + idleSub + '</span>' +
+          '<span class="tag">' + (stateLabels[a.state] || a.state) + '</span>' +
           '<span class="tag">' + escapeHtml(roomLabel) + '</span>' +
-          (a.modeTag ? '<span class="tag">' + escapeHtml(a.modeTag) + '</span>' : '') +
         '</div>' +
-        '<div style="color:var(--muted);font-size:11.5px">' +
-          '<div>归属: ' + escapeHtml(trustLabels[a.trust] || a.trust) + (a.pid ? ' · PID ' + a.pid : '') + '</div>' +
-          (idleLongText ? '<div style="color:' + ((Date.now() - a.lastWorkedAt) >= 24 * 3600 * 1000 ? '#f43f5e' : '#f59e0b') + '">摸鱼时长: ' + escapeHtml(idleLongText) + '</div>' : '') +
+        '<div class="drawer-meta-details">' +
           (a.role ? '<div>职责: ' + escapeHtml(a.role) + '</div>' : '') +
           (a.activitySummary ? '<div>动态: ' + escapeHtml(a.activitySummary) + '</div>' : '') +
-          (a.cwd ? '<div>目录: ' + escapeHtml(a.cwd) + '</div>' : '') +
-          (a.state === 'sleep' && a.agent === 'agy'
-            ? '<div style="color:#f59e0b;margin-top:4px">提示: 推送通道未连（旧窗口已关，或为独立 agy CLI 需在该窗口跑一次 /abg who 重连；若确认废弃可用 /abg kick 移出）</div>'
-            : '') +
+          (idleLongText ? '<div style="color:' + ((Date.now() - a.lastWorkedAt) >= 24 * 3600 * 1000 ? '#f43f5e' : '#f59e0b') + '">空闲时长: ' + escapeHtml(idleLongText) + '</div>' : '') +
           (a.mailboxCount > 0 ? '<div style="color:#f43f5e">离线信筒积压: ' + a.mailboxCount + ' 条</div>' : '') +
         '</div>' +
         buildInspectorActionsHtml(a);
-      bindCommandBoxEvents(a, 'insp', inspectorEl);
       bindInspectorActions(a);
+    }
+
+    function renderInspector() {
+      const a = selectedId ? actorById.get(selectedId) : null;
+      if (!a) {
+        stopSessionOutputStream();
+        drawerRenderedActorId = null;
+        if (inspectorDrawer) {
+          inspectorDrawer.classList.remove('open');
+          inspectorDrawer.setAttribute('aria-hidden', 'true');
+        }
+        btnFollow.style.display = 'none';
+        inspectorEl.innerHTML = '<div style="color:var(--muted);padding:12px">点击任意小人或工位即可直接对话并查看输出。</div>';
+        renderFloatingCommandBar(null);
+        return;
+      }
+      if (inspectorDrawer) {
+        inspectorDrawer.classList.add('open');
+        inspectorDrawer.setAttribute('aria-hidden', 'false');
+      }
+      btnFollow.style.display = 'inline-block';
+
+      // If the SAME actor is already mounted in the drawer, ONLY refresh the top metadata strip —
+      // NEVER clobber the chat timeline scroll position or the user's typing textarea!
+      if (drawerRenderedActorId === a.id && document.getElementById('chatTimeline')) {
+        updateDrawerMetaOnly(a);
+        renderFloatingCommandBar(a);
+        return;
+      }
+
+      drawerRenderedActorId = a.id;
+      drawerStickyBottom = true;
+      drawerUnreadCount = 0;
+      const tKey = timelineKeyForActor(a);
+      const streamOn = liveStreamEnabledKeys.has(tKey);
+      const canChat = !demoMode && a.actorKind === 'peer' && a.roomId && a.roomId !== '__plaza__';
+      const draft = cmdDraftByActorId.get(a.id) || '';
+      const chipsHtml = QUICK_CMD_PRESETS.map(
+        (c, idx) => '<button type="button" class="cmd-chip" data-cmd-prefix="insp" data-cmd-idx="' + idx + '">' + escapeHtml(c.label) + '</button>'
+      ).join('');
+
+      inspectorEl.innerHTML =
+        '<div id="drawerMetaBox" class="drawer-meta"></div>' +
+        '<div class="drawer-toolbar">' +
+          '<div class="filter-pills">' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'all' ? ' active' : '') + '" data-tl-filter="all">全部</button>' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'chat' ? ' active' : '') + '" data-tl-filter="chat">对话</button>' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'tool' ? ' active' : '') + '" data-tl-filter="tool">工具</button>' +
+            '<button type="button" class="filter-pill' + (drawerFilter === 'thinking' ? ' active' : '') + '" data-tl-filter="thinking">思考</button>' +
+          '</div>' +
+          '<button type="button" id="btnStreamOutput" class="stream-toggle-btn' + (streamOn ? ' active' : '') + '" title="按需开启本机 Claude / Codex / T-Coder 实时思考与工具过程输出透视">' +
+            (streamOn ? '● 过程透视中' : '○ 开启过程透视') +
+          '</button>' +
+        '</div>' +
+        '<div class="chat-timeline-wrap">' +
+          '<div id="chatTimeline" class="chat-timeline"></div>' +
+          '<button type="button" id="chatJumpBtn" class="chat-jump-btn">↓ 新内容</button>' +
+        '</div>' +
+        (canChat
+          ? ('<div class="chat-composer">' +
+              '<div class="cmd-chips">' + chipsHtml + '</div>' +
+              '<textarea id="inspCmdInput" class="chat-textarea" data-actor-id="' + escapeHtml(a.id) + '" placeholder="向 ' + escapeHtml(formatActorCommandTarget(a)) + ' 发消息（Enter 发送 · Shift+Enter 换行）…">' + escapeHtml(draft) + '</textarea>' +
+              '<div class="chat-composer-foot">' +
+                '<span style="font-size:10.5px;color:var(--muted)">以 👤 人类控制台 独立身份发送</span>' +
+                '<button type="button" id="inspCmdSend" class="cmd-send">发送消息</button>' +
+              '</div>' +
+            '</div>')
+          : '');
+
+      updateDrawerMetaOnly(a);
+      rerenderFullChatTimeline(a);
+
+      // Bind filter pills
+      const pills = inspectorEl.querySelectorAll('.filter-pill[data-tl-filter]');
+      for (const pill of pills) {
+        pill.onclick = () => {
+          drawerFilter = pill.getAttribute('data-tl-filter') || 'all';
+          for (const p of pills) p.classList.toggle('active', p === pill);
+          rerenderFullChatTimeline(a);
+        };
+      }
+
+      // Bind sticky-bottom scroll watcher + jump button
+      const listEl = document.getElementById('chatTimeline');
+      const jumpBtn = document.getElementById('chatJumpBtn');
+      if (listEl) {
+        listEl.onscroll = () => {
+          const distFromBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+          drawerStickyBottom = distFromBottom <= 48;
+          if (drawerStickyBottom && jumpBtn) {
+            drawerUnreadCount = 0;
+            jumpBtn.classList.remove('show');
+          }
+        };
+      }
+      if (jumpBtn && listEl) {
+        jumpBtn.onclick = () => {
+          drawerStickyBottom = true;
+          drawerUnreadCount = 0;
+          jumpBtn.classList.remove('show');
+          listEl.scrollTop = listEl.scrollHeight;
+        };
+      }
+
+      // Bind opt-in process output stream toggle
+      const btnStream = document.getElementById('btnStreamOutput');
+      if (btnStream) {
+        btnStream.onclick = () => {
+          if (liveStreamEnabledKeys.has(tKey)) {
+            liveStreamEnabledKeys.delete(tKey);
+            stopSessionOutputStream();
+            btnStream.classList.remove('active');
+            btnStream.textContent = '○ 开启过程透视';
+          } else {
+            liveStreamEnabledKeys.add(tKey);
+            btnStream.classList.add('active');
+            btnStream.textContent = '● 过程透视中';
+            void startSessionOutputStream(a);
+          }
+        };
+      }
+
+      // Bind textarea composer (Enter sends, Shift+Enter newline)
+      if (canChat) {
+        const inputEl = document.getElementById('inspCmdInput');
+        const sendBtnEl = document.getElementById('inspCmdSend');
+        if (inputEl) {
+          inputEl.oninput = () => { cmdDraftByActorId.set(a.id, inputEl.value); };
+          inputEl.onkeydown = (ev) => {
+            ev.stopPropagation();
+            if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+              ev.preventDefault();
+              void sendDirectCommandToActor(a, inputEl.value, inputEl, sendBtnEl);
+            } else if (ev.key === 'Escape') {
+              inputEl.blur();
+            }
+          };
+        }
+        if (sendBtnEl) {
+          sendBtnEl.onclick = () => {
+            void sendDirectCommandToActor(a, inputEl ? inputEl.value : '', inputEl, sendBtnEl);
+          };
+        }
+        const chips = inspectorEl.querySelectorAll('.cmd-chip[data-cmd-prefix="insp"]');
+        for (const chip of chips) {
+          chip.onclick = () => {
+            const idx = Number(chip.getAttribute('data-cmd-idx'));
+            const preset = QUICK_CMD_PRESETS[idx];
+            if (!preset || !inputEl) return;
+            inputEl.value = preset.text;
+            cmdDraftByActorId.set(a.id, preset.text);
+            inputEl.focus();
+          };
+        }
+      }
+
       renderFloatingCommandBar(a);
+      void fetchRoomMessagesHistoryForActor(a);
+      if (streamOn) {
+        void startSessionOutputStream(a);
+      } else {
+        stopSessionOutputStream();
+      }
     }
 
     function buildInspectorActionsHtml(a) {
@@ -5579,13 +6363,13 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         if (owner) selectActorWithFeedback(owner);
       } else if (hit && hit.type === 'zone') {
         const targetFocus = hit.zone.type === 'room' ? hit.zone.roomId : hit.zone.id;
-        // Clicking inside the ALREADY focused room stays put — only clicking OUTSIDE the room returns to overview!
+        // Clicking empty floor inside a room closes the member drawer; stays in room if already focused!
+        if (selectedId) closeInspectorDrawer();
         if (focusedRoomId !== targetFocus) {
           focusRoom(targetFocus);
         }
       } else {
-        selectedId = null;
-        renderInspector();
+        closeInspectorDrawer();
         if (focusedRoomId) focusAll(false);
       }
     });
@@ -5660,8 +6444,10 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       if (e.key === 'Escape') {
         const tag = document.activeElement && document.activeElement.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-        selectedId = null;
-        renderInspector();
+        if (selectedId) {
+          closeInspectorDrawer();
+          return;
+        }
         focusAll(false);
       }
     });
@@ -5742,6 +6528,57 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         }
         showToast(curfewMode ? '已开启宵禁模式：全员回工位坐好（摸鱼与隔桌聊天不受影响）' : '已解除宵禁：空闲小人可以自由走动了', false);
       };
+    }
+    if (btnCloseDrawer) {
+      btnCloseDrawer.onclick = () => closeInspectorDrawer();
+    }
+    if (btnMaxDrawer && inspectorDrawer) {
+      btnMaxDrawer.onclick = () => {
+        const maxed = inspectorDrawer.classList.toggle('maximized');
+        btnMaxDrawer.textContent = maxed ? '⤡' : '⤢';
+      };
+    }
+    // Restore saved drawer width & support smooth left-edge dragging
+    if (inspectorDrawer) {
+      try {
+        const savedW = Number(localStorage.getItem('abg_ui_drawer_w'));
+        if (Number.isFinite(savedW) && savedW >= 340 && savedW <= 760) {
+          inspectorDrawer.style.width = savedW + 'px';
+        }
+      } catch {}
+    }
+    if (drawerResizeHandle && inspectorDrawer) {
+      let resizingDrawer = false;
+      drawerResizeHandle.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        resizingDrawer = true;
+        inspectorDrawer.classList.remove('maximized');
+        if (btnMaxDrawer) btnMaxDrawer.textContent = '⤢';
+      });
+      window.addEventListener('mousemove', (ev) => {
+        if (!resizingDrawer) return;
+        const rect = stageWrap.getBoundingClientRect();
+        const nextW = Math.max(340, Math.min(Math.min(760, rect.width - 40), Math.round(rect.right - ev.clientX - 10)));
+        inspectorDrawer.style.width = nextW + 'px';
+      });
+      window.addEventListener('mouseup', () => {
+        if (!resizingDrawer) return;
+        resizingDrawer = false;
+        try {
+          const w = parseInt(inspectorDrawer.style.width, 10);
+          if (Number.isFinite(w) && w >= 340) localStorage.setItem('abg_ui_drawer_w', String(w));
+        } catch {}
+      });
+    }
+    if (btnToggleFeed && liveFeedBox) {
+      btnToggleFeed.onclick = () => {
+        const hidden = liveFeedBox.classList.toggle('hidden');
+        btnToggleFeed.classList.toggle('active', !hidden);
+      };
+    }
+    if (chkPrivacy) {
+      chkPrivacy.onchange = () => renderFeedList();
     }
     btnLegend.onclick = () => {
       legendPop.classList.toggle('open');
@@ -5868,6 +6705,10 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
         if (demoMode) return;
         try { triggerThrowEvent(JSON.parse(e.data)); } catch {}
       });
+      es.addEventListener('roomMessage', (e) => {
+        if (demoMode) return;
+        try { handleRoomMessageEvent(JSON.parse(e.data)); } catch {}
+      });
       es.addEventListener('presence', (e) => {
         if (demoMode) return;
         try { handlePresenceEvent(JSON.parse(e.data)); } catch {}
@@ -5950,6 +6791,7 @@ export function renderGatewayUiHtml(uiActionToken = ""): string {
       const dt = Math.min(0.05, (now - lastTs) / 1000);
       lastTs = now;
       updateSim(dt);
+      tickLiveFeedFade();
       renderWorld();
       requestAnimationFrame(loop);
     }

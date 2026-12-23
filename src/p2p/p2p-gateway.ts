@@ -25,6 +25,13 @@ import type { P2PControlAction } from "./p2p-daemon";
 import { sanitizeInline, type P2PAgentType } from "./protocol";
 import { pickEnglishAgentName } from "./session-naming";
 import {
+  readSessionOutputChunk,
+  resolveClaudeTranscriptPath,
+  resolveCodexRolloutPath,
+  resolveTcoderRelayStreamPath,
+  type SessionOutputSourceKind,
+} from "./session-output";
+import {
   discoverLiveAgyGuiHubEndpoint,
   extractRemoteHostHint,
   inspectCodexRolloutState,
@@ -34,6 +41,7 @@ import {
   type UiClientSurface,
   type UiPeerSnapshot,
   type UiPresenceEvent,
+  type UiRoomMessageEvent,
   type UiRoomSnapshot,
   type UiSoloSession,
   type UiThrowEvent,
@@ -83,6 +91,10 @@ interface HostedSession {
   lastWorkedAt?: number;
   /** Last reported controlling TTY device path (e.g. `/dev/ttys011`) for exact terminal tab jump. */
   clientTty?: string;
+  /** Host CLI process PID (e.g. standalone `codex` CLI) for dead-process detection & zombie seat reaping. */
+  ownerPid?: number;
+  /** Epoch ms when `ownerPid` was first observed dead (starts short grace period before auto-leaving room). */
+  ownerPidDeadSince?: number;
   agyQueue: Array<{ text: string; trusted: boolean; externalAsk?: boolean; overheardTargets?: string; originPeerId?: string; backlog?: boolean; system?: boolean; item?: InboxItem }>;
   agyFlushTimer: ReturnType<typeof setTimeout> | null;
   agySending: boolean;
@@ -217,6 +229,10 @@ export interface GatewayOptions {
   awaitRestoreOnStart?: boolean;
   /** Idle session reclamation TTL in ms (default 7 days; 0 disables auto-reclamation). */
   sessionIdleTtlMs?: number;
+  /** Grace period (ms) before a hosted CLI session whose `ownerPid` died is automatically removed from its room (default 60s; 0 = immediate). */
+  deadOwnerGraceMs?: number;
+  /** Optional custom PID liveness checker (for deterministic unit testing of dead-owner zombie seat reaping). */
+  pidLivenessChecker?: (pid: number) => boolean;
   /** Interval for checking idle sessions & dead proxy routes (default 30s). */
   reapIntervalMs?: number;
   handshakeTimeoutMs?: number;
@@ -283,6 +299,8 @@ export class P2PGatewayServer {
   private readonly codexSingleInflightCooldownMs: number;
   private readonly uiSessionFocuser: (target: FocusSessionTarget) => Promise<FocusSessionResult>;
   private readonly sessionIdleTtlMs: number;
+  private readonly deadOwnerGraceMs: number;
+  private readonly pidLivenessChecker: (pid: number) => boolean;
   private readonly reapIntervalMs: number;
   /** Read-only localhost UI (`/ui/events`) SSE subscribers (loopback-only, capped at 8). */
   private readonly uiSseListeners = new Set<(event: string, data: unknown) => void>();
@@ -290,6 +308,14 @@ export class P2PGatewayServer {
   /** Recent room throw events (deduped by messageId, ring buffer max 40, in-memory only). */
   private readonly uiRecentThrows: UiThrowEvent[] = [];
   private readonly uiSeenThrowIds = new Map<string, number>();
+  /** Per-room full-text message ring buffer (max 200 per room, DLP-scrubbed, <= 4KB each). */
+  private readonly uiRoomMessages = new Map<string, UiRoomMessageEvent[]>();
+  private readonly uiSeenRoomMsgIds = new Map<string, number>();
+  private uiRoomMsgSeq = 0;
+  /** Active `/ui/session-output/stream` subscribers (loopback-only, capped at 4). */
+  private readonly uiOutputStreamCloseFns = new Set<() => void>();
+  /** Per-room rate limiter for `send_command` (sliding window of timestamps). */
+  private readonly uiCmdRateByRoom = new Map<string, number[]>();
   /** Dedup map for presence lifecycle animations (`join`/`leave`/`kicked`/`window_closed`/`timeout`). */
   private readonly uiSeenPresenceKeys = new Map<string, number>();
   /** Per-peer recent message timestamps (60s rolling window for `super`-busy intensity). */
@@ -322,6 +348,18 @@ export class P2PGatewayServer {
     );
     this.uiSessionFocuser = opts.uiSessionFocuser ?? ((t) => focusLocalSessionWindow(t));
     this.sessionIdleTtlMs = opts.sessionIdleTtlMs ?? resolveSessionIdleTtlMs();
+    this.deadOwnerGraceMs = opts.deadOwnerGraceMs ?? 60_000;
+    this.pidLivenessChecker =
+      opts.pidLivenessChecker ??
+      ((pid: number) => {
+        if (!Number.isInteger(pid) || pid <= 0) return false;
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err: any) {
+          return err?.code === "EPERM";
+        }
+      });
     this.reapIntervalMs = opts.reapIntervalMs ?? 30_000;
     this.router = new P2PPortRouter({
       bindHost: opts.bindHost ?? "0.0.0.0",
@@ -410,13 +448,14 @@ export class P2PGatewayServer {
       this.runtimeRoot,
     );
 
-    // Periodic maintenance: scrub dead proxy routes AND reclaim idle abandoned sessions beyond TTL
+    // Periodic maintenance: scrub dead proxy routes, dead hosted CLI owners, AND idle abandoned sessions beyond TTL
     this.pruneTimer = setInterval(() => {
       const pruned = this.router.pruneDeadProxyRoutes();
       for (const item of pruned) {
         this.proxyRoutes.delete(`${item.roomId}\0${item.peerId}`);
       }
       if (pruned.length > 0) this.log(`pruned ${pruned.length} dead loopback proxy route(s)`);
+      void this.reapDeadOwnerSessions();
       void this.reapIdleSessions();
     }, this.reapIntervalMs);
     this.pruneTimer.unref();
@@ -439,15 +478,63 @@ export class P2PGatewayServer {
     return this.restorePromise;
   }
 
-  /** Best-effort PID liveness check for external loopback-proxy owners (Claude/Codex bridge processes). */
+  /** Best-effort PID liveness check for external loopback-proxy & hosted CLI owners. */
   private isExternalPidAlive(pid: number): boolean {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err: any) {
-      return err?.code === "EPERM";
+    return this.pidLivenessChecker(pid);
+  }
+
+  /**
+   * Detect hosted CLI sessions (especially `codex-queue:*` / `codex-cli:*`) whose host process
+   * (`ownerPid`) was terminated without calling `abg leave`:
+   *  1. Immediately detach `codexQueueContext` and flip `windowOpen = false` so `/abg who` and
+   *     `/abg kick` know the process is dead right away (never blocking normal kick!).
+   *  2. After `deadOwnerGraceMs` (default 60s, allowing fast `codex resume`), automatically leave
+   *     the room and free the 32-peer slot so killed workers NEVER linger as zombie seats!
+   */
+  async reapDeadOwnerSessions(now = Date.now()): Promise<{ markedClosed: number; reaped: number }> {
+    let markedClosed = 0;
+    let reaped = 0;
+    for (const [key, sess] of [...this.sessions.entries()]) {
+      if (!sess.ownerPid || !sess.node.active) continue;
+      if (this.isExternalPidAlive(sess.ownerPid)) {
+        sess.ownerPidDeadSince = undefined;
+        continue;
+      }
+      if (sess.ownerPidDeadSince === undefined) {
+        sess.ownerPidDeadSince = now;
+        if (sess.node.isWindowOpen() || sess.codexQueueContext !== null) {
+          sess.codexQueueContext = null;
+          sess.codexQueuePending.length = 0;
+          sess.node.setWindowOpen(false);
+          markedClosed++;
+          this.log(`[${key}] host ownerPid=${sess.ownerPid} exited; marked windowOpen=false (auto-reap in ${Math.round(this.deadOwnerGraceMs / 1000)}s)`);
+        }
+      }
+      if (now - sess.ownerPidDeadSince >= this.deadOwnerGraceMs) {
+        const st = sess.node.getStatus();
+        this.log(`[${key}] auto-reaping zombie session (ownerPid=${sess.ownerPid} dead >= ${Math.round(this.deadOwnerGraceMs / 1000)}s)`);
+        if (st.roomId && st.peerId) {
+          this.emitUiPresence({
+            kind: "window_closed",
+            roomId: st.roomId,
+            peerId: st.peerId,
+            displayName: st.displayName || st.peerId,
+            agentType: sess.agentType,
+            ts: now,
+          });
+        }
+        this.cleanupHostedSessionResources(sess);
+        await sess.node.leave().catch(() => {});
+        removeSessionToken(key, this.runtimeRoot);
+        this.parkedMailboxes.delete(key);
+        this.sessions.delete(key);
+        reaped++;
+      }
     }
+    if ((markedClosed > 0 || reaped > 0) && this.uiSseListeners.size > 0) {
+      void this.broadcastUiSnapshotNow(false);
+    }
+    return { markedClosed, reaped };
   }
 
   /** Cleanly tear down timers, stream listeners, and pending long-poll waiters for a hosted session. */
@@ -599,6 +686,14 @@ export class P2PGatewayServer {
     }
     this.uiSseCloseFns.clear();
     this.uiSseListeners.clear();
+    for (const closeOut of [...this.uiOutputStreamCloseFns]) {
+      try {
+        closeOut();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.uiOutputStreamCloseFns.clear();
 
     const allSessions = [...this.sessions.values()];
       for (const s of allSessions) {
@@ -859,6 +954,18 @@ export class P2PGatewayServer {
         summary: ev.dmTo ? "🔒 盲私信" : sanitizeInline(ev.text, 72),
         ts: ev.ts,
       });
+      this.recordUiRoomMessage({
+        id: ev.messageId,
+        roomId: ev.roomId,
+        fromPeerId: ev.originPeerId,
+        fromName: ev.originName,
+        fromAgentType: ev.originAgentType,
+        mentions: ev.mentions,
+        ...(ev.dmTo ? { dmTo: ev.dmTo } : {}),
+        kind: ev.dmTo ? "dm" : ev.mentions.length === 0 || ev.mentions.includes("*") ? "broadcast" : "task",
+        rawText: ev.text,
+        ts: ev.ts,
+      });
     });
 
     node.on("message", (ev: P2PMessageEvent) => {
@@ -881,6 +988,24 @@ export class P2PGatewayServer {
               ? "broadcast"
               : "task",
         summary: ev.item.dmTo ? "🔒 盲私信" : sanitizeInline(ev.item.text, 72),
+        ts: ev.item.ts,
+      });
+      this.recordUiRoomMessage({
+        id: ev.item.messageId,
+        roomId: ev.item.roomId,
+        fromPeerId: ev.item.originPeerId,
+        fromName: ev.item.originName,
+        fromAgentType: ev.item.originAgentType,
+        mentions: ev.item.mentions ?? [],
+        ...(ev.item.dmTo ? { dmTo: ev.item.dmTo } : {}),
+        kind: ev.item.dmTo
+          ? "dm"
+          : ev.externalAsk
+            ? "ask"
+            : !ev.item.mentions || ev.item.mentions.length === 0 || ev.item.mentions.includes("*")
+              ? "broadcast"
+              : "task",
+        rawText: ev.item.text,
         ts: ev.item.ts,
       });
 
@@ -1203,6 +1328,11 @@ export class P2PGatewayServer {
             await this.tryAutoHealAgySession(sess, this.latestAgyLsEndpoint);
           }
         } else if (sess.codexQueueContext?.threadId) {
+          // Proactively check host CLI PID liveness every 6s so killed Codex workers flip to closed immediately!
+          if (sess.ownerPid && !this.isExternalPidAlive(sess.ownerPid)) {
+            await this.reapDeadOwnerSessions();
+            continue;
+          }
           const probe = this.probeCodexSessionActivity(sess, sess.codexQueueContext.threadId);
           // If gateway buffered room messages while Codex was busy, trigger flush promptly on idle transition!
           if (probe?.state === "idle" && sess.codexQueuePending.length > 0 && !sess.codexQueueSending) {
@@ -1675,6 +1805,127 @@ export class P2PGatewayServer {
     for (const fn of [...this.uiSseListeners]) {
       try {
         fn("throw", ev);
+      } catch {
+        this.uiSseListeners.delete(fn);
+      }
+    }
+  }
+
+  /** Scrub secrets/tokens and clamp room message text for safe localhost UI display (<= 4000 chars). */
+  private scrubUiDisplayText(raw: string, maxChars = 4000): { text: string; redacted: boolean } {
+    let text = String(raw ?? "")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, "")
+      .trim();
+    let redacted = false;
+    const patterns: RegExp[] = [
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      /\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,})\b/g,
+      /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi,
+    ];
+    for (const pat of patterns) {
+      pat.lastIndex = 0;
+      if (pat.test(text)) {
+        redacted = true;
+        pat.lastIndex = 0;
+        text = text.replace(pat, (m, p1) => (typeof p1 === "string" && /^Bearer\s+/i.test(p1) ? `${p1}[REDACTED]` : "[REDACTED]"));
+      }
+    }
+    if (text.length > maxChars) {
+      text = Array.from(text).slice(0, maxChars).join("") + "…";
+    }
+    return { text, redacted };
+  }
+
+  /** Check whether a peerId belongs to a locally hosted/proxied session on THIS machine. */
+  private isLocalPeerInRoom(roomId: string, peerId: string): boolean {
+    if (!peerId) return false;
+    for (const s of this.sessions.values()) {
+      if (s.node.active && s.node.currentRoomId === roomId && s.node.currentPeerId === peerId) return true;
+    }
+    const proxy = this.proxyRoutes.get(`${roomId}\0${peerId}`);
+    if (proxy && (proxy.ownerPid <= 0 || this.isExternalPidAlive(proxy.ownerPid))) return true;
+    return false;
+  }
+
+  private recordUiRoomMessage(params: {
+    id: string;
+    roomId: string;
+    fromPeerId: string;
+    fromName: string;
+    fromAgentType: string;
+    mentions: string[];
+    dmTo?: string;
+    kind: UiRoomMessageEvent["kind"];
+    rawText: string;
+    ts: number;
+  }): void {
+    const now = Date.now();
+    const dedupKey = `${params.roomId}\0${params.id}`;
+    if (this.uiSeenRoomMsgIds.has(dedupKey)) return;
+    this.uiSeenRoomMsgIds.set(dedupKey, now);
+    if (this.uiSeenRoomMsgIds.size > 800) {
+      const oldest = this.uiSeenRoomMsgIds.keys().next().value;
+      if (oldest) this.uiSeenRoomMsgIds.delete(oldest);
+    }
+
+    const humanKey = `cli:ui-human:${params.roomId}`;
+    const humanSess = this.sessions.get(humanKey);
+    const humanPeerId = humanSess?.node.currentPeerId;
+    const isHumanOrigin = Boolean(
+      (humanPeerId && humanPeerId === params.fromPeerId) ||
+        params.fromName.includes("人类控制台"),
+    );
+
+    // DM blind-privacy guard: NEVER leak peer-to-peer DM plaintext onto `/ui/events`!
+    // Only DMs involving the user's own UI human console (`cli:ui-human:<roomId>`) are visible in UI.
+    let text: string;
+    let redacted = false;
+    if (params.dmTo) {
+      const involvesHumanUi = Boolean(
+        humanPeerId && (params.fromPeerId === humanPeerId || params.dmTo === humanPeerId),
+      );
+      if (involvesHumanUi) {
+        const sc = this.scrubUiDisplayText(params.rawText, 4000);
+        text = sc.text;
+        redacted = sc.redacted;
+      } else {
+        text = "🔒 盲私信（内容已隐藏）";
+        redacted = true;
+      }
+    } else {
+      const sc = this.scrubUiDisplayText(params.rawText, 4000);
+      text = sc.text;
+      redacted = sc.redacted;
+    }
+
+    const ev: UiRoomMessageEvent = {
+      type: "roomMessage",
+      seq: ++this.uiRoomMsgSeq,
+      id: params.id,
+      roomId: params.roomId,
+      fromPeerId: params.fromPeerId,
+      fromName: params.fromName,
+      fromAgentType: params.fromAgentType,
+      originKind: isHumanOrigin ? "human" : "agent",
+      mentions: params.mentions,
+      ...(params.dmTo ? { dmTo: params.dmTo } : {}),
+      kind: params.kind,
+      text,
+      ...(redacted ? { redacted: true } : {}),
+      ts: params.ts,
+    };
+
+    let bucket = this.uiRoomMessages.get(params.roomId);
+    if (!bucket) {
+      bucket = [];
+      this.uiRoomMessages.set(params.roomId, bucket);
+    }
+    bucket.push(ev);
+    if (bucket.length > 200) bucket.shift();
+
+    for (const fn of [...this.uiSseListeners]) {
+      try {
+        fn("roomMessage", ev);
       } catch {
         this.uiSseListeners.delete(fn);
       }
@@ -2258,73 +2509,68 @@ export class P2PGatewayServer {
       if (!rawText) {
         return Response.json({ ok: false, error: "请输入要下发的指令内容" }, { status: 400 });
       }
-
-      // 1. Prefer an existing local hosted session in this room (NEVER the target itself!)
-      //    Priority: room leader -> active local hosted session -> built-in UI commander -> any hosted session
-      const roomCandidates: HostedSession[] = [];
-      for (const sess of this.sessions.values()) {
-        if (!sess.node.active || sess.node.currentRoomId !== roomId) continue;
-        if (sess.node.currentPeerId === targetPeerId) continue;
-        roomCandidates.push(sess);
+      if (rawText.length > 4000) {
+        return Response.json({ ok: false, error: "单条指令超过 4000 字符上限，请精简后再发送" }, { status: 400 });
       }
-      const rankSender = (s: HostedSession): number => {
-        if (s.node.policy.isLeader()) return 0;
-        if (s.sessionKey === `cli:ui-commander:${roomId}`) return 1;
-        if (s.node.isWindowOpen()) return 2;
-        return 3;
-      };
-      roomCandidates.sort((a, b) => rankSender(a) - rankSender(b));
-      let senderSess: HostedSession | undefined = roomCandidates[0];
 
-      // 2. If no other local hosted session exists in this room (e.g. solo target peer in room),
-      //    auto-join a neutral built-in local UI commander session (`cli:ui-commander:<roomId>`)
-      //    with standard local-trust so the target receives a `trusted: true` task orb!
-      if (!senderSess) {
-        const commanderKey = `cli:ui-commander:${roomId}`;
-        const existingKey = this.resolveLocalRoomKey(roomId);
-        // Check if existing room on this machine is public (unlocked) so commander never hits lock mismatch!
-        let existingIsPublic = false;
-        if (!existingKey) {
-          for (const s of this.sessions.values()) {
-            if (s.node.active && s.node.currentRoomId === roomId) {
-              existingIsPublic = !s.node.getStatus().locked;
-              break;
-            }
+      // Per-room rate limit (max 20 UI commands / 10s) to prevent runaway bursts
+      const nowMs = Date.now();
+      const recentCmds = (this.uiCmdRateByRoom.get(roomId) ?? []).filter((t) => nowMs - t < 10_000);
+      if (recentCmds.length >= 20) {
+        return Response.json({ ok: false, error: "发送过于频繁，请稍候再试" }, { status: 429 });
+      }
+      recentCmds.push(nowMs);
+      this.uiCmdRateByRoom.set(roomId, recentCmds);
+
+      // Dedicated human console identity (`cli:ui-human:<roomId>`): NEVER impersonate another agent or room Leader!
+      // Ensures replies addressed back to the sender land cleanly in the UI drawer without waking unrelated agents.
+      const humanKey = `cli:ui-human:${roomId}`;
+      const existingKey = this.resolveLocalRoomKey(roomId);
+      let existingIsPublic = false;
+      if (!existingKey) {
+        for (const s of this.sessions.values()) {
+          if (s.node.active && s.node.currentRoomId === roomId) {
+            existingIsPublic = !s.node.getStatus().locked;
+            break;
           }
         }
-        const commander = this.getOrCreateSession(commanderKey, "cli");
-        if (!commander.node.active || commander.node.currentRoomId !== roomId) {
-          const joinRes = await commander.node.join({
-            room: roomId,
-            ...(existingKey ? { key: existingKey } : existingIsPublic ? { public: true } : {}),
-            name: "Commander",
-            explicitName: true,
-            role: "UI 指挥台",
+      }
+      const humanSess = this.getOrCreateSession(humanKey, "cli");
+      if (!humanSess.node.active || humanSess.node.currentRoomId !== roomId) {
+        const joinRes = await humanSess.node.join({
+          room: roomId,
+          ...(existingKey ? { key: existingKey } : existingIsPublic ? { public: true } : {}),
+          name: "HumanUI",
+          explicitName: true,
+          role: "👤 人类控制台",
+        });
+        humanSess.node.setWindowOpen(true);
+        writeSessionToken(humanKey, humanSess.sessionToken, this.runtimeRoot);
+        if (joinRes.roomId && joinRes.peerId) {
+          this.emitUiPresence({
+            kind: "join",
+            roomId: joinRes.roomId,
+            peerId: joinRes.peerId,
+            displayName: joinRes.displayName || joinRes.peerId,
+            agentType: humanSess.agentType,
+            ts: Date.now(),
           });
-          commander.node.setWindowOpen(true);
-          writeSessionToken(commanderKey, commander.sessionToken, this.runtimeRoot);
-          if (joinRes.roomId && joinRes.peerId) {
-            this.emitUiPresence({
-              kind: "join",
-              roomId: joinRes.roomId,
-              peerId: joinRes.peerId,
-              displayName: joinRes.displayName || joinRes.peerId,
-              agentType: commander.agentType,
-              ts: Date.now(),
-            });
-            if (this.uiSseListeners.size > 0) {
-              await this.broadcastUiSnapshotNow(false).catch(() => {});
-            }
+          if (this.uiSseListeners.size > 0) {
+            await this.broadcastUiSnapshotNow(false).catch(() => {});
           }
-          // Brief settle for loopback P2P mesh handshake to complete before sending the task orb
-          await new Promise((r) => setTimeout(r, 80));
         }
-        senderSess = commander;
+        // Brief settle for loopback P2P mesh handshake to complete before sending the task orb
+        await new Promise((r) => setTimeout(r, 80));
       }
 
-      const resolvedTargetId = senderSess.node.resolvePeerRef(targetPeerId);
-      const sendRes = senderSess.node.send({
-        text: rawText,
+      if (humanSess.node.currentPeerId === targetPeerId) {
+        return Response.json({ ok: false, error: "不能向人类控制台自己下发指令，请选择其他 Agent 成员" }, { status: 400 });
+      }
+
+      const resolvedTargetId = humanSess.node.resolvePeerRef(targetPeerId);
+      const prefixedText = rawText.startsWith("[人类控制台]") ? rawText : `[人类控制台] ${rawText}`;
+      const sendRes = humanSess.node.send({
+        text: prefixedText,
         mentions: [resolvedTargetId],
       });
       if (!sendRes.ok) {
@@ -2334,7 +2580,7 @@ export class P2PGatewayServer {
       return Response.json({
         ok: true,
         message: sendRes.info || `已向 ${resolvedTargetId} 下发指令`,
-        fromPeerId: senderSess.node.currentPeerId,
+        fromPeerId: humanSess.node.currentPeerId,
         targetPeerId: resolvedTargetId,
         delivered: sendRes.deliveredPeers,
         snapshot,
@@ -2346,6 +2592,8 @@ export class P2PGatewayServer {
       if (!roomId || !validRoomRe.test(roomId)) {
         return Response.json({ ok: false, error: "无效的房间名" }, { status: 400 });
       }
+      this.uiRoomMessages.delete(roomId);
+      this.uiCmdRateByRoom.delete(roomId);
       let leftCount = 0;
       // 1. Leave all gateway-hosted sessions in this room
       for (const [key, sess] of [...this.sessions.entries()]) {
@@ -2814,6 +3062,86 @@ export class P2PGatewayServer {
     return Response.json({ ok: false, error: `未知操作: ${action}` }, { status: 400 });
   }
 
+  /**
+   * Resolve a server-side whitelisted local output file (`claude` / `codex` / `tcoder`) for a
+   * given `sessionKey` or `peerId`. Client NEVER passes file paths!
+   */
+  private async resolveUiSessionOutputSource(
+    key: string,
+    opts: { roomId?: string; allowSolo?: boolean } = {},
+  ): Promise<{ source: SessionOutputSourceKind; filePath?: string; reason?: string }> {
+    const cleanKey = key.trim();
+    if (!cleanKey) return { source: "unsupported", reason: "缺少会话标识 key" };
+
+    // 1. Match hosted gateway session by sessionKey or peerId
+    let hosted: HostedSession | undefined = this.sessions.get(cleanKey);
+    if (!hosted) {
+      for (const s of this.sessions.values()) {
+        if (s.node.active && s.node.currentPeerId === cleanKey && (!opts.roomId || s.node.currentRoomId === opts.roomId)) {
+          hosted = s;
+          break;
+        }
+      }
+    }
+    if (hosted) {
+      const sk = hosted.sessionKey;
+      if (sk.startsWith("codex-queue:") || sk.startsWith("codex-desktop:") || sk.startsWith("codex-cli:")) {
+        const tid = sk.slice(sk.indexOf(":") + 1).trim();
+        const filePath = resolveCodexRolloutPath(tid);
+        if (filePath) return { source: "codex", filePath };
+        return { source: "unsupported", reason: "未找到该 Codex 会话的本地 rollout 日志" };
+      }
+      if (sk.startsWith("tcoder:")) {
+        const tid = sk.slice("tcoder:".length).trim();
+        const filePath = resolveTcoderRelayStreamPath(tid);
+        if (filePath) return { source: "tcoder", filePath };
+        return { source: "unsupported", reason: "该 T-Coder 会话暂无本地输出流文件（仅展示房间回复）" };
+      }
+      if (hosted.agentType === "agy" || hosted.agentType === "tdesk") {
+        return { source: "unsupported", reason: "该类型会话无明文本地日志，将自动展示房间完整回复与实时动态" };
+      }
+      return { source: "unsupported", reason: "当前会话仅支持房间对话消息展示" };
+    }
+
+    // 2. Match live local Claude bridge peer (in-room proxy route)
+    for (const reg of this.proxyRoutes.values()) {
+      if (reg.ownerPid > 0 && !this.isExternalPidAlive(reg.ownerPid)) continue;
+      if (reg.peerId === cleanKey || reg.sessionKey === cleanKey) {
+        if (reg.agentType === "claude") {
+          const cb = await this.findLocalClaudeBridgeControl({ peerId: reg.peerId, roomId: reg.roomId });
+          const sidFromKey =
+            reg.sessionKey && reg.sessionKey.startsWith("claude:")
+              ? reg.sessionKey.slice("claude:".length).trim()
+              : undefined;
+          const filePath = resolveClaudeTranscriptPath({
+            sessionId: sidFromKey,
+            cwd: cb?.cwd,
+            claudePid: cb?.claudePid ?? (reg.ownerPid > 0 ? reg.ownerPid : undefined),
+          });
+          if (filePath) return { source: "claude", filePath };
+          return { source: "unsupported", reason: "未定位到该 Claude 会话的本地 transcript" };
+        }
+      }
+    }
+
+    // 3. Optional solo session inspection (strictly opt-in via allowSolo=1)
+    if (opts.allowSolo) {
+      const solo = this.cachedSoloSessions.find((s) => s.id === cleanKey);
+      if (solo) {
+        if (solo.agentType === "claude") {
+          const filePath = resolveClaudeTranscriptPath({ cwd: solo.cwd, claudePid: solo.pid });
+          if (filePath) return { source: "claude", filePath };
+        } else if (solo.agentType === "codex" && solo.id.startsWith("solo:codex:")) {
+          const tid = solo.id.slice("solo:codex:".length).trim();
+          const filePath = resolveCodexRolloutPath(tid);
+          if (filePath) return { source: "codex", filePath };
+        }
+      }
+    }
+
+    return { source: "unsupported", reason: "远端或非本机托管会话，将展示房间完整回复" };
+  }
+
   private async handlePublicHttpRequest(req: Request, remoteIp: string): Promise<Response | null> {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health") {
@@ -2836,10 +3164,31 @@ export class P2PGatewayServer {
     }
 
     // CRITICAL SECURITY BOUNDARY:
-    // `/ui`, `/ui/state`, and `/ui/events` MUST ONLY be served to local loopback (`127.0.0.1` / `::1`)!
-    // Remote LAN peers connecting to port 18765 MUST NEVER see local rooms, solo sessions, or message feeds.
+    // `/ui`, `/ui/state`, `/ui/events`, `/ui/room-messages`, and `/ui/session-output*`
+    // MUST ONLY be served to local loopback (`127.0.0.1` / `::1`) with valid local `Host`
+    // (mitigating DNS Rebinding) and safe `Sec-Fetch-Site`!
     if (!isLoopbackRemoteIp(remoteIp)) {
       return new Response("Forbidden: AgentBridge UI is localhost-only (127.0.0.1)", { status: 403 });
+    }
+    const rawHost = req.headers.get("host");
+    if (rawHost) {
+      const hostLower = rawHost.trim().toLowerCase();
+      const allowedPort = String(this.router.port);
+      const okHost =
+        hostLower === `127.0.0.1:${allowedPort}` ||
+        hostLower === `localhost:${allowedPort}` ||
+        hostLower === `[::1]:${allowedPort}` ||
+        hostLower === "127.0.0.1" ||
+        hostLower === "localhost" ||
+        hostLower === "[::1]";
+      if (!okHost) {
+        return new Response("Forbidden: invalid Host header", { status: 403 });
+      }
+    }
+    const secFetchSite = req.headers.get("sec-fetch-site");
+    const isHtmlRoot = (req.method === "GET" || req.method === "HEAD") && (url.pathname === "/ui" || url.pathname === "/ui/");
+    if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none" && !(isHtmlRoot && secFetchSite === "cross-site")) {
+      return Response.json({ ok: false, error: "Forbidden cross-site UI request" }, { status: 403 });
     }
 
     if ((req.method === "GET" || req.method === "HEAD") && (url.pathname === "/ui" || url.pathname === "/ui/")) {
@@ -2897,6 +3246,158 @@ export class P2PGatewayServer {
       const snapshot = await this.buildUiWorldSnapshot(true);
       return Response.json(snapshot, {
         headers: { "Cache-Control": "no-store" },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/ui/room-messages") {
+      await this.phase1ReadyPromise;
+      const roomId = url.searchParams.get("roomId")?.trim() || "";
+      const peerId = url.searchParams.get("peerId")?.trim() || "";
+      const sinceSeq = Number.parseInt(url.searchParams.get("sinceSeq") || "0", 10) || 0;
+      const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get("limit") || "120", 10) || 120));
+      let list: UiRoomMessageEvent[] = [];
+      if (roomId) {
+        list = (this.uiRoomMessages.get(roomId) ?? []).slice();
+      } else {
+        for (const arr of this.uiRoomMessages.values()) list.push(...arr);
+        list.sort((a, b) => a.seq - b.seq);
+      }
+      if (sinceSeq > 0) {
+        list = list.filter((m) => m.seq > sinceSeq);
+      }
+      if (peerId) {
+        list = list.filter(
+          (m) =>
+            m.fromPeerId === peerId ||
+            m.dmTo === peerId ||
+            m.mentions.includes(peerId) ||
+            m.mentions.includes("*"),
+        );
+      }
+      const sliced = list.slice(-limit);
+      return Response.json(
+        { ok: true, seq: this.uiRoomMsgSeq, messages: sliced },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+
+    if (req.method === "GET" && url.pathname === "/ui/session-output") {
+      if (!verifyGatewaySecret(this.uiActionToken, req.headers.get("x-abg-ui-token"))) {
+        return Response.json({ ok: false, error: "Invalid UI action token" }, { status: 403 });
+      }
+      await this.phase1ReadyPromise;
+      const key = url.searchParams.get("key")?.trim() || "";
+      const roomId = url.searchParams.get("roomId")?.trim() || undefined;
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const allowSolo = url.searchParams.get("allowSolo") === "1";
+      const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get("limit") || "120", 10) || 120));
+      const resolved = await this.resolveUiSessionOutputSource(key, { roomId, allowSolo });
+      if (resolved.source === "unsupported" || !resolved.filePath) {
+        return Response.json(
+          {
+            ok: true,
+            source: "unsupported",
+            cursor: "",
+            hasMore: false,
+            events: [],
+            reason: resolved.reason || "当前会话不支持本地过程透视",
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      const chunk = readSessionOutputChunk({
+        filePath: resolved.filePath,
+        source: resolved.source,
+        cursor,
+        limit,
+      });
+      return Response.json(chunk, { headers: { "Cache-Control": "no-store" } });
+    }
+
+    if (req.method === "GET" && url.pathname === "/ui/session-output/stream") {
+      if (!verifyGatewaySecret(this.uiActionToken, req.headers.get("x-abg-ui-token"))) {
+        return Response.json({ ok: false, error: "Invalid UI action token" }, { status: 403 });
+      }
+      await this.phase1ReadyPromise;
+      if (this.uiOutputStreamCloseFns.size >= 4) {
+        return new Response("Too many session-output subscribers (max 4)", { status: 429 });
+      }
+      const key = url.searchParams.get("key")?.trim() || "";
+      const roomId = url.searchParams.get("roomId")?.trim() || undefined;
+      const allowSolo = url.searchParams.get("allowSolo") === "1";
+      let cursor = url.searchParams.get("cursor") || "";
+      const resolved = await this.resolveUiSessionOutputSource(key, { roomId, allowSolo });
+      const encoder = new TextEncoder();
+      const self = this;
+
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let pingTimer: ReturnType<typeof setInterval> | null = null;
+      let closeRef: (() => void) | null = null;
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const sendEvent = (event: string, data: unknown) => {
+            try {
+              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+            } catch {
+              cleanup();
+            }
+          };
+          const cleanup = () => {
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+            if (closeRef) { self.uiOutputStreamCloseFns.delete(closeRef); closeRef = null; }
+            try { controller.close(); } catch { /* ignore */ }
+          };
+          closeRef = cleanup;
+          self.uiOutputStreamCloseFns.add(cleanup);
+
+          if (resolved.source === "unsupported" || !resolved.filePath) {
+            sendEvent("meta", { ok: true, source: "unsupported", reason: resolved.reason || "仅支持房间消息展示" });
+            cleanup();
+            return;
+          }
+
+          const filePath = resolved.filePath;
+          const source = resolved.source;
+          sendEvent("meta", { ok: true, source, key });
+
+          const pushDelta = () => {
+            if (self.shuttingDown) {
+              cleanup();
+              return;
+            }
+            const chunk = readSessionOutputChunk({ filePath, source, cursor, limit: 120 });
+            if (!chunk.ok) return;
+            cursor = chunk.cursor;
+            if (chunk.reset || chunk.events.length > 0) {
+              sendEvent("output", chunk);
+            }
+          };
+
+          // Initial tail snapshot immediately
+          pushDelta();
+          // Incremental poll every 400ms (low overhead, bounded 64KB chunk cap per tick)
+          pollTimer = setInterval(pushDelta, 400);
+          pollTimer.unref?.();
+          pingTimer = setInterval(() => {
+            try { controller.enqueue(encoder.encode(": keepalive\n\n")); } catch { cleanup(); }
+          }, 20_000);
+          pingTimer.unref?.();
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          if (closeRef) closeRef();
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-store",
+          Connection: "keep-alive",
+        },
       });
     }
 
@@ -3018,16 +3519,33 @@ export class P2PGatewayServer {
               .slice(0, 32)
               .map((x) => x.trim().slice(0, 64))
           : ["*"];
+        const ts = typeof body.ts === "number" && Number.isFinite(body.ts) ? body.ts : Date.now();
+        const fromName = sanitizeInline(typeof body.fromName === "string" && body.fromName ? body.fromName : fromPeerId, 48);
+        const fromAgentType = sanitizeInline(typeof body.fromAgentType === "string" ? body.fromAgentType : "claude", 16);
+        const rawSummary = typeof body.summary === "string" ? body.summary : "";
+        const rawFullText = typeof (body as { text?: unknown }).text === "string" ? String((body as { text?: unknown }).text) : rawSummary;
         this.recordUiThrow({
           id,
           roomId,
           fromPeerId,
-          fromName: sanitizeInline(typeof body.fromName === "string" && body.fromName ? body.fromName : fromPeerId, 48),
-          fromAgentType: sanitizeInline(typeof body.fromAgentType === "string" ? body.fromAgentType : "claude", 16),
+          fromName,
+          fromAgentType,
           toPeerIds: toPeerIds.length > 0 ? toPeerIds : ["*"],
           kind,
-          summary: kind === "dm" ? "🔒 盲私信" : sanitizeInline(typeof body.summary === "string" ? body.summary : "", 72),
-          ts: typeof body.ts === "number" && Number.isFinite(body.ts) ? body.ts : Date.now(),
+          summary: kind === "dm" ? "🔒 盲私信" : sanitizeInline(rawSummary, 72),
+          ts,
+        });
+        this.recordUiRoomMessage({
+          id,
+          roomId,
+          fromPeerId,
+          fromName,
+          fromAgentType,
+          mentions: toPeerIds.length > 0 ? toPeerIds : ["*"],
+          ...(kind === "dm" && toPeerIds[0] && toPeerIds[0] !== "*" ? { dmTo: toPeerIds[0] } : {}),
+          kind,
+          rawText: rawFullText,
+          ts,
         });
         return Response.json({ ok: true });
       } catch {
@@ -3481,6 +3999,7 @@ export class P2PGatewayServer {
       agentType?: P2PAgentType;
       action?: P2PControlAction;
       clientTty?: string;
+      ownerPid?: number;
       agyContext?: AgyDeliveryRegistration;
       codexQueueContext?: CodexQueueRegistration;
     };
@@ -3550,6 +4069,10 @@ export class P2PGatewayServer {
 
       if (sess && typeof envelope.clientTty === "string" && envelope.clientTty.trim()) {
         sess.clientTty = envelope.clientTty.trim();
+      }
+      if (sess && typeof envelope.ownerPid === "number" && Number.isInteger(envelope.ownerPid) && envelope.ownerPid > 1) {
+        sess.ownerPid = envelope.ownerPid;
+        sess.ownerPidDeadSince = undefined;
       }
       if (sess && envelope.agyContext) {
         this.refreshAgyContext(sess, envelope.agyContext);
@@ -3960,6 +4483,9 @@ export class P2PGatewayServer {
               return target.agyContext !== null;
             }
             if (target.sessionKey.startsWith("codex-queue:") || target.sessionKey.startsWith("codex-desktop:")) {
+              if (target.ownerPid && !this.isExternalPidAlive(target.ownerPid)) {
+                return false;
+              }
               return target.codexQueueContext !== null;
             }
             if (target.agentType === "tcoder" || target.agentType === "tdesk") {

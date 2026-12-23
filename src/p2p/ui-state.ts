@@ -84,6 +84,28 @@ export interface UiThrowEvent {
   ts: number;
 }
 
+/**
+ * Full-text room message event streamed on `/ui/events` as `event: roomMessage`
+ * and queryable via `GET /ui/room-messages` (kept separate from lightweight `UiThrowEvent`
+ * so canvas paper-plane animations stay compact while the chat drawer shows full DLP-scrubbed replies).
+ */
+export interface UiRoomMessageEvent {
+  type: "roomMessage";
+  seq: number;
+  id: string;
+  roomId: string;
+  fromPeerId: string;
+  fromName: string;
+  fromAgentType: string;
+  originKind?: "human" | "agent";
+  mentions: string[];
+  dmTo?: string;
+  kind: "task" | "ask" | "dm" | "broadcast" | "system";
+  text: string;
+  redacted?: boolean;
+  ts: number;
+}
+
 export interface UiPresenceEvent {
   type: "presence";
   kind: "join" | "leave" | "kicked" | "window_closed" | "timeout";

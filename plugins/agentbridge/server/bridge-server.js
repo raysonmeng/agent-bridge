@@ -15825,11 +15825,11 @@ function defineNumber(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 var BUILD_INFO = Object.freeze({
-  version: defineString("0.2.0-alpha.9", "0.0.0-source"),
-  commit: defineString("c671bc7", "source"),
+  version: defineString("0.2.0-alpha.10", "0.0.0-source"),
+  commit: defineString("1cfd648", "source"),
   bundle: defineBundle("plugin"),
   contractVersion: defineNumber(1, CONTRACT_VERSION),
-  codeHash: defineString("cc30246c3caa", "source")
+  codeHash: defineString("0b023cc29098", "source")
 });
 
 // src/p2p/p2p-room-node.ts

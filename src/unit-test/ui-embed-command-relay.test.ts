@@ -397,9 +397,125 @@ describe("UI instant snapshot broadcast, embed postMessage, click-to-command & m
     expect(html).toContain("zoneAnimState");
     expect(html).toContain("deskAnimState");
     expect(html).toContain("自动扩建工位");
+    expect(html).toContain("inspectorDrawer");
+    expect(html).toContain("btnCloseDrawer");
+    expect(html).toContain("liveFeedBox");
+    expect(html).toContain("closeInspectorDrawer");
+    expect(html).toContain("tickLiveFeedFade");
+    expect(html).toContain("sessionActivityLogs");
+    expect(html).toContain("handleRoomMessageEvent");
+    expect(html).toContain("startSessionOutputStream");
+    expect(html).toContain("chatTimeline");
+    expect(html).toContain("drawerResizeHandle");
 
     const match = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(match).not.toBeNull();
     expect(() => new Function(match![1]!)).not.toThrow();
+  });
+
+  test("send_command NEVER impersonates room Leader, emits full-text roomMessage with DLP redaction, and /ui* enforces Host & token checks", async () => {
+    const runtimeRoot = mkTemp("abg-human-rt-");
+    const snapshotDir = mkTemp("abg-human-snap-");
+    const indexDir = mkTemp("abg-human-idx-");
+
+    const gw = new P2PGatewayServer({
+      bindHost: "127.0.0.1",
+      lanPort: 0,
+      controlPort: 0,
+      runtimeRoot,
+      snapshotDir,
+      localIndexDir: indexDir,
+      enableLocalIndex: true,
+      awaitRestoreOnStart: true,
+      sessionIdleTtlMs: 0,
+    });
+    gateways.push(gw);
+    await gw.start();
+
+    // 1. DNS Rebinding guard: non-local Host header MUST be rejected with 403
+    const badHostRes = await fetch(`http://127.0.0.1:${gw.lanPort}/ui/state`, {
+      headers: { Host: "evil.example.com:18765" },
+    });
+    expect(badHostRes.status).toBe(403);
+
+    // 2. /ui/session-output without UI token MUST be rejected with 403
+    const unauthOutRes = await fetch(`http://127.0.0.1:${gw.lanPort}/ui/session-output?key=cli:foo`);
+    expect(unauthOutRes.status).toBe(403);
+
+    // 3. Join a Leader session + a Target session in the same room
+    const leaderJoin = await gwControl(
+      gw,
+      "agy:leader-main",
+      { action: "join", options: { room: "chat-room", public: true, name: "MainLeader" } },
+      { agentType: "agy" },
+    );
+    expect(leaderJoin.ok).toBe(true);
+    const leaderPeerId = (leaderJoin.data as { peerId: string }).peerId;
+    await gwControl(
+      gw,
+      "agy:leader-main",
+      { action: "mode_receive", receive: { mode: "leader", enabled: true } },
+      { agentType: "agy", sessionToken: leaderJoin.sessionToken! },
+    );
+
+    const targetJoin = await gwControl(
+      gw,
+      "tcoder:thr-chat-1",
+      { action: "join", options: { room: "chat-room", public: true, name: "ChatWorker" } },
+      { agentType: "tcoder" },
+    );
+    expect(targetJoin.ok).toBe(true);
+    const targetPeerId = (targetJoin.data as { peerId: string }).peerId;
+
+    const tokRes = await fetch(`http://127.0.0.1:${gw.lanPort}/ui/token`);
+    const { uiToken } = (await tokRes.json()) as { uiToken: string };
+
+    // 4. Send command containing a secret token >72 chars -> MUST use dedicated HumanUI peer (NOT MainLeader!) and redact secret in /ui/room-messages
+    const fakeSecret = "sk-" + "testtoken1234567890abcdef";
+    const longMsg = `请分析这段较长的日志内容并给出完整回复，注意这段文本超过七十二字用于验证全文保留，内含测试密钥 ${fakeSecret} 必须脱敏。`;
+    const cmdRes = await fetch(`http://127.0.0.1:${gw.lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "send_command",
+        roomId: "chat-room",
+        targetPeerId,
+        text: longMsg,
+      }),
+    });
+    expect(cmdRes.status).toBe(200);
+    const cmdBody = (await cmdRes.json()) as { ok: boolean; fromPeerId?: string };
+    expect(cmdBody.ok).toBe(true);
+    expect(cmdBody.fromPeerId).toBeTruthy();
+    expect(cmdBody.fromPeerId).not.toBe(leaderPeerId);
+
+    // 5. Query /ui/room-messages -> MUST contain full text (>72 chars), originKind === "human", and redacted secret!
+    const rmRes = await fetch(`http://127.0.0.1:${gw.lanPort}/ui/room-messages?roomId=chat-room&peerId=${encodeURIComponent(targetPeerId)}`);
+    expect(rmRes.status).toBe(200);
+    const rmData = (await rmRes.json()) as {
+      ok: boolean;
+      messages: Array<{ fromPeerId: string; originKind?: string; text: string; redacted?: boolean }>;
+    };
+    expect(rmData.ok).toBe(true);
+    const msg = rmData.messages.find((m) => m.fromPeerId === cmdBody.fromPeerId);
+    expect(msg).toBeTruthy();
+    expect(msg!.originKind).toBe("human");
+    expect(msg!.redacted).toBe(true);
+    expect(msg!.text).toContain("用于验证全文保留");
+    expect(msg!.text).not.toContain(fakeSecret);
+    expect(msg!.text).toContain("[REDACTED]");
+
+    // 6. Oversized >4000 char command MUST be rejected with 400
+    const tooLongRes = await fetch(`http://127.0.0.1:${gw.lanPort}/ui/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABG-UI-Token": uiToken },
+      body: JSON.stringify({
+        action: "send_command",
+        roomId: "chat-room",
+        targetPeerId,
+        text: "x".repeat(4005),
+      }),
+    });
+    expect(tooLongRes.status).toBe(400);
   });
 });
