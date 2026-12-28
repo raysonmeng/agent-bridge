@@ -6,7 +6,9 @@ import {
   parseAgentBridgeCodexArgs,
   resolveCodexResumeArgs,
 } from "../cli/codex";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { resolveClaudeResumeArgs } from "../cli/claude";
+import { encodeClaudeProjectDir } from "../claude-session";
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateDirResolver } from "../state-dir";
@@ -451,22 +453,39 @@ describe("CLI: AgentBridge Codex resume args", () => {
 
 describe("CLI: buildCodexArgs --yolo positioning (max-permission default)", () => {
   const PROXY = "ws://127.0.0.1:4501";
-  const BRIDGE_YOLO = ["--enable", "tui_app_server", "--remote", PROXY, "--yolo"];
+  const BRIDGE = ["--enable", "tui_app_server", "--remote", PROXY];
+  const BRIDGE_YOLO = [...BRIDGE, "--yolo"];
 
   test("bare codex: --yolo rides with the bridge flags at front", () => {
     const r = buildCodexArgs([], PROXY, { yolo: true });
     expect(r.fullArgs).toEqual(BRIDGE_YOLO);
+    expect(r.injectedYolo).toBe(true);
   });
 
-  test("resume subcommand: --yolo lands after 'resume' with the bridge flags", () => {
+  test("resume subcommand never gets --yolo (codex rejects overrides on remote resume)", () => {
     const r = buildCodexArgs(["resume", "thread-1"], PROXY, { yolo: true });
-    expect(r.fullArgs).toEqual(["resume", ...BRIDGE_YOLO, "thread-1"]);
+    expect(r.fullArgs).toEqual(["resume", ...BRIDGE, "thread-1"]);
+    expect(r.injectedBridgeFlags).toBe(true);
+    expect(r.injectedYolo).toBe(false);
+  });
+
+  test("fork subcommand never gets --yolo", () => {
+    const r = buildCodexArgs(["fork", "thread-1"], PROXY, { yolo: true });
+    expect(r.fullArgs).toEqual(["fork", ...BRIDGE, "thread-1"]);
+    expect(r.injectedYolo).toBe(false);
+  });
+
+  test("user-supplied permission flags on resume pass through untouched", () => {
+    const r = buildCodexArgs(["resume", "thread-1", "--yolo"], PROXY, { yolo: false });
+    expect(r.fullArgs).toEqual(["resume", ...BRIDGE, "thread-1", "--yolo"]);
+    expect(r.injectedYolo).toBe(false);
   });
 
   test("non-TUI subcommand never gets --yolo (exec sandboxing untouched)", () => {
     const r = buildCodexArgs(["exec", "ls"], PROXY, { yolo: true });
     expect(r.fullArgs).toEqual(["exec", "ls"]);
     expect(r.injectedBridgeFlags).toBe(false);
+    expect(r.injectedYolo).toBe(false);
   });
 
   test("yolo:false matches the legacy two-arg shape exactly", () => {
@@ -476,10 +495,88 @@ describe("CLI: buildCodexArgs --yolo positioning (max-permission default)", () =
   });
 });
 
+describe("CLI: resolveClaudeResumeArgs (bare abg claude auto-resume)", () => {
+  const OLDER = "11111111-1111-1111-1111-111111111111";
+  const NEWER = "22222222-2222-2222-2222-222222222222";
+  const MAIN = { name: "main", manual: false };
+
+  function withClaudeHome(sessionIds: string[], fn: (opts: { claudeHome: string; cwd: string }) => void) {
+    const claudeHome = mkdtempSync(join(tmpdir(), "abg-claude-resume-"));
+    const cwd = "/tmp/some/project";
+    const dir = join(claudeHome, "projects", encodeClaudeProjectDir(cwd));
+    mkdirSync(dir, { recursive: true });
+    sessionIds.forEach((id, i) => {
+      const file = join(dir, `${id}.jsonl`);
+      writeFileSync(file, "{}\n");
+      utimesSync(file, 1_000 + i, 1_000 + i);
+    });
+    try {
+      fn({ claudeHome, cwd });
+    } finally {
+      rmSync(claudeHome, { recursive: true, force: true });
+    }
+  }
+
+  test("bare launch on the default pair resumes the latest session", () => {
+    withClaudeHome([OLDER, NEWER], (opts) => {
+      expect(resolveClaudeResumeArgs([], MAIN, opts)).toEqual({
+        args: ["--resume", NEWER],
+        resumedSessionId: NEWER,
+      });
+    });
+  });
+
+  test("bare launch with no session starts fresh", () => {
+    withClaudeHome([], (opts) => {
+      expect(resolveClaudeResumeArgs([], MAIN, opts)).toEqual({ args: [], resumedSessionId: null });
+    });
+  });
+
+  test("--new is stripped and starts fresh", () => {
+    withClaudeHome([NEWER], (opts) => {
+      expect(resolveClaudeResumeArgs(["--new"], MAIN, opts)).toEqual({ args: [], resumedSessionId: null });
+    });
+  });
+
+  test("--new is never forwarded alongside other args", () => {
+    withClaudeHome([NEWER], (opts) => {
+      expect(resolveClaudeResumeArgs(["--new", "--model", "opus"], MAIN, opts)).toEqual({
+        args: ["--model", "opus"],
+        resumedSessionId: null,
+      });
+    });
+  });
+
+  test("any other argument passes through without auto-resume", () => {
+    withClaudeHome([NEWER], (opts) => {
+      for (const args of [["--model", "opus"], ["--resume", OLDER], ["--continue"], ["hello"]]) {
+        expect(resolveClaudeResumeArgs(args, MAIN, opts)).toEqual({ args, resumedSessionId: null });
+      }
+    });
+  });
+
+  test("a non-default pair starts fresh", () => {
+    withClaudeHome([NEWER], (opts) => {
+      expect(resolveClaudeResumeArgs([], { name: "work", manual: false }, opts)).toEqual({
+        args: [],
+        resumedSessionId: null,
+      });
+    });
+  });
+
+  test("manual mode starts fresh", () => {
+    withClaudeHome([NEWER], (opts) => {
+      expect(resolveClaudeResumeArgs([], { name: "main", manual: true }, opts)).toEqual({
+        args: [],
+        resumedSessionId: null,
+      });
+    });
+  });
+});
+
 describe("CLI: resolveResumeTargets (abg resume)", () => {
   test("returns both sides' ids from the claude transcript dir and the pair thread state", async () => {
     const { resolveResumeTargets } = await import("../cli/resume");
-    const { encodeClaudeProjectDir } = await import("../claude-session");
     const { derivePairId } = await import("../pair-registry");
 
     const root = mkdtempSync(join(tmpdir(), "abg-resume-targets-"));
