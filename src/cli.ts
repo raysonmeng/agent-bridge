@@ -172,6 +172,8 @@ Commands:
   init               Install plugin, check dependencies, generate project config
   dev                Register local marketplace + install plugin (for local dev)
   claude [args...]   Start Claude Code with push channel enabled
+                     (bare command in the "main" pair resumes this directory's
+                     last session; --new starts fresh)
   codex [args...]    Start Codex TUI connected to AgentBridge daemon
                      (bare command auto-resumes the last thread; --new starts fresh)
   resume [claude|codex]
@@ -233,8 +235,9 @@ Options:
                      suppressed when you pass any explicit permission flag
                      (-a/--sandbox for codex, --permission-mode for claude).
                      (abg claude runs with --dangerously-skip-permissions and
-                     abg codex with --yolo by default; AGENTBRIDGE_SAFE=1 also
-                     disables both.)
+                     abg codex with --yolo by default, except on codex
+                     resume/fork, where the thread keeps its saved permissions;
+                     AGENTBRIDGE_SAFE=1 also disables both.)
   --help, -h         Show this help message
   --version, -v      Show version
 

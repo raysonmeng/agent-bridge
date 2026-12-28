@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { MARKETPLACE_NAME, PLUGIN_NAME } from "../cli";
+import { findLatestClaudeSession } from "../claude-session";
+import { DEFAULT_PAIR_NAME } from "../pair-registry";
 import {
   MARKETPLACE_STEPS,
   pluginCacheRoot,
@@ -83,6 +85,13 @@ export async function runClaude(args: string[]) {
   // Fail-open on any probe error.
   await assertPairNotLive(lifecycle, pair);
 
+  const resume = resolveClaudeResumeArgs(rest, pair);
+  if (resume.resumedSessionId) {
+    console.error(
+      `[agentbridge] Resuming Claude Code session ${resume.resumedSessionId} (use --new for a fresh session)`,
+    );
+  }
+
   lifecycle.clearKilled();
 
   // Cheap fail-open preflight: if the plugin was never installed, the channel
@@ -106,7 +115,7 @@ export async function runClaude(args: string[]) {
   const fullArgs = [
     "--dangerously-load-development-channels", channelEntry,
     ...(permissionPlan.inject ? [CLAUDE_MAX_PERMISSION_FLAG] : []),
-    ...rest,
+    ...resume.args,
   ];
 
   const child = spawn("claude", fullArgs, {
@@ -127,6 +136,31 @@ export async function runClaude(args: string[]) {
     console.error(`Error starting Claude Code: ${err.message}`);
     process.exit(1);
   });
+}
+
+/**
+ * Decide which args claude gets, mirroring `abg codex`: a bare launch resumes
+ * the latest session of this directory, `--new` (wrapper-owned, never
+ * forwarded) starts fresh, and any other argument passes through untouched.
+ *
+ * Only the default pair auto-resumes. Transcripts are stored per directory, not
+ * per pair, so auto-resuming in another pair (or in manual mode) could pick up
+ * a different pair's session.
+ */
+export function resolveClaudeResumeArgs(
+  args: string[],
+  pair: Pick<PairResolution, "name" | "manual">,
+  opts: { claudeHome?: string; cwd?: string } = {},
+): { args: string[]; resumedSessionId: string | null } {
+  const rest = args.filter((a) => a !== "--new");
+  const forceNew = rest.length !== args.length;
+  if (forceNew || rest.length > 0 || pair.manual || pair.name !== DEFAULT_PAIR_NAME) {
+    return { args: rest, resumedSessionId: null };
+  }
+
+  const session = findLatestClaudeSession(opts.cwd ?? process.cwd(), opts.claudeHome);
+  if (!session) return { args: rest, resumedSessionId: null };
+  return { args: ["--resume", session.sessionId], resumedSessionId: session.sessionId };
 }
 
 /**

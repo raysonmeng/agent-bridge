@@ -121,6 +121,8 @@ export interface BuildArgsResult {
   fullArgs: string[];
   /** Whether bridge flags (`--enable tui_app_server --remote <proxy>`) were injected. */
   injectedBridgeFlags: boolean;
+  /** Whether the max-permission flag (`--yolo`) was actually appended. */
+  injectedYolo: boolean;
 }
 
 export interface AgentBridgeCodexArgs {
@@ -229,38 +231,39 @@ export function resolveCodexResumeArgs(
  * - Unknown first token → treat as a bare prompt (TUI mode). Safer than
  *   silently dropping bridge flags for an unrecognized subcommand.
  *
- * `yolo` rides along with the bridge flags (same per-subcommand clap
- * positioning; `--yolo` is accepted on root and resume/fork — verified on
- * codex 0.139). Non-TUI subcommands never get it: silently changing the
- * sandboxing of a manual `abg codex exec …` would be a footgun.
+ * `yolo` rides along with the bridge flags on the root TUI only. `resume` and
+ * `fork` never get it: with `--remote`, codex exits 1 with "Permission
+ * overrides are not supported when resuming/forking a remote task." (verified
+ * on codex 0.177.4); the thread keeps its saved permissions. Non-TUI
+ * subcommands never get it either: silently changing the sandboxing of a manual
+ * `abg codex exec …` would be a footgun.
  */
 export function buildCodexArgs(
   userArgs: string[],
   proxyUrl: string,
   opts: { yolo?: boolean } = {},
 ): BuildArgsResult {
-  const bridgeFlags = [
-    "--enable", "tui_app_server", "--remote", proxyUrl,
-    ...(opts.yolo ? [CODEX_MAX_PERMISSION_FLAG] : []),
-  ];
+  const bridgeFlags = ["--enable", "tui_app_server", "--remote", proxyUrl];
+  const yoloFlags = opts.yolo ? [CODEX_MAX_PERMISSION_FLAG] : [];
   const first = userArgs[0];
 
-  if (!first || first.startsWith("-")) {
-    return { fullArgs: [...bridgeFlags, ...userArgs], injectedBridgeFlags: true };
-  }
-
-  if (TUI_SUBCOMMANDS.has(first)) {
+  if (first && TUI_SUBCOMMANDS.has(first)) {
     return {
       fullArgs: [first, ...bridgeFlags, ...userArgs.slice(1)],
       injectedBridgeFlags: true,
+      injectedYolo: false,
     };
   }
 
-  if (NON_TUI_SUBCOMMANDS.has(first)) {
-    return { fullArgs: userArgs, injectedBridgeFlags: false };
+  if (first && NON_TUI_SUBCOMMANDS.has(first)) {
+    return { fullArgs: userArgs, injectedBridgeFlags: false, injectedYolo: false };
   }
 
-  return { fullArgs: [...bridgeFlags, ...userArgs], injectedBridgeFlags: true };
+  return {
+    fullArgs: [...bridgeFlags, ...yoloFlags, ...userArgs],
+    injectedBridgeFlags: true,
+    injectedYolo: yoloFlags.length > 0,
+  };
 }
 
 export async function runCodex(args: string[]) {
@@ -465,11 +468,16 @@ export async function runCodex(args: string[]) {
     console.error(`[agentbridge] Resuming current Codex thread ${resumeArgs.thread!.threadId}`);
   }
 
-  const { fullArgs, injectedBridgeFlags } = buildCodexArgs(resumeArgs.rest, proxyUrl, {
+  const { fullArgs, injectedBridgeFlags, injectedYolo } = buildCodexArgs(resumeArgs.rest, proxyUrl, {
     yolo: permissionPlan.inject,
   });
-  if (permissionPlan.inject && injectedBridgeFlags) {
+  if (injectedYolo) {
     console.error(`[agentbridge] running with ${CODEX_MAX_PERMISSION_FLAG} (default; opt out with --safe or AGENTBRIDGE_SAFE=1)`);
+  } else if (permissionPlan.inject && injectedBridgeFlags) {
+    console.error(
+      `[agentbridge] not adding ${CODEX_MAX_PERMISSION_FLAG} on resume/fork: the thread keeps its own saved permissions. ` +
+        `Change them with /permissions in the TUI, or start a new ${CODEX_MAX_PERMISSION_FLAG} thread with \`${pairScopedCommand("codex --new")}\`.`,
+    );
   }
 
   // Capture the last 64KB of child stderr so the "ERROR: ..." line from

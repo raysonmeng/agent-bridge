@@ -11,7 +11,7 @@ import { readUsableCurrentThread } from "../thread-state";
  *   abg resume codex    resume this pair's verified current Codex thread, directly
  *
  * Direct modes delegate to the regular launchers, so pair resolution, conflict
- * guards and the max-permission defaults all apply exactly as for
+ * guards and permission handling all apply exactly as for
  * `abg claude` / `abg codex`.
  */
 export interface ResumeTargets {
@@ -106,7 +106,7 @@ export async function runResume(args: string[]) {
   console.log(lines.join("\n"));
   console.error("");
   console.error("Tip: `abg resume claude` / `abg resume codex` runs these directly.");
-  console.error("(max-permission flags are applied by default; opt out with --safe or AGENTBRIDGE_SAFE=1)");
+  console.error("(claude gets its max-permission flag by default, opt out with --safe or AGENTBRIDGE_SAFE=1; a resumed codex thread keeps its saved permissions)");
 
   if (!targets.claudeSessionId && !targets.codexThreadId) {
     process.exit(1);

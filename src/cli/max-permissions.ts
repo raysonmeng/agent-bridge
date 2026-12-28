@@ -1,7 +1,8 @@
 /**
  * Max-permission-by-default for the wrapper launchers (explicit user request:
  * `abg claude` runs with --dangerously-skip-permissions and `abg codex` with
- * --yolo, without typing them every time).
+ * --yolo, without typing them every time). Codex `resume`/`fork` are the
+ * exception: codex rejects permission overrides there (see buildCodexArgs).
  *
  * Injection is skipped whenever the user has expressed ANY explicit permission
  * preference of their own — not only the exact alias (no double-add) but also
